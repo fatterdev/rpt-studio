@@ -1,0 +1,21 @@
+[package]
+name = "rpt-import-core"
+description = "rpt-studio importer core: source report models (Crystal rpt-model) -> Project IR."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+rpt-expr = { path = "../rpt-expr" }
+rpt-model = { workspace = true }
+roxmltree = "0.20"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rpt-reader = { workspace = true }
+rpt-runtime-core = { path = "../rpt-runtime-core" }
+rpt-export-core = { path = "../rpt-export-core" }

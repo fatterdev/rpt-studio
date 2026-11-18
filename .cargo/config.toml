@@ -1,0 +1,6 @@
+# The wasm targets link `rhai` (D014 / WP5), whose `ahash` pulls `getrandom`;
+# on wasm32-unknown-unknown getrandom requires its `wasm_js` backend flag
+# (https://docs.rs/getrandom/#webassembly-support). The `wasm_js` **feature**
+# is enabled by `crates/rpt-runtime-wasm`'s target dependency.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]

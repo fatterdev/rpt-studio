@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- Neutral order-summary sample for the Stimulsoft .mrt (XML StiSerializer) import smoke path. -->
+<StiSerializer version="1.02" type="Net" application="StiReport">
+  <ReportUnit>HundredthsOfInch</ReportUnit>
+  <Dictionary Ref="1" type="Dictionary" isKey="true">
+    <DataSources isList="true" count="1">
+      <OrderLines Ref="3" type="DataTableSource" isKey="true">
+        <Alias>OrderLines</Alias>
+        <Columns isList="true" count="4">
+          <value>Name,System.String</value>
+          <value>Qty,System.Int32</value>
+          <value>Price,System.Decimal</value>
+          <value>OrderedOn,System.DateTime</value>
+        </Columns>
+        <Name>OrderLines</Name>
+        <NameInSource>Demo.OrderLines</NameInSource>
+      </OrderLines>
+    </DataSources>
+    <Variables isList="true" count="1">
+      <value>Params,Title,Title,,System.String,_x0022_Order_x0020_summary_x0022_,False,True,False,False</value>
+    </Variables>
+  </Dictionary>
+  <EngineVersion>EngineV2</EngineVersion>
+  <Pages isList="true" count="1">
+    <Page1 Ref="4" type="Page" isKey="true">
+      <PageWidth>850</PageWidth>
+      <PageHeight>1100</PageHeight>
+      <Margins>40,40,40,40</Margins>
+      <Components isList="true" count="5">
+        <ReportTitleBand1 Ref="7" type="ReportTitleBand" isKey="true">
+          <Name>ReportTitleBand1</Name>
+          <Components isList="true" count="2">
+            <Text20 Ref="8" type="Text" isKey="true">
+              <Name>TextTitle</Name>
+              <ClientRectangle>0,0,400,40</ClientRectangle>
+              <Font>Arial,16,Bold</Font>
+              <Text>Order summary</Text>
+              <TextBrush>[30:30:30]</TextBrush>
+              <Type>Expression</Type>
+            </Text20>
+            <Text21 Ref="9" type="Text" isKey="true">
+              <Name>TextSubtitle</Name>
+              <ClientRectangle>400,0,349,40</ClientRectangle>
+              <Font>Arial,10,Regular</Font>
+              <Text>Monthly report</Text>
+              <HorAlignment>Right</HorAlignment>
+            </Text21>
+          </Components>
+        </ReportTitleBand1>
+        <PageHeaderBand1 Ref="12" type="PageHeaderBand" isKey="true">
+          <Name>PageHeaderBand1</Name>
+          <Components isList="true" count="2">
+            <Text10 type="Text" isKey="true">
+              <Name>TextColName</Name>
+              <Text>Name</Text>
+              <Font>Arial,10,Bold</Font>
+            </Text10>
+            <Text11 type="Text" isKey="true">
+              <Name>TextPage</Name>
+              <Text>{PageNumber}</Text>
+              <HorAlignment>Right</HorAlignment>
+            </Text11>
+          </Components>
+        </PageHeaderBand1>
+        <DataBand1 Ref="17" type="DataBand" isKey="true">
+          <Name>DataBand1</Name>
+          <DataSourceName>OrderLines</DataSourceName>
+          <Components isList="true" count="3">
+            <Text4 Ref="18" type="Text" isKey="true">
+              <Name>TextName</Name>
+              <Text>{OrderLines.Name}</Text>
+            </Text4>
+            <Text5 type="Text" isKey="true">
+              <Name>TextQty</Name>
+              <Text>{OrderLines.Qty}</Text>
+              <HorAlignment>Right</HorAlignment>
+            </Text5>
+            <Text6 type="Text" isKey="true">
+              <Name>TextCompound</Name>
+              <Text>{OrderLines.Qty} * {OrderLines.Price}</Text>
+            </Text6>
+          </Components>
+        </DataBand1>
+        <GroupHeaderBand1 type="GroupHeaderBand" isKey="true">
+          <Name>GroupHeaderBand1</Name>
+          <Condition>{OrderLines.Name}</Condition>
+          <Components isList="true" count="1">
+            <Text9 type="Text" isKey="true">
+              <Name>TextGroup</Name>
+              <Text>Group content</Text>
+            </Text9>
+          </Components>
+        </GroupHeaderBand1>
+        <PageFooterBand1 Ref="5" type="PageFooterBand" isKey="true">
+          <Name>PageFooterBand1</Name>
+          <Components isList="true" count="1">
+            <Text6 Ref="6" type="Text" isKey="true">
+              <Name>TextPageFoot</Name>
+              <Text>{PageNofM}</Text>
+              <HorAlignment>Right</HorAlignment>
+            </Text6>
+          </Components>
+        </PageFooterBand1>
+      </Components>
+    </Page1>
+  </Pages>
+</StiSerializer>

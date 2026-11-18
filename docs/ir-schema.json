@@ -1,0 +1,696 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fatterdev/rpt-studio/ir-schema.json",
+  "title": "rpt-studio project IR (flow v0 / positioned v1)",
+  "description": "Engine-agnostic intermediate representation for a rpt-studio report project (report.rpts; legacy name report.rptstudio.json stays readable. Formal spec: docs/FORMAT.md). Editor-neutral by design: Puck data is an adapter, not the IR.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "meta", "pageSetup", "fields", "document", "bindings", "repeats"],
+  "properties": {
+    "schemaVersion": {
+      "enum": ["0", "1"],
+      "description": "IR version. \"0\" = flow layout, \"1\" = positioned layout (document.layout positioned, frame on every node). Bump when the shape changes incompatibly; readers refuse newer versions."
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "importer": {
+          "type": "string",
+          "description": "The importer that produced the file (D014 / WP12): crystal | rdl | jrxml | birt | frx | mrt | repx. The loss panel's importer filter reads it; absent for hand-written files (additive, schema \"0\"/\"1\" unchanged)."
+        }
+      }
+    },
+    "layout": {
+      "enum": ["flow", "positioned"],
+      "default": "flow",
+      "description": "Placement model. flow: content flows (schemaVersion \"0\", Paged.js chunks it). positioned: every node carries a frame in mm; schemaVersion \"1\"; the runtime paginates (docs/FORMAT.md §Positioned layout)."
+    },
+    "pageSetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "margins"],
+      "description": "Drives @page CSS in exporters and the Paged.js preview.",
+      "properties": {
+        "size": {
+          "oneOf": [
+            { "enum": ["A4", "A5", "Letter", "Legal"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["width", "height"],
+              "properties": {
+                "width": { "$ref": "#/$defs/mm" },
+                "height": { "$ref": "#/$defs/mm" }
+              }
+            }
+          ]
+        },
+        "margins": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["top", "right", "bottom", "left"],
+          "properties": {
+            "top": { "$ref": "#/$defs/mm" },
+            "right": { "$ref": "#/$defs/mm" },
+            "bottom": { "$ref": "#/$defs/mm" },
+            "left": { "$ref": "#/$defs/mm" }
+          }
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Positioned layout only: number of columns on the page, interpreted by the paginator (down-then-across). Frames stay column-relative."
+        },
+        "runningHeader": { "type": "string" },
+        "runningFooter": { "type": "string" },
+        "showPageNumbers": { "type": "boolean", "default": false }
+      }
+    },
+    "fields": {
+      "type": "array",
+      "description": "Available data paths (from import or manual entry).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "type"],
+        "properties": {
+          "path": { "type": "string" },
+          "type": { "enum": ["string", "number", "date", "boolean"] },
+          "label": { "type": "string" },
+          "format": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "pattern"],
+            "properties": {
+              "kind": { "enum": ["number", "date", "boolean"] },
+              "pattern": {
+                "type": "string",
+                "description": "Closed token grammar (docs/FORMAT.md §Formatting). Unknown tokens fail validate loudly."
+              }
+            }
+          },
+          "prompt": { "type": "string", "description": "Parameter prompt text (WP6)." },
+          "default": { "type": ["string", "number", "boolean"], "description": "Parameter default value (scalar)." },
+          "multi": { "type": "boolean", "description": "Parameter accepts multiple values (binds as an array)." }
+        }
+      }
+    },
+    "document": { "$ref": "#/$defs/node" },
+    "assets": {
+      "type": "array",
+      "description": "Embedded media registry (docs/FORMAT.md §Images, D014 / WP9): the image nodes' bytes travel inside the file as base64; the loss ledger only ever keeps the sha256 of the decoded bytes. Optional for tolerance of pre-WP9 files; producers always write it.",
+      "items": { "$ref": "#/$defs/asset" }
+    },
+    "bindings": {
+      "type": "array",
+      "description": "nodeId → field path, or nodeId → lowered script (D014 / WP5).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nodeId", "fieldPath"],
+        "properties": {
+          "nodeId": { "$ref": "#/$defs/nodeId" },
+          "fieldPath": {
+            "type": "string",
+            "description": "The data field path. Empty when expr is present (a script binding has exactly one data source — the script)."
+          },
+          "expr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lang", "source"],
+            "description": "Lowered expression script (D014 / WP5, docs/FORMAT.md §Expressions): the node's data source is the script, evaluated on the engine (lang \"rhai\") with the cursor (field/param/total/print state). Producers write it only when the source formula is not a plain single field reference — a single field ref stays a fieldPath.",
+            "properties": {
+              "lang": {
+                "type": "string",
+                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+              },
+              "source": { "type": "string", "description": "The lowered script source." }
+            }
+          }
+        }
+      }
+    },
+    "repeats": {
+      "type": "array",
+      "description": "nodeId → collection path + loop alias + optional groups (WP8) + optional row filter (WP11).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nodeId", "collectionPath", "alias"],
+        "properties": {
+          "nodeId": { "$ref": "#/$defs/nodeId" },
+          "collectionPath": { "type": "string" },
+          "alias": { "type": "string" },
+          "filter": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lang", "source"],
+            "description": "Row filter (docs/FORMAT.md §Filters, D014 / WP11): the lowered Rhai script of the source record selection — a row stays in the repeat's row source where the script evaluates truthy. Producers write it only when the selection lowers; an unlowered selection keeps the honest ledger row and the repeat renders the full collection.",
+            "properties": {
+              "lang": {
+                "type": "string",
+                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+              },
+              "source": { "type": "string", "description": "The lowered keep-row script (truthy keeps the row)." }
+            }
+          },
+          "groups": {
+            "type": "array",
+            "description": "Group levels (docs/FORMAT.md §Groups, D014 / WP8): ordered = nesting order (outermost first). Positioned-only — a flow document carrying groups fails validation. The positioned paginator sorts the rows by the keys and breaks at key change, printing the bands at the boundaries.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "keyPath"],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]+$",
+                  "description": "Unique within the repeat."
+                },
+                "keyPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Row-relative key path (same head rules as totals[].fieldPath): consecutive-row value change opens a new group."
+                },
+                "sortDir": {
+                  "enum": ["asc", "desc", "none"],
+                  "description": "Row ordering the paginator applies per level before breaking (default asc; unknown values degrade like none)."
+                },
+                "repeatHeader": {
+                  "type": "boolean",
+                  "description": "Re-print the header when the group continues on the next page (default true)."
+                },
+                "header": { "$ref": "#/$defs/node", "description": "Band printed when the group opens (section node; frame relative to the repeat content box; the group's first row is the active loop scope)." },
+                "footer": { "$ref": "#/$defs/node", "description": "Band printed when the group closes (the group's last row is the active scope)." }
+              }
+            }
+          }
+        }
+      }
+    },
+    "conditions": {
+      "type": "array",
+      "description": "nodeId → conditional guard (children render when the condition holds). Optional for tolerance of pre-conditions files; producers always write it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nodeId", "fieldPath", "operator"],
+        "properties": {
+          "nodeId": { "$ref": "#/$defs/nodeId" },
+          "fieldPath": { "type": "string" },
+          "operator": {
+            "enum": ["truthy", "falsy", "equals", "notEquals"],
+            "description": "v0 operators. equals/notEquals require a scalar value; truthy/falsy must not carry one (enforced by rpt-core validate). New operators are additive in later releases."
+          },
+          "value": {
+            "type": ["string", "number", "boolean"],
+            "description": "Scalar literal compared by equals/notEquals."
+          }
+        }
+      }
+    },
+    "visibilities": {
+      "type": "array",
+      "description": "Visibility guards (docs/FORMAT.md §Visibility, D014 / WP7): the node — and its subtree — is hidden where the guard script evaluates truthy (suppress semantics). Optional for tolerance of pre-WP7 files; producers always write it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nodeId", "expr"],
+        "properties": {
+          "nodeId": { "$ref": "#/$defs/nodeId" },
+          "expr": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["lang", "source"],
+                "properties": {
+                  "lang": {
+                    "type": "string",
+                    "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+                  },
+                  "source": { "type": "string", "description": "The lowered hide-when script (truthy → hidden)." }
+                }
+              },
+              { "type": "null", "description": "Unresolved guard: the source guard exists but does not lower — the object stays hidden and the ledger keeps the Open row with the payload." }
+            ]
+          }
+        }
+      }
+    },
+    "losses": {
+      "type": "array",
+      "description": "Loss ledger (docs/LOSS-MAP.md): every construct the import could not lower to the IR (status open) or declares out of scope. Optional for tolerance of pre-ledger files; producers always write it. Deleting nodes never touches the ledger.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["catalogId", "status", "sourceRef", "occurrenceId"],
+        "properties": {
+          "catalogId": {
+            "type": "string",
+            "description": "docs/LOSS-MAP.md row id (repeatable across importers, e.g. loss.geometry.positions)."
+          },
+          "status": {
+            "enum": ["open", "outOfScope"],
+            "description": "open: not lowered yet, payload carries the source blob; outOfScope: closed reason (hostData | fontLicense | foreignRuntime | nativeLibrary) carried in message."
+          },
+          "sourceRef": {
+            "type": "string",
+            "description": "Stable source anchor (object name or XML path). Same-family collisions get a '#2' suffix."
+          },
+          "occurrenceId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "First 16 hex chars of sha256(catalogId + NUL + sourceRef). Unique within the file; re-import reuses it to reapply decisions."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable note; mandatory for decode/open entries without a payload."
+          },
+          "payload": {
+            "type": "string",
+            "description": "Source blob for open entries (formula text, pattern, coordinates, …) — the input of the work package that closes the row."
+          },
+          "nodeIds": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nodeId" },
+            "description": "Jump hint to the canvas nodes involved. May dangle; deletion never prunes it."
+          }
+        }
+      }
+    },
+    "totals": {
+      "type": "array",
+      "description": "Aggregate registry (docs/FORMAT.md §Totals): computed values displayed on field nodes. Optional for tolerance of pre-totals files; producers always write it. A display node carries no bindings entry (one data source per node, enforced by rpt-core validate).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "fieldPath", "scope"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "Unique total id; exporters and hosts reference it (rs-total \"id\" / Totals[\"id\"] / totals.id)."
+          },
+          "nodeIds": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nodeId" },
+            "description": "The field nodes that display this total (may be empty when a script consumes the value instead). Each node appears in at most one total."
+          },
+          "kind": {
+            "enum": [
+              "sum",
+              "count",
+              "countDistinct",
+              "avg",
+              "min",
+              "max",
+              "stDev",
+              "stDevP",
+              "var",
+              "varP",
+              "runningValue",
+              "rowNumber"
+            ],
+            "description": "The fixed aggregate list (docs/FORMAT.md §Totals). Readers tolerate unknown values as additive enums (honest placeholder), importers never write them."
+          },
+          "fieldPath": {
+            "type": "string",
+            "description": "The aggregated field, resolved row-relative against the row source (docs/FORMAT.md §Totals). Empty only for count/rowNumber."
+          },
+          "scope": {
+            "enum": ["report", "group", "page"],
+            "description": "Bucket: report (whole row source, never resets), page (reset at each page boundary; evaluated by the positioned runtime), group (reset when resetOn changes; needs repeat groups, WP8)."
+          },
+          "resetOn": {
+            "type": "string",
+            "description": "Group scope only: the key path whose change between consecutive rows resets the bucket."
+          }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "description": "Recorded re-import decisions keyed by occurrenceId. Reapplied when the same occurrence returns; orphan decisions are conserved. Optional for tolerance of pre-ledger files; producers always write it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["occurrenceId", "catalogId", "sourceRef", "patch"],
+        "properties": {
+          "occurrenceId": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "catalogId": { "type": "string" },
+          "sourceRef": { "type": "string" },
+          "patch": {
+            "description": "Import-side patch to reapply (JSON). Shape is owned by the capability that resolves the row."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "mm": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Millimetres."
+    },
+    "mmSigned": {
+      "type": "number",
+      "description": "Signed millimetres (frame origin offsets may be negative — overlap and out-of-band art are coordinates, not losses)."
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "description": "Positioned-layout placement box. Origin = parent content box (root: page content box). x/y signed mm; width/height mm ≥ 0. Overlap allowed; z-order = sibling order.",
+      "properties": {
+        "x": { "$ref": "#/$defs/mmSigned" },
+        "y": { "$ref": "#/$defs/mmSigned" },
+        "width": { "$ref": "#/$defs/mm" },
+        "height": { "$ref": "#/$defs/mm" }
+      }
+    },
+    "nodeId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "mediaType", "dataBase64"],
+      "description": "One embedded media entry (docs/FORMAT.md §Images, WP9). Producers write image/* media types only (validate rejects anything else - a non-image resource stays an Open ledger row).",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nodeId",
+          "description": "Unique within the file; importers key assets by sha256 (img-<12hex>) so the same picture in two placements shares one asset."
+        },
+        "mediaType": {
+          "type": "string",
+          "pattern": "^image/",
+          "description": "IANA media type."
+        },
+        "dataBase64": {
+          "type": "string",
+          "description": "Base64 of the media bytes; must decode (validate enforces)."
+        }
+      }
+    },
+    "runStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The closed per-run style struct (docs/FORMAT.md §Runs, WP9): the run-level subset of styleHints - no paragraph or box properties. Unknown keys fail the read.",
+      "properties": {
+        "fontFamily": { "type": "string" },
+        "fontSize": { "type": "number", "description": "pt" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "underline": { "type": "boolean" },
+        "color": { "type": "string" }
+      }
+    },
+    "textRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "description": "One rich run (docs/FORMAT.md §Runs, WP9). The text exactly \"\\n\" marks the line/paragraph break (<br> in HTML, a hard break in the PDF).",
+      "properties": {
+        "text": { "type": "string", "minLength": 1 },
+        "style": {
+          "oneOf": [
+            { "$ref": "#/$defs/runStyle" },
+            { "type": "null" }
+          ],
+          "description": "Per-run style overrides; null inherits the node's styleHints."
+        }
+      }
+    },
+    "tableDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["columns", "rows"],
+      "description": "The grid definition of a table node (docs/FORMAT.md §Tables, WP9). Cells auto-place at the first free column of their row; collisions and overflows fail validate.",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Column widths in mm (all positive; the grid is exactly this wide).",
+          "items": { "$ref": "#/$defs/mm" }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/tableRow" }
+        }
+      }
+    },
+    "checkboxDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The checkbox definition of a checkbox node (docs/FORMAT.md §Checkbox, WP10) - empty by design: the kind carries the semantics, the bindings registry carries the boolean value; unknown keys fail the read."
+    },
+    "barcodeDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbology"],
+      "description": "The barcode definition of a barcode node (docs/FORMAT.md §Barcode, WP10): the closed symbology set; the bindings registry carries the text value - the symbol itself is never stored.",
+      "properties": {
+        "symbology": {
+          "enum": ["code128", "code39", "ean13", "qr"],
+          "description": "code128: Code 128 (set C for all-digit even-length values, set B otherwise; mod-103 check). code39: ISO Code 39 (wide = 3 x narrow). ean13: EAN-13 (check digit validated or computed). qr: QR code (byte mode, via the qrcode crate)."
+        }
+      }
+    },
+    "crosstabTotals": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The optional grand totals of a crosstab def (docs/FORMAT.md §Crosstab, WP10).",
+      "properties": {
+        "perRow": { "type": "boolean", "default": false, "description": "The trailing Total column (each row's value across all columns)." },
+        "perColumn": { "type": "boolean", "default": false, "description": "The trailing Total row (each column's value across all rows)." }
+      }
+    },
+    "crosstabDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rowKeyPath", "colKeyPath", "agg"],
+      "description": "The crosstab definition of a crosstab node (docs/FORMAT.md §Crosstab, WP10): the closed pivot shape - one row key, one column key, one measure, one aggregation. The matrix aggregates at render time over the row source (the repeat the measure path names, else the primary repeat); a row x column combination never observed renders the honest empty cell.",
+      "properties": {
+        "rowKeyPath": { "type": "string", "minLength": 1, "description": "The row-dimension key path (resolved per source row, alias-head aware)." },
+        "colKeyPath": { "type": "string", "minLength": 1, "description": "The column-dimension key path (resolved per source row)." },
+        "measurePath": { "type": "string", "default": "", "description": "The measure path feeding the aggregation. Empty is legal only with the row-counting aggregations (count/countDistinct)." },
+        "agg": {
+          "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"],
+          "description": "The cell aggregation over the closed TotalKind values (the finalizable kinds; runningValue/rowNumber never finalize a cell and validate rejects them)."
+        },
+        "totals": { "$ref": "#/$defs/crosstabTotals", "description": "The optional grand totals (absent = no totals row/column)." },
+        "grid": { "type": "boolean", "default": false, "description": "Draw the pinned grid border between the cells (0.5pt solid #999999 with border-collapse, HTML and PDF alike). Import-only knob (WP10)." },
+        "suppressEmptyRows": { "type": "boolean", "default": false, "description": "Drop rows whose every cell finalized without a value, after finalize (Crystal EnableSuppressEmptyRows semantics)." },
+        "suppressEmptyColumns": { "type": "boolean", "default": false, "description": "Drop columns whose every cell finalized without a value, after finalize (Crystal EnableSuppressEmptyColumns semantics)." }
+      }
+    },
+    "chartKind": {
+      "enum": ["bar", "line", "pie"],
+      "description": "The closed chart kind set (docs/FORMAT.md §Chart, WP10). A source chart outside it (stacked, 3-D, dual-axis, radar, …) stays an Open ledger row at import."
+    },
+    "chartSeries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "agg"],
+      "description": "One chart value series (docs/FORMAT.md §Chart, WP10): the value path resolved per source row and its per-category aggregation.",
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "description": "The value path feeding the series (alias-head aware, like a total's fieldPath)." },
+        "agg": {
+          "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"],
+          "description": "The per-category aggregation over the closed TotalKind values (runningValue/rowNumber never finalize a point and validate rejects them)."
+        }
+      }
+    },
+    "chartDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "categoryPath", "series"],
+      "description": "The chart definition of a chart node (docs/FORMAT.md §Chart, WP10): the closed shape - one kind, one category path, the value series. The points aggregate at render time over the row source (the repeat the category path names, else the primary repeat); a category a series never observed renders the honest gap. A pie carries exactly one series (validate rejects a multi-series pie instead of dropping series).",
+      "properties": {
+        "kind": { "$ref": "#/$defs/chartKind" },
+        "categoryPath": { "type": "string", "minLength": 1, "description": "The category path (resolved per source row, alias-head aware)." },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/chartSeries" },
+          "description": "The value series; pie charts carry exactly one, bar/line one or more."
+        }
+      }
+    },
+    "tableRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cells"],
+      "description": "One row of a table grid (docs/FORMAT.md §Tables).",
+      "properties": {
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/tableCell" }
+        }
+      }
+    },
+    "tableCell": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One cell of a table row (docs/FORMAT.md §Tables): leaf content subtree (text/field/image - full nodes, containers are not part of the capability), the span over the grid and the cell's own closed style.",
+      "properties": {
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        },
+        "colSpan": { "type": "integer", "minimum": 1, "description": "Columns covered (default 1)." },
+        "rowSpan": { "type": "integer", "minimum": 1, "description": "Rows covered (default 1)." },
+        "styleHints": { "$ref": "#/$defs/nodeStyle" }
+      }
+    },
+    "borderSide": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": { "type": "number", "description": "pt" },
+        "style": { "enum": ["solid", "dashed", "dotted", "double"] },
+        "color": { "type": "string" }
+      }
+    },
+    "nodeStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Closed style struct (WP6, docs/FORMAT.md §Node style): never a free map; unknown keys fail the read. Pre-WP6 map keys (fontWeight, fontStyle, textDecoration, textAlign, backgroundColor) migrate in memory on load.",
+      "properties": {
+        "fontFamily": { "type": "string" },
+        "fontSize": { "type": "number", "description": "pt" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "underline": { "type": "boolean" },
+        "strike": { "type": "boolean" },
+        "textTransform": { "enum": ["uppercase", "lowercase", "capitalize"], "description": "Casing applied to the rendered words (CSS text-transform)." },
+        "color": { "type": "string" },
+        "background": { "type": "string" },
+        "borderTop": { "$ref": "#/$defs/borderSide" },
+        "borderRight": { "$ref": "#/$defs/borderSide" },
+        "borderBottom": { "$ref": "#/$defs/borderSide" },
+        "borderLeft": { "$ref": "#/$defs/borderSide" },
+        "padding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "top": { "type": "number" },
+            "right": { "type": "number" },
+            "bottom": { "type": "number" },
+            "left": { "type": "number" }
+          },
+          "description": "mm per side"
+        },
+        "hAlign": { "enum": ["left", "center", "right", "justify"] },
+        "vAlign": { "enum": ["top", "middle", "bottom"] },
+        "letterSpacing": { "type": "number", "description": "mm" },
+        "lineHeight": { "type": "number", "description": "ratio of the font size" },
+        "breakBefore": { "enum": ["page", "avoid"] },
+        "breakAfter": { "enum": ["page", "avoid"] },
+        "keepWithNext": { "type": "boolean" }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": {
+          "enum": ["section", "text", "field", "repeat", "conditional", "image", "table", "checkbox", "barcode", "crosstab", "chart"],
+          "description": "section: container (children). text: literal text or rich runs (WP9). field: placeholder resolved via bindings. repeat: container iterated per repeats entry. conditional: container rendered when its conditions entry holds. image (WP9): a media placement - bytes resolve through assets[].assetId (docs/FORMAT.md §Images). table (WP9): a grid rendered from the table definition (docs/FORMAT.md §Tables). checkbox (WP10): a boolean leaf - the value resolves through bindings like a field (docs/FORMAT.md §Checkbox). barcode (WP10): a symbol leaf - the closed symbology rides the def, the value resolves through bindings like a field (docs/FORMAT.md §Barcode). crosstab (WP10): a pivot leaf - the closed def rides the node and the matrix aggregates at render time over the row source (docs/FORMAT.md §Crosstab). chart (WP10): a plotted leaf - the closed def rides the node and the points aggregate at render time over the row source (docs/FORMAT.md §Chart)."
+        },
+        "frame": { "$ref": "#/$defs/frame" },
+        "role": {
+          "enum": ["pageHeader", "pageFooter"],
+          "description": "Positioned layout only: the paginator stamps the section on every page (header at the top of the content box, footer at the bottom). Meaningless in flow documents."
+        },
+        "text": { "type": "string" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        },
+        "runs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/textRun" },
+          "description": "Rich runs (docs/FORMAT.md §Runs, WP9): the content shape of a text node - text nodes carry exactly one of text / runs."
+        },
+        "assetId": {
+          "$ref": "#/$defs/nodeId",
+          "description": "Image nodes only (docs/FORMAT.md §Images, WP9): the resolved assets[] entry. A placement without assetId is legal - the source does not carry the bytes (the runtime renders the honest empty box + missingAsset warning)."
+        },
+        "table": { "$ref": "#/$defs/tableDef" },
+        "checkbox": {
+          "$ref": "#/$defs/checkboxDef",
+          "description": "Checkbox nodes only (docs/FORMAT.md §Checkbox, WP10): the closed def - empty by design, the kind carries the semantics and the binding carries the boolean value."
+        },
+        "barcode": {
+          "$ref": "#/$defs/barcodeDef",
+          "description": "Barcode nodes only (docs/FORMAT.md §Barcode, WP10): the closed symbology - the binding carries the text value, the symbol is never stored."
+        },
+        "crosstab": {
+          "$ref": "#/$defs/crosstabDef",
+          "description": "Crosstab nodes only (docs/FORMAT.md §Crosstab, WP10): the closed pivot shape - the def paths are the data source, the matrix never rides the node."
+        },
+        "chart": {
+          "$ref": "#/$defs/chartDef",
+          "description": "Chart nodes only (docs/FORMAT.md §Chart, WP10): the closed plot shape - the def paths are the data source, the points never ride the node."
+        },
+        "styleHints": { "$ref": "#/$defs/nodeStyle" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "text" } } },
+          "then": {
+            "required": ["text"],
+            "properties": { "text": { "type": "string" } }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "table" } } },
+          "then": {
+            "required": ["table"],
+            "properties": { "table": { "$ref": "#/$defs/tableDef" } }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "checkbox" } } },
+          "then": {
+            "required": ["checkbox"],
+            "properties": { "checkbox": { "$ref": "#/$defs/checkboxDef" } }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "barcode" } } },
+          "then": {
+            "required": ["barcode"],
+            "properties": { "barcode": { "$ref": "#/$defs/barcodeDef" } }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "crosstab" } } },
+          "then": {
+            "required": ["crosstab"],
+            "properties": { "crosstab": { "$ref": "#/$defs/crosstabDef" } }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "chart" } } },
+          "then": {
+            "required": ["chart"],
+            "properties": { "chart": { "$ref": "#/$defs/chartDef" } }
+          }
+        }
+      ]
+    }
+  }
+}

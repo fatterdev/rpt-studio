@@ -1,0 +1,135 @@
+body {
+  padding: 8px;
+  font-family: var(--vscode-font-family);
+  font-size: 1rem;
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+}
+
+.rs-props-empty {
+  color: var(--vscode-descriptionForeground);
+  padding: 8px 4px;
+  line-height: 1.5;
+}
+
+.rs-props-header {
+  margin-bottom: 10px;
+}
+
+.rs-props-type {
+  font-weight: 600;
+}
+
+.rs-props-name {
+  font-size: var(--rs-text-md);
+  color: var(--vscode-foreground);
+  margin-top: 2px;
+}
+
+.rs-props-id {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--rs-text-sm);
+  color: var(--vscode-descriptionForeground);
+  word-break: break-all;
+}
+
+.rs-props-section {
+  margin-bottom: 12px;
+}
+
+.rs-props-section-title {
+  margin: 0 0 8px;
+  padding-bottom: 3px;
+  font-size: var(--rs-text-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vscode-descriptionForeground);
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-input-border, transparent));
+}
+
+.rs-props-field {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.rs-props-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: var(--rs-text-md);
+}
+
+.rs-props-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  margin-left: 5px;
+  border-radius: 50%;
+  border: 1px solid var(--vscode-descriptionForeground);
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.692rem;
+  line-height: 1;
+  cursor: help;
+  vertical-align: text-top;
+}
+
+.rs-props-field input,
+.rs-props-field select {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: inherit;
+  border-radius: 2px;
+}
+
+.rs-props-field input:focus-visible,
+.rs-props-field select:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+@media (forced-colors: active) {
+  .rs-props-field input,
+  .rs-props-field select {
+    border: 1px solid ButtonText;
+    background: Field;
+    color: FieldText;
+    forced-color-adjust: none;
+  }
+
+  .rs-props-help {
+    border-color: CanvasText;
+    color: CanvasText;
+  }
+}
+
+.rs-props-field input[type="checkbox"] {
+  width: auto;
+}
+
+.rs-props-boolean,
+.rs-props-number {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rs-props-boolean span {
+  color: var(--vscode-descriptionForeground);
+}
+
+.rs-props-unit {
+  color: var(--vscode-descriptionForeground);
+  font-size: var(--rs-text-md);
+}
+
+.rs-props-note {
+  color: var(--vscode-descriptionForeground);
+  font-style: italic;
+}

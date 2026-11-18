@@ -1,0 +1,590 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fatterdev/rpt-studio/docs/formats/ir-schema-v2.json",
+  "title": "rpt-studio project IR v2 (semantic; flow + positioned)",
+  "description": "Engine-agnostic intermediate representation for a rpt-studio report project, schemaVersion \"2\". The semantic reshape of v0/v1 (D015): data/repeat/condition/hideWhen/totalId live on the node, every node may carry label/notes, positioned documents add the grid layer (gridRef coherent with frame at micrometre precision), behavior, extended section roles, image nodes with hybrid sources (relative path or data: URI), evaluated repeat groups and filters, and declarative dataSources. Formal spec: docs/formats/rpts-v2.md. This schema validates the \"2\" shape; legacy \"0\"/\"1\" files migrate in memory first (spec §10).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "meta", "pageSetup", "fields", "document"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Canonical schema URL (informational; readers ignore the value). Producers write https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json so editors and AI agents can fetch the contract."
+    },
+    "schemaVersion": {
+      "const": "2",
+      "description": "IR version. \"2\" is the semantic version; readers accept legacy \"0\" (flow) and \"1\" (positioned) after in-memory migration. Readers refuse newer versions loudly."
+    },
+    "layout": {
+      "enum": ["flow", "positioned"],
+      "default": "flow",
+      "description": "Placement model, decoupled from schemaVersion in v2. flow: content flows (Paged.js chunks the preview; positioned-only keys must be absent). positioned: every node carries a frame in mm; the runtime paginates (page box = size - margins, roles stamped, repeat stride = frame.height, columns down-then-across)."
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "description": "Report name." },
+        "description": { "type": "string", "description": "Human/AI-facing description of the report's purpose." },
+        "version": { "type": "string", "description": "Template version, free-form (semver recommended)." },
+        "author": { "type": "string", "description": "Author, or the AI agent that produced the layout." },
+        "importer": { "type": "string", "description": "The importer that produced the file (loss panel filter); absent for hand-written files." }
+      }
+    },
+    "pageSetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "margins"],
+      "description": "Drives @page CSS (exporters, Paged.js preview) and the positioned paginator. Millimetres everywhere; presets only when the source size matches within 0.5 mm (rpt-core::units).",
+      "properties": {
+        "size": {
+          "oneOf": [
+            { "enum": ["A4", "A5", "Letter", "Legal"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["width", "height"],
+              "properties": {
+                "width": { "$ref": "#/$defs/mm" },
+                "height": { "$ref": "#/$defs/mm" }
+              }
+            }
+          ]
+        },
+        "margins": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["top", "right", "bottom", "left"],
+          "properties": {
+            "top": { "$ref": "#/$defs/mm" },
+            "right": { "$ref": "#/$defs/mm" },
+            "bottom": { "$ref": "#/$defs/mm" },
+            "left": { "$ref": "#/$defs/mm" }
+          }
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Positioned-only: page columns of the paginator (down-then-across). Never baked into node frames."
+        },
+        "grid": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["columns"],
+          "description": "Positioned-only: the AI-facing discretization of the X axis. gridRef on nodes must be coherent with frame (micrometre-exact derivation, spec §7). Distinct from `columns` (paginator layout): grid.columns is an authoring/measurement vocabulary.",
+          "properties": {
+            "columns": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Number of grid columns (recommended 12). frame.x/width of a gridRef node = round(parentContentWidthUm * col / columns) at micrometre precision."
+            }
+          }
+        },
+        "runningHeader": { "type": "string", "description": "Margin-box template; {page}/{pages} expand to page counters (spec §Page tokens of FORMAT.md)." },
+        "runningFooter": { "type": "string" },
+        "showPageNumbers": { "type": "boolean", "default": false, "description": "Designer-authored convenience: the standard n / total counter in the @bottom-right margin box." }
+      }
+    },
+    "dataSources": {
+      "type": "array",
+      "description": "Declarative data contract - INERT. Never executed, no connections, no credentials (D006/D010: data stays with the host). Importers declare what the source dictionary contained; MCP agents read it as context.",
+      "items": { "$ref": "#/$defs/dataSource" }
+    },
+    "fields": {
+      "type": "array",
+      "description": "Available data paths (imported or declared). Unique paths.",
+      "items": { "$ref": "#/$defs/field" }
+    },
+    "document": { "$ref": "#/$defs/node" },
+    "totals": {
+      "type": "array",
+      "description": "Named aggregate registry (same accumulation semantics as v1, docs/FORMAT.md §Totals). v2 change: no nodeIds here - display nodes point back via their own totalId (one direction of reference, one display per node). Totals with no display node stay valid (scripts consume them via total(\"id\")).",
+      "items": { "$ref": "#/$defs/total" }
+    },
+    "losses": {
+      "type": "array",
+      "description": "Loss ledger (docs/LOSS-MAP.md), unchanged from v1: only open/outOfScope entries; occurrenceId = first 16 hex of sha256(catalogId + NUL + sourceRef), unique; nodeIds is a jump hint that may dangle; deleting nodes never touches the ledger.",
+      "items": { "$ref": "#/$defs/lossEntry" }
+    },
+    "decisions": {
+      "type": "array",
+      "description": "Re-import decisions keyed by occurrenceId (unchanged from v1): reapplied when the same occurrence returns; orphan decisions are conserved.",
+      "items": { "$ref": "#/$defs/decision" }
+    }
+  },
+  "$defs": {
+    "nodeId": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "Node id. Semantic ids are the norm: kebab-case, intent-revealing (invoice-title, line-qty); globally unique across the document tree, group bands and table cell subtrees." },
+    "nameId": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "Named-entity id (totals, dataSources)." },
+    "mm": { "type": "number", "minimum": 0, "description": "Millimetres (3-decimal quantum from rpt-core::units micrometre arithmetic; sub-micrometre precision is rejected)." },
+    "mmSigned": { "type": "number", "description": "Signed millimetres - frame origin offsets may be negative; overlap and out-of-band art are coordinates, not losses." },
+    "pt": { "type": "number", "minimum": 0, "description": "Points (font sizes, border widths - print convention)." },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "description": "Positioned placement box - the rendering truth. Origin = parent content box (root: page content box). x/y signed mm; width/height mm >= 0. Overlap allowed; z-order = sibling order.",
+      "properties": {
+        "x": { "$ref": "#/$defs/mmSigned" },
+        "y": { "$ref": "#/$defs/mmSigned" },
+        "width": { "$ref": "#/$defs/mm" },
+        "height": { "$ref": "#/$defs/mm" }
+      }
+    },
+    "gridRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["col", "span"],
+      "description": "AI-facing X-coordinate intent, coherent with frame at micrometre precision: frame.x = round(parentContentWidthUm * col / grid.columns), frame.width = round(parentContentWidthUm * span / grid.columns) - exact, no tolerance. Covers only x/width; vertical stays mm. Absent = not grid-aligned (never fabricated).",
+      "properties": {
+        "col": { "type": "integer", "minimum": 0, "description": "Starting grid column (0-based)." },
+        "span": { "type": "integer", "minimum": 1, "description": "Column span. col + span must be <= pageSetup.grid.columns." }
+      }
+    },
+    "role": {
+      "enum": ["pageHeader", "pageFooter", "reportHeader", "reportFooter", "groupHeader", "groupFooter", "detail"],
+      "description": "Section roles. Behavioral (v1): pageHeader/pageFooter - the paginator stamps them on every page. Inert (v2, provenance/navigation only): reportHeader/reportFooter/groupHeader/groupFooter/detail - no evaluation semantics; one role per section."
+    },
+    "behavior": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit per-node placement behavior (positioned-only). Defaults equal the v1 semantics, so absence means v1 behavior. Unknown values degrade honestly: defaults + warning, never a hard failure.",
+      "properties": {
+        "overflow": { "enum": ["wrap", "truncate"], "default": "wrap", "description": "wrap: content wraps within frame.width and pushes the stack (v1). truncate: clips at frame.height, no push, declared - no positionedOverflow warning." },
+        "anchor": { "enum": ["float", "fixed"], "default": "float", "description": "float: participates in the sibling stack, y shifts with preceding growth (v1). fixed: y absolute in the parent content box, exempt from stack pushes." }
+      }
+    },
+    "styleHints": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Closed style struct (WP6). Never a free map: unknown keys are a hard read error; source attributes outside the struct are Open ledger rows at import. Placement lives on frame, visibility on hideWhen - never here.",
+      "properties": {
+        "fontFamily": { "type": "string" },
+        "fontSize": { "$ref": "#/$defs/pt" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "underline": { "type": "boolean" },
+        "strike": { "type": "boolean" },
+        "textTransform": { "enum": ["uppercase", "lowercase", "capitalize"], "description": "Casing applied to the rendered words (CSS text-transform)." },
+        "color": { "type": "string", "description": "CSS color syntax; consumers that cannot parse it ignore the declaration." },
+        "background": { "type": "string" },
+        "borderTop": { "$ref": "#/$defs/borderSide" },
+        "borderRight": { "$ref": "#/$defs/borderSide" },
+        "borderBottom": { "$ref": "#/$defs/borderSide" },
+        "borderLeft": { "$ref": "#/$defs/borderSide" },
+        "padding": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Box padding per side, mm.",
+          "properties": {
+            "top": { "$ref": "#/$defs/mm" },
+            "right": { "$ref": "#/$defs/mm" },
+            "bottom": { "$ref": "#/$defs/mm" },
+            "left": { "$ref": "#/$defs/mm" }
+          }
+        },
+        "hAlign": { "enum": ["left", "center", "right", "justify"] },
+        "vAlign": { "enum": ["top", "middle", "bottom"] },
+        "letterSpacing": { "$ref": "#/$defs/mm" },
+        "lineHeight": { "type": "number", "description": "Line-height ratio (multiple of the font size)." },
+        "breakBefore": { "enum": ["page", "avoid"] },
+        "breakAfter": { "enum": ["page", "avoid"] },
+        "keepWithNext": { "type": "boolean" }
+      }
+    },
+    "borderSide": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One border side; width in pt, CSS-subset style, CSS color (absent = currentColor).",
+      "properties": {
+        "width": { "$ref": "#/$defs/pt" },
+        "style": { "enum": ["solid", "dashed", "dotted", "double"] },
+        "color": { "type": "string" }
+      }
+    },
+    "runStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Closed per-run style subset (fontFamily, fontSize pt, bold, italic, underline, color). Unknown keys are a hard read error; source attributes outside the grammar keep Open ledger rows at import.",
+      "properties": {
+        "fontFamily": { "type": "string" },
+        "fontSize": { "$ref": "#/$defs/pt" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "underline": { "type": "boolean" },
+        "color": { "type": "string" }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "description": "One rich-text run. The text \"\\n\" is the line-break marker (HTML <br>, PDF hard break).",
+      "properties": {
+        "text": { "type": "string" },
+        "style": { "$ref": "#/$defs/runStyle" }
+      }
+    },
+    "expr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lang", "source"],
+      "description": "Lowered expression script (D014/WP5, docs/EXPRESSIONS.md alias catalog): evaluated on the sandboxed engine (cursor: field/param/total/print state).",
+      "properties": {
+        "lang": { "type": "string", "minLength": 1, "description": "Expression language. This producer writes \"rhai\"; open for additive engines (readers degrade honestly)." },
+        "source": { "type": "string", "minLength": 1, "description": "The lowered script source." }
+      }
+    },
+    "nodeData": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The field node's data source: fieldPath XOR expr - exactly one, never both (a script binding has exactly one data source).",
+      "properties": {
+        "fieldPath": { "type": "string", "minLength": 1, "description": "The data field path; resolved loop-alias-first inside repeats." },
+        "expr": { "$ref": "#/$defs/expr" }
+      },
+      "oneOf": [
+        { "required": ["fieldPath"], "not": { "required": ["expr"] } },
+        { "required": ["expr"], "not": { "required": ["fieldPath"] } }
+      ]
+    },
+    "groupDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "keyPath"],
+      "description": "One repeat group level (ordered = nesting order, outermost first). The positioned paginator stable-sorts the row source by the keys and breaks at key change; bands are full nodes with global ids, repeat-box-relative frames and no role.",
+      "properties": {
+        "id": { "$ref": "#/$defs/nameId", "description": "Unique within the repeat." },
+        "keyPath": { "type": "string", "minLength": 1, "description": "Row-relative group key path (same head rules as totals.fieldPath)." },
+        "sortDir": { "enum": ["asc", "desc", "none"], "default": "asc", "description": "Row ordering per level (none = original data order); unknown values degrade like none." },
+        "repeatHeader": { "type": "boolean", "description": "Re-print the header on continuation pages (default true)." },
+        "header": { "$ref": "#/$defs/node", "description": "Optional band printed when the group opens (section node, repeat-box-relative frame, no role)." },
+        "footer": { "$ref": "#/$defs/node", "description": "Optional band printed when the group closes." }
+      }
+    },
+    "repeatSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["collectionPath", "alias"],
+      "description": "The repeat node's iteration source. Children bind to the loop alias. A repeat node without repeat follows the v1 unbound rule: children render once + placeholder/warning.",
+      "properties": {
+        "collectionPath": { "type": "string", "minLength": 1, "description": "Path of the array to iterate." },
+        "alias": { "type": "string", "minLength": 1, "description": "Loop alias visible to descendant bindings and scripts." },
+        "groups": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/groupDef" },
+          "description": "Ordered group levels (outermost first). Positioned-only; evaluated by the paginator (sort, break, bands, group totals)."
+        },
+        "filter": {
+          "$ref": "#/$defs/expr",
+          "description": "Row selection: a row stays in the repeat's row source where the script evaluates truthy. Absent = no filter."
+        }
+      }
+    },
+    "conditionSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fieldPath", "operator"],
+      "description": "The conditional node's declarative guard: children render when it holds against the data (loop-alias-first).",
+      "properties": {
+        "fieldPath": { "type": "string", "minLength": 1 },
+        "operator": { "type": "string", "minLength": 1, "description": "Known: truthy | falsy | equals | notEquals (equals/notEquals require the scalar value; truthy/falsy must not carry one). Open set: unknown values are preserved, reported as validation warnings and degrade honestly (children once + placeholder + warning)." },
+        "value": { "type": ["string", "number", "boolean"], "description": "Scalar literal compared by equals/notEquals." }
+      }
+    },
+    "hideWhen": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/expr" }
+      ],
+      "description": "Visibility guard with SUPPRESS semantics: the node (and subtree) is hidden where the script evaluates truthy. null = the guard exists but could not be lowered: the node stays hidden and the ledger keeps the Open row with the source payload. Absent = always visible."
+    },
+    "imageSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "description": "The image node's source - hybrid: a relative path from the .rpts file (external asset, recommended under assets/) or a data: URI (embedded, base64). The engine handles both forms in every consumer.",
+      "properties": {
+        "source": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9 ._~-]*/)*[A-Za-z0-9][A-Za-z0-9 ._~-]*(?:\\.[A-Za-z0-9._~-]+)?$",
+              "description": "Relative path from the .rpts file: segments joined by single '/', no leading '/', no '..', no drive letters, no backslashes. Unique case-insensitively across the document."
+            },
+            {
+              "type": "string",
+              "pattern": "^data:image/(?:png|jpe?g|gif|webp|bmp|svg\\+xml);base64,[A-Za-z0-9+/]+={0,2}$",
+              "description": "Embedded image: base64 data URI with a recognized image media type."
+            }
+          ]
+        },
+        "fit": { "enum": ["contain", "cover", "fill"], "default": "contain", "description": "CSS object-fit mapping (fill distorts to the box)." }
+      }
+    },
+    "tableCell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["children"],
+      "properties": {
+        "children": { "type": "array", "items": { "$ref": "#/$defs/node" }, "description": "Leaf nodes (text/field/image/checkbox/barcode) - full nodes with ids, data sources and guards." },
+        "colSpan": { "type": "integer", "minimum": 1, "default": 1 },
+        "rowSpan": { "type": "integer", "minimum": 1, "default": 1 },
+        "styleHints": { "$ref": "#/$defs/styleHints" }
+      }
+    },
+    "tableRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cells"],
+      "properties": {
+        "cells": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/tableCell" } }
+      }
+    },
+    "tableDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["columns", "rows"],
+      "description": "The table grid: columns in mm (one entry per column), rows of spanned cells. Cell content is leaf content; collisions and overflows are producer lies (validate rejects).",
+      "properties": {
+        "columns": { "type": "array", "minItems": 1, "items": { "type": "number", "exclusiveMinimum": 0 } },
+        "rows": { "type": "array", "items": { "$ref": "#/$defs/tableRow" } }
+      }
+    },
+    "checkboxDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The closed checkbox def (empty by design): the kind carries the semantics, the node's data source carries the boolean value."
+    },
+    "barcodeDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbology"],
+      "description": "The closed barcode def; the value resolves through the node's data source.",
+      "properties": {
+        "symbology": { "enum": ["code128", "code39", "ean13", "qr"] }
+      }
+    },
+    "crosstabDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rowKeyPath", "colKeyPath", "measurePath", "agg"],
+      "description": "The closed 1x1x1 pivot shape; the matrix is computed at render time from the row source and never stored.",
+      "properties": {
+        "rowKeyPath": { "type": "string", "minLength": 1 },
+        "colKeyPath": { "type": "string", "minLength": 1 },
+        "measurePath": { "type": "string", "description": "Empty is legal only for count/countDistinct." },
+        "agg": { "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"] },
+        "totals": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "perRow": { "type": "boolean" },
+            "perColumn": { "type": "boolean" }
+          }
+        },
+        "grid": { "type": "boolean", "description": "Import-only: pinned cell border between cells." },
+        "suppressEmptyRows": { "type": "boolean" },
+        "suppressEmptyColumns": { "type": "boolean" }
+      }
+    },
+    "chartDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "categoryPath", "series"],
+      "description": "The closed chart shape; points are aggregated at render time from the row source and never stored.",
+      "properties": {
+        "kind": { "enum": ["bar", "line", "pie"] },
+        "categoryPath": { "type": "string", "minLength": 1 },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "agg"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "agg": { "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"] }
+            }
+          }
+        }
+      }
+    },
+    "fieldFormat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "pattern"],
+      "description": "Display format over the closed token grammar (rpt_core::check_format_pattern; validate rejects anything else).",
+      "properties": {
+        "kind": { "enum": ["number", "date", "boolean"] },
+        "pattern": { "type": "string", "minLength": 1 }
+      }
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "type"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "type": { "enum": ["string", "number", "date", "boolean"] },
+        "label": { "type": "string", "description": "Display label." },
+        "description": { "type": "string", "description": "Human/AI-facing meaning of the field." },
+        "sourceId": { "$ref": "#/$defs/nameId", "description": "References dataSources[].id (validated)." },
+        "format": { "$ref": "#/$defs/fieldFormat" },
+        "prompt": { "type": "string", "minLength": 1, "description": "Parameter prompt text (hosts show it when asking for a value)." },
+        "default": { "type": ["string", "number", "boolean"], "description": "Parameter default value (scalar)." },
+        "multi": { "type": "boolean", "description": "Parameter accepts multiple values (binds as an array)." }
+      }
+    },
+    "dataSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nameId", "description": "Unique data source id; referenced by fields[].sourceId." },
+        "kind": { "type": "string", "minLength": 1, "description": "Open set: sql | nosql | rest | file | host-defined. Documentation only." },
+        "description": { "type": "string", "description": "What this source provides, for humans and AI agents." },
+        "query": { "type": "string", "description": "Source query/endpoint text as DOCUMENTATION. rpt-studio never executes it." }
+      }
+    },
+    "total": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "fieldPath", "scope"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nameId", "description": "Total id referenced by display nodes' totalId, script total(\"id\") and exporter engine calls (rs-total / Totals[\"id\"] / totals.id)." },
+        "kind": {
+          "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP", "runningValue", "rowNumber"],
+          "description": "The fixed aggregate list (WP4). Readers tolerate unknown values as additive enums (honest placeholder + validation warning), importers never write them."
+        },
+        "fieldPath": { "type": "string", "description": "Aggregated field, resolved row-relative against the row source. Empty only for count/rowNumber." },
+        "scope": { "enum": ["report", "group", "page"], "description": "Bucket: report (never resets), page (positioned runtime resets at page boundaries), group (resets when resetOn changes - needs repeat group evaluation, WP8)." },
+        "resetOn": { "type": "string", "minLength": 1, "description": "Group scope only: the key path whose change between consecutive rows resets the bucket. Must name a groups[] key of the row source." }
+      }
+    },
+    "lossEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["catalogId", "status", "sourceRef", "occurrenceId"],
+      "properties": {
+        "catalogId": { "type": "string", "description": "LOSS-MAP row id (repeatable across importers)." },
+        "status": { "enum": ["open", "outOfScope"], "description": "open: payload carries the source blob. outOfScope: closed reason in message (hostData | fontLicense | foreignRuntime | nativeLibrary)." },
+        "sourceRef": { "type": "string", "description": "Stable source anchor; same-family collisions get '#2' suffixes." },
+        "occurrenceId": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "sha256(catalogId + NUL + sourceRef) first 16 hex chars. Unique within the file; re-import reuses it to reapply decisions." },
+        "message": { "type": "string", "description": "Human-readable note; mandatory for entries without a payload." },
+        "payload": { "type": "string", "description": "Source blob for open entries (formula text, pattern, coordinates, ...)." },
+        "nodeIds": { "type": "array", "items": { "$ref": "#/$defs/nodeId" }, "description": "Canvas jump hint; may dangle." }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["occurrenceId", "catalogId", "sourceRef", "patch"],
+      "properties": {
+        "occurrenceId": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "catalogId": { "type": "string" },
+        "sourceRef": { "type": "string" },
+        "patch": { "description": "Import-side patch to reapply (JSON). Shape owned by the capability that resolves the row." }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "description": "Document tree node. v2: data sources are inlined (data/repeat/condition/hideWhen/totalId); label/notes are the AI-facing annotation channel; positioned nodes carry frame (+ optional coherent gridRef), role (sections), behavior.",
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "kind": {
+          "enum": ["section", "text", "field", "repeat", "conditional", "image", "table", "checkbox", "barcode", "crosstab", "chart"],
+          "description": "section: container. text: literal text or rich runs (never evaluated as template syntax). field: data placeholder (data/totalId). repeat: container iterated per its repeat spec. conditional: container guarded by its condition. image: asset reference or embedded data URI. table: grid of leaf cells. checkbox/barcode/crosstab/chart: the closed leaf kinds of D014."
+        },
+        "label": { "type": "string", "description": "Human/AI-facing display name (outlines, semantic views, props panel). Not rendered." },
+        "notes": { "type": "string", "description": "Free annotation - typically AI-to-AI editing guidance. Not rendered." },
+        "text": { "type": "string", "description": "Literal text of a text node (exactly one of text/runs)." },
+        "runs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/run" }, "description": "Rich content alternative to text (exactly one of text/runs)." },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" },
+          "description": "Ordered children (section/repeat/conditional). z-order = sibling order."
+        },
+        "styleHints": { "$ref": "#/$defs/styleHints" },
+        "frame": { "$ref": "#/$defs/frame" },
+        "gridRef": { "$ref": "#/$defs/gridRef" },
+        "role": { "$ref": "#/$defs/role" },
+        "behavior": { "$ref": "#/$defs/behavior" },
+        "hideWhen": { "$ref": "#/$defs/hideWhen" },
+        "data": { "$ref": "#/$defs/nodeData", "description": "Value-bearing leaves only (field/checkbox/barcode); at most one data source per node." },
+        "totalId": { "$ref": "#/$defs/nameId", "description": "Field nodes only: the node displays this total (carries no data; at most one total per node)." },
+        "repeat": { "$ref": "#/$defs/repeatSpec" },
+        "condition": { "$ref": "#/$defs/conditionSpec" },
+        "image": { "$ref": "#/$defs/imageSpec" },
+        "table": { "$ref": "#/$defs/tableDef" },
+        "checkbox": { "$ref": "#/$defs/checkboxDef" },
+        "barcode": { "$ref": "#/$defs/barcodeDef" },
+        "crosstab": { "$ref": "#/$defs/crosstabDef" },
+        "chart": { "$ref": "#/$defs/chartDef" }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "text" } } }, "then": { "oneOf": [{ "required": ["text"] }, { "required": ["runs"] }] } },
+        { "if": { "properties": { "kind": { "const": "table" } } }, "then": { "required": ["table"] } },
+        { "if": { "properties": { "kind": { "const": "checkbox" } } }, "then": { "required": ["checkbox"] } },
+        { "if": { "properties": { "kind": { "const": "barcode" } } }, "then": { "required": ["barcode"] } },
+        { "if": { "properties": { "kind": { "const": "crosstab" } } }, "then": { "required": ["crosstab"] } },
+        { "if": { "properties": { "kind": { "const": "chart" } } }, "then": { "required": ["chart"] } },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "field" } } } },
+          "then": { "properties": { "totalId": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "enum": ["field", "checkbox", "barcode"] } } } },
+          "then": { "properties": { "data": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "repeat" } } } },
+          "then": { "properties": { "repeat": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "conditional" } } } },
+          "then": { "properties": { "condition": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "image" } } } },
+          "then": { "properties": { "image": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "section" } } } },
+          "then": { "properties": { "role": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "table" } } } },
+          "then": { "properties": { "table": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "checkbox" } } } },
+          "then": { "properties": { "checkbox": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "barcode" } } } },
+          "then": { "properties": { "barcode": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "crosstab" } } } },
+          "then": { "properties": { "crosstab": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "chart" } } } },
+          "then": { "properties": { "chart": false } }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["text", "field", "image", "checkbox", "barcode", "crosstab", "chart"] } } },
+          "then": { "properties": { "children": false } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "field" } } },
+          "then": { "not": { "required": ["data", "totalId"] } }
+        }
+      ]
+    }
+  }
+}

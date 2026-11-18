@@ -1,0 +1,37 @@
+[package]
+name = "rpt-runtime-wasm"
+description = "rpt-studio wasm facade for the client runtime: render_to_html / render_to_pdf / sample_data / eval_expr."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Host-only document surface (migrate/validate/write, D015 / WP20). The client
+# runtime does not need it: keeping it out of the web build avoids pulling the
+# full v2 serializer into the browser bundle. `npm run build:wasm` enables it
+# for the extension host's node build; `build:wasm:web` does not.
+host = []
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+rpt-expr = { path = "../rpt-expr" }
+rpt-export-core = { path = "../rpt-export-core" }
+rpt-runtime-core = { path = "../rpt-runtime-core" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+wasm-bindgen = "0.2"
+
+# rhai (via rpt-expr) pulls ahash → getrandom; on wasm32 the `wasm_js` backend
+# feature must be enabled explicitly (see .cargo/config.toml for the cfg flag).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+# binaryen's wasm-opt crashes on the rhai-carrying module (exit 0xc0000409);
+# the module ships unoptimized (size is not the constraint here).
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

@@ -1,0 +1,34 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // F5 (Start Debugging) can abort the dev host's extension host right
+      // after launch on Windows (exit code 134, ~1s after "Loading
+      // development extension", before any extension code runs) — an
+      // upstream js-debug attach bug: microsoft/vscode#336233 (intermittent
+      // on 1.145; the crashed window gets no exthost log folder and no
+      // crashpad dump). It is not caused by the extension under development.
+      // Stable alternatives:
+      //   1. Ctrl+F5 (Run Without Debugging) on this configuration, or
+      //   2. launch the dev host from the CLI with
+      //      code --extensionDevelopmentPath=<repo>/extension --inspect-extensions=9333
+      //      then use the attach configuration below.
+      "name": "Run rpt-studio extension",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}/extension"],
+      "outFiles": ["${workspaceFolder}/extension/dist/**/*.js"],
+      "preLaunchTask": "npm: compile"
+    },
+    {
+      // Workaround for microsoft/vscode#336233: the dev host is started from
+      // the CLI (see the comment above) without the js-debug injection that
+      // aborts it; this configuration attaches a debugger to its extension
+      // host on port 9333.
+      "name": "Attach to rpt-studio dev host (CLI launch, port 9333)",
+      "type": "node",
+      "request": "attach",
+      "port": 9333
+    }
+  ]
+}

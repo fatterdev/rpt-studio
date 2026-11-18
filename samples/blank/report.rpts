@@ -1,0 +1,105 @@
+{
+  "schemaVersion": "0",
+  "layout": "flow",
+  "meta": {
+    "name": "Blank report",
+    "description": "Minimal neutral fixture validating IR v0 (docs/ir-schema.json)."
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": {
+      "top": 20,
+      "right": 15,
+      "bottom": 20,
+      "left": 15
+    },
+    "runningHeader": "{{reportName}}",
+    "showPageNumbers": true
+  },
+  "fields": [
+    {
+      "path": "customer.name",
+      "type": "string",
+      "label": "Customer name"
+    },
+    {
+      "path": "customer.country",
+      "type": "string",
+      "label": "Country"
+    },
+    {
+      "path": "item.sku",
+      "type": "string",
+      "label": "SKU"
+    },
+    {
+      "path": "item.qty",
+      "type": "number",
+      "label": "Quantity"
+    }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "children": [
+      {
+        "id": "docTitle",
+        "kind": "text",
+        "text": "Invoice"
+      },
+      {
+        "id": "customerName",
+        "kind": "field"
+      },
+      {
+        "id": "customerCountry",
+        "kind": "field"
+      },
+      {
+        "id": "itemsBlock",
+        "kind": "repeat",
+        "children": [
+          {
+            "id": "itemSku",
+            "kind": "field"
+          },
+          {
+            "id": "itemQty",
+            "kind": "field"
+          }
+        ]
+      }
+    ]
+  },
+  "bindings": [
+    {
+      "nodeId": "customerName",
+      "fieldPath": "customer.name"
+    },
+    {
+      "nodeId": "customerCountry",
+      "fieldPath": "customer.country"
+    },
+    {
+      "nodeId": "itemSku",
+      "fieldPath": "item.sku"
+    },
+    {
+      "nodeId": "itemQty",
+      "fieldPath": "item.qty"
+    }
+  ],
+  "repeats": [
+    {
+      "nodeId": "itemsBlock",
+      "collectionPath": "items",
+      "alias": "item"
+    }
+  ],
+  "conditions": [],
+  "visibilities": [],
+  "losses": [],
+  "decisions": [],
+  "totals": [],
+  "assets": []
+}

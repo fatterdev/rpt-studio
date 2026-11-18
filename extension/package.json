@@ -1,0 +1,728 @@
+{
+  "name": "rpt-studio",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
+  "version": "0.0.1",
+  "publisher": "fatterdev",
+  "author": "fatterdev <dev@fatter.dev>",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fatterdev/rpt-studio"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "report",
+    "report designer",
+    "paginated reports",
+    "print",
+    "pdf",
+    "templates",
+    "handlebars",
+    "razor",
+    "liquid",
+    "vue",
+    "crystal reports",
+    "ssrs",
+    "rdl",
+    "jrxml",
+    "birt",
+    "fastreport",
+    "stimulsoft",
+    "devexpress"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "rpt-studio.mcp",
+        "label": "rpt-studio"
+      }
+    ],
+    "customEditors": [
+      {
+        "viewType": "rptStudio.designerEditor",
+        "displayName": "rpt-studio Designer",
+        "selector": [
+          {
+            "filenamePattern": "*.rpts"
+          },
+          {
+            "filenamePattern": "*.rptz"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rptStudio",
+          "title": "%viewContainer.title%",
+          "icon": "assets/icons/rpt-studio.svg"
+        }
+      ]
+    },
+    "views": {
+      "rptStudio": [
+        {
+          "id": "rptStudio.reportsets",
+          "name": "%view.reportsets%"
+        },
+        {
+          "id": "rptStudio.toolbox",
+          "name": "%view.toolbox%"
+        },
+        {
+          "id": "rptStudio.outline",
+          "name": "%view.outline%"
+        },
+        {
+          "id": "rptStudio.refs",
+          "name": "%view.refs%"
+        },
+        {
+          "id": "rptStudio.props",
+          "name": "%view.props%",
+          "type": "webview"
+        },
+        {
+          "id": "rptStudio.losses",
+          "name": "%view.losses%",
+          "type": "webview"
+        },
+        {
+          "id": "rptStudio.problems",
+          "name": "%view.problems%"
+        },
+        {
+          "id": "rptStudio.actions",
+          "name": "%view.actions%"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "rpt-studio.mcpInfo",
+        "title": "%command.mcpInfo%"
+      },
+      {
+        "command": "rpt-studio.importCrystal",
+        "title": "%command.importCrystal%"
+      },
+      {
+        "command": "rpt-studio.importRdl",
+        "title": "%command.importRdl%"
+      },
+      {
+        "command": "rpt-studio.importJrxml",
+        "title": "%command.importJrxml%"
+      },
+      {
+        "command": "rpt-studio.importBirt",
+        "title": "%command.importBirt%"
+      },
+      {
+        "command": "rpt-studio.importFrx",
+        "title": "%command.importFrx%"
+      },
+      {
+        "command": "rpt-studio.importMrt",
+        "title": "%command.importMrt%"
+      },
+      {
+        "command": "rpt-studio.importRepx",
+        "title": "%command.importRepx%"
+      },
+      {
+        "command": "rpt-studio.openDesigner",
+        "title": "%command.openDesigner%",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "rpt-studio.saveReport",
+        "title": "%command.saveReport%",
+        "icon": "$(save)"
+      },
+      {
+        "command": "rpt-studio.revertReport",
+        "title": "%command.revertReport%",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "rpt-studio.previewPaged",
+        "title": "%command.previewPaged%",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "rpt-studio.toggleDataView",
+        "title": "%command.toggleDataView%",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "rpt-studio.exportAs",
+        "title": "%command.exportAs%",
+        "icon": "$(export)"
+      },
+      {
+        "command": "rpt-studio.batchImport",
+        "title": "%command.batchImport%"
+      },
+      {
+        "command": "rpt-studio.batchExport",
+        "title": "%command.batchExport%"
+      },
+      {
+        "command": "rpt-studio.batchConvert",
+        "title": "%command.batchConvert%"
+      },
+      {
+        "command": "rpt-studio.bundleRuntime",
+        "title": "%command.bundleRuntime%"
+      },
+      {
+        "command": "rpt-studio.packageReport",
+        "title": "%command.packageReport%"
+      },
+      {
+        "command": "rpt-studio.convertToRptz",
+        "title": "%command.convertToRptz%"
+      },
+      {
+        "command": "rpt-studio.convertToRpts",
+        "title": "%command.convertToRpts%"
+      },
+      {
+        "command": "rpt-studio.normalizeToFiles",
+        "title": "%command.normalizeToFiles%"
+      },
+      {
+        "command": "rpt-studio.normalizeToEmbedded",
+        "title": "%command.normalizeToEmbedded%"
+      },
+      {
+        "command": "rpt-studio.editSampleData",
+        "title": "%command.editSampleData%",
+        "icon": "$(json)"
+      },
+      {
+        "command": "rpt-studio.resolveReportsetAmbiguity",
+        "title": "%command.resolveReportsetAmbiguity%"
+      },
+      {
+        "command": "rpt-studio.writeLossLedger",
+        "title": "%command.writeLossLedger%"
+      },
+      {
+        "command": "rpt-studio.newReportset",
+        "title": "%command.newReportset%",
+        "icon": "$(add)"
+      },
+      {
+        "command": "rpt-studio.openReportset",
+        "title": "%command.openReportset%"
+      },
+      {
+        "command": "rpt-studio.setWorkingReportset",
+        "title": "%command.setWorkingReportset%"
+      },
+      {
+        "command": "rpt-studio.revealReportset",
+        "title": "%command.revealReportset%"
+      },
+      {
+        "command": "rpt-studio.refreshReportsets",
+        "title": "%command.refreshReportsets%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rpt-studio.refreshRefs",
+        "title": "%command.refreshRefs%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rpt-studio.refreshOutline",
+        "title": "%command.refreshOutline%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rpt-studio.insertBlock",
+        "title": "%command.insertBlock%",
+        "icon": "$(add)"
+      },
+      {
+        "command": "rpt-studio.selectBlock",
+        "title": "%command.selectBlock%"
+      },
+      {
+        "command": "rpt-studio.insertField",
+        "title": "%command.insertField%",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "rpt-studio.bindField",
+        "title": "%command.bindField%",
+        "icon": "$(link)"
+      },
+      {
+        "command": "rpt-studio.renameBlock",
+        "title": "%command.renameBlock%",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "rpt-studio.duplicateBlock",
+        "title": "%command.duplicateBlock%",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "rpt-studio.deleteBlock",
+        "title": "%command.deleteBlock%",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "rpt-studio.wrapInRepeat",
+        "title": "%command.wrapInRepeat%",
+        "icon": "$(repeat)"
+      },
+      {
+        "command": "rpt-studio.toggleGrid",
+        "title": "%command.toggleGrid%",
+        "icon": "$(layout-panel)"
+      },
+      {
+        "command": "rpt-studio.cycleUnit",
+        "title": "%command.cycleUnit%",
+        "icon": "$(symbol-ruler)"
+      },
+      {
+        "command": "rpt-studio.toggleRulers",
+        "title": "%command.toggleRulers%",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "rpt-studio.toggleSmartGuides",
+        "title": "%command.toggleSmartGuides%",
+        "icon": "$(target)"
+      },
+      {
+        "command": "rpt-studio.setGridSize",
+        "title": "%command.setGridSize%",
+        "icon": "$(pencil)"
+      },
+      {
+        "command": "rpt-studio.precisionMenu",
+        "title": "%command.precisionMenu%",
+        "icon": "$(symbol-ruler)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "rpt-studio.toggleDataView",
+        "key": "ctrl+alt+d",
+        "when": "activeCustomEditorId == rptStudio.designerEditor"
+      },
+      {
+        "command": "rpt-studio.toggleGrid",
+        "key": "ctrl+alt+g",
+        "when": "activeCustomEditorId == rptStudio.designerEditor"
+      },
+      {
+        "command": "rpt-studio.cycleUnit",
+        "key": "ctrl+alt+m",
+        "when": "activeCustomEditorId == rptStudio.designerEditor"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "rpt-studio.saveReport",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.revertReport",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@5"
+        },
+        {
+          "command": "rpt-studio.toggleDataView",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rpt-studio.toggleGrid",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rpt-studio.cycleUnit",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@4"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "rpt-studio.newReportset",
+          "when": "view == rptStudio.reportsets",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.openDesigner",
+          "when": "view == rptStudio.reportsets && rptStudio.hasWorkingReportset",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rpt-studio.previewPaged",
+          "when": "view == rptStudio.reportsets && rptStudio.hasWorkingReportset",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rpt-studio.refreshReportsets",
+          "when": "view == rptStudio.reportsets",
+          "group": "navigation@4"
+        },
+        {
+          "command": "rpt-studio.refreshRefs",
+          "when": "view == rptStudio.refs",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.refreshOutline",
+          "when": "view == rptStudio.outline",
+          "group": "navigation@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "rpt-studio.openReportset",
+          "when": "view == rptStudio.reportsets",
+          "group": "9_open@1"
+        },
+        {
+          "command": "rpt-studio.previewPaged",
+          "when": "view == rptStudio.reportsets",
+          "group": "9_open@2"
+        },
+        {
+          "command": "rpt-studio.exportAs",
+          "when": "view == rptStudio.reportsets",
+          "group": "9_open@3"
+        },
+        {
+          "command": "rpt-studio.revealReportset",
+          "when": "view == rptStudio.reportsets",
+          "group": "9_open@4"
+        },
+        {
+          "command": "rpt-studio.packageReport",
+          "when": "view == rptStudio.reportsets",
+          "group": "2_form@1"
+        },
+        {
+          "command": "rpt-studio.convertToRptz",
+          "when": "view == rptStudio.reportsets",
+          "group": "2_form@2"
+        },
+        {
+          "command": "rpt-studio.convertToRpts",
+          "when": "view == rptStudio.reportsets",
+          "group": "2_form@3"
+        },
+        {
+          "command": "rpt-studio.normalizeToFiles",
+          "when": "view == rptStudio.reportsets",
+          "group": "2_form@4"
+        },
+        {
+          "command": "rpt-studio.normalizeToEmbedded",
+          "when": "view == rptStudio.reportsets",
+          "group": "2_form@5"
+        },
+        {
+          "command": "rpt-studio.editSampleData",
+          "when": "view == rptStudio.reportsets",
+          "group": "9_open@5"
+        },
+        {
+          "command": "rpt-studio.resolveReportsetAmbiguity",
+          "when": "view == rptStudio.reportsets && viewItem == reportsetAmbiguous",
+          "group": "2_form@6"
+        },
+        {
+          "command": "rpt-studio.setWorkingReportset",
+          "when": "view == rptStudio.reportsets && viewItem == reportset",
+          "group": "1_mod@1"
+        },
+        {
+          "command": "rpt-studio.insertBlock",
+          "when": "view == rptStudio.toolbox",
+          "group": "9_insert@1"
+        },
+        {
+          "command": "rpt-studio.insertField",
+          "when": "view == rptStudio.refs && (viewItem == refsBinding || viewItem == refsField || viewItem == refsUnused)",
+          "group": "1_bind@1"
+        },
+        {
+          "command": "rpt-studio.bindField",
+          "when": "view == rptStudio.refs && (viewItem == refsBinding || viewItem == refsField || viewItem == refsUnused) && rptStudio.selectionKind == Field",
+          "group": "1_bind@2"
+        },
+        {
+          "command": "rpt-studio.renameBlock",
+          "when": "view == rptStudio.outline && viewItem =~ /outlineItem/",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "rpt-studio.duplicateBlock",
+          "when": "view == rptStudio.outline && viewItem =~ /outlineItem/",
+          "group": "1_edit@2"
+        },
+        {
+          "command": "rpt-studio.wrapInRepeat",
+          "when": "view == rptStudio.outline && viewItem =~ /outlineItem/",
+          "group": "1_edit@3"
+        },
+        {
+          "command": "rpt-studio.deleteBlock",
+          "when": "view == rptStudio.outline && viewItem =~ /outlineItem/",
+          "group": "2_delete@1"
+        },
+        {
+          "command": "rpt-studio.bindField",
+          "when": "view == rptStudio.outline && viewItem =~ /outlineBinding/",
+          "group": "1_bind@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "rpt-studio.precisionMenu",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.openReportset",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.setWorkingReportset",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.revealReportset",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.refreshReportsets",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.refreshRefs",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.refreshOutline",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.insertBlock",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.selectBlock",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.renameBlock",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.duplicateBlock",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.deleteBlock",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.wrapInRepeat",
+          "when": "false"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "rptStudio.reportsets",
+        "contents": "%welcome.0%",
+        "when": "workspaceFolderCount == 0"
+      },
+      {
+        "view": "rptStudio.reportsets",
+        "contents": "%welcome.1%",
+        "when": "workspaceFolderCount != 0"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "rptStudio.gettingStarted",
+        "title": "%walkthrough.title%",
+        "description": "%walkthrough.description%",
+        "steps": [
+          {
+            "id": "create",
+            "title": "%walkthrough.create.title%",
+            "description": "%walkthrough.create.description%",
+            "media": {
+              "markdown": "walkthrough/create.md"
+            },
+            "completionEvents": [
+              "onCommand:rpt-studio.newReportset",
+              "onCommand:rpt-studio.openDesigner"
+            ]
+          },
+          {
+            "id": "content",
+            "title": "%walkthrough.content.title%",
+            "description": "%walkthrough.content.description%",
+            "media": {
+              "markdown": "walkthrough/content.md"
+            },
+            "completionEvents": [
+              "onView:rptStudio.toolbox"
+            ]
+          },
+          {
+            "id": "precision",
+            "title": "%walkthrough.precision.title%",
+            "description": "%walkthrough.precision.description%",
+            "media": {
+              "markdown": "walkthrough/precision.md"
+            },
+            "completionEvents": [
+              "onCommand:rpt-studio.precisionMenu"
+            ]
+          },
+          {
+            "id": "preview",
+            "title": "%walkthrough.preview.title%",
+            "description": "%walkthrough.preview.description%",
+            "media": {
+              "markdown": "walkthrough/preview.md"
+            },
+            "completionEvents": [
+              "onCommand:rpt-studio.previewPaged"
+            ]
+          },
+          {
+            "id": "export",
+            "title": "%walkthrough.export.title%",
+            "description": "%walkthrough.export.description%",
+            "media": {
+              "markdown": "walkthrough/export.md"
+            },
+            "completionEvents": [
+              "onCommand:rpt-studio.exportAs",
+              "onCommand:rpt-studio.bundleRuntime"
+            ]
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "%config.title%",
+      "properties": {
+        "rpt-studio.defaultExporter": {
+          "type": "string",
+          "default": "",
+          "description": "%config.rpt-studio.defaultExporter.description%"
+        },
+        "rpt-studio.razorModelNamespace": {
+          "type": "string",
+          "default": "RptStudio.Reports",
+          "description": "%config.rpt-studio.razorModelNamespace.description%"
+        },
+        "rpt-studio.batchDir": {
+          "type": "string",
+          "default": "imports",
+          "description": "%config.rpt-studio.batchDir.description%"
+        },
+        "rpt-studio.editorUnit": {
+          "type": "string",
+          "enum": [
+            "mm",
+            "cm",
+            "in",
+            "pt",
+            "px"
+          ],
+          "enumDescriptions": [
+            "%config.rpt-studio.editorUnit.enum.0%",
+            "%config.rpt-studio.editorUnit.enum.1%",
+            "%config.rpt-studio.editorUnit.enum.2%",
+            "%config.rpt-studio.editorUnit.enum.3%",
+            "%config.rpt-studio.editorUnit.enum.4%"
+          ],
+          "default": "mm",
+          "description": "%config.rpt-studio.editorUnit.description%"
+        },
+        "rpt-studio.gridSize": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0.5,
+          "description": "%config.rpt-studio.gridSize.description%"
+        },
+        "rpt-studio.showGrid": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.rpt-studio.showGrid.description%"
+        },
+        "rpt-studio.showRulers": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.rpt-studio.showRulers.description%"
+        },
+        "rpt-studio.showSmartGuides": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.rpt-studio.showSmartGuides.description%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.mjs && node webview/build.mjs && tsc --noEmit && tsc -p webview/tsconfig.json --noEmit",
+    "test": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-canvasBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-import.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs",
+    "build:wasm": "wasm-pack build ../crates/rpt-import-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-import --out-name rpt-import && wasm-pack build ../crates/rpt-export-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-export --out-name rpt-export && wasm-pack build ../crates/rpt-runtime-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-runtime --out-name rpt-runtime -- --features host && node -e \"['rpt-import','rpt-export','rpt-runtime'].forEach(d=>require('fs').rmSync('vendor/'+d+'/.gitignore',{force:true}))\" && node scripts/optimize-wasm.mjs",
+    "build:wasm:web": "wasm-pack build ../crates/rpt-runtime-wasm --target web --release --out-dir ../../extension/runtime/wasm --out-name rpt-runtime && node scripts/optimize-wasm.mjs && npm --prefix runtime run build",
+    "build:runtime": "npm --prefix runtime run build",
+    "watch": "node esbuild.mjs --watch",
+    "build:webview": "node webview/build.mjs",
+    "assets:capture": "node scripts/capture-assets.mjs --screenshots",
+    "package": "node -e \"require('fs').copyFileSync('../LICENSE','LICENSE')\" && node esbuild.mjs --production && node webview/build.mjs && npx --yes @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/vscode": "^1.90.0",
+    "axe-core": "^4.14.0",
+    "esbuild": "^0.23.0",
+    "happy-dom": "^20.14.6",
+    "pagedjs": "^0.4.3",
+    "puppeteer": "^25.16.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.5.4",
+    "wasm-opt": "^2.0.1"
+  }
+}

@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Report xmlns="http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition" xmlns:rd="http://schemas.microsoft.com/SQLServer/reporting/reportdesigner">
+  <Description>Neutral order-summary sample for the RDL import smoke path.</Description>
+  <DataSources>
+    <DataSource Name="Main">
+      <ConnectionProperties>
+        <DataProvider>SQL</DataProvider>
+        <ConnectString />
+      </ConnectionProperties>
+    </DataSource>
+  </DataSources>
+  <DataSets>
+    <DataSet Name="Lines">
+      <Query>
+        <DataSourceReference>Main</DataSourceReference>
+        <CommandText>SELECT Name, Qty, Price, OrderedOn FROM OrderLines</CommandText>
+      </Query>
+      <Fields>
+        <Field Name="Name">
+          <TypeName>System.String</TypeName>
+        </Field>
+        <Field Name="Qty">
+          <TypeName>System.Int32</TypeName>
+        </Field>
+        <Field Name="Price">
+          <TypeName>System.Decimal</TypeName>
+        </Field>
+        <Field Name="OrderedOn">
+          <TypeName>System.DateTime</TypeName>
+        </Field>
+        <Field Name="Flag">
+          <TypeName>System.Boolean</TypeName>
+        </Field>
+      </Fields>
+    </DataSet>
+  </DataSets>
+  <ReportParameters>
+    <ReportParameter Name="Title">
+      <DataType>String</DataType>
+      <Prompt>Report title</Prompt>
+    </ReportParameter>
+  </ReportParameters>
+  <Page>
+    <PageWidth>8.5in</PageWidth>
+    <PageHeight>11in</PageHeight>
+    <PageMargins>
+      <Top>0.5in</Top>
+      <Bottom>0.5in</Bottom>
+      <Left>1in</Left>
+      <Right>1in</Right>
+    </PageMargins>
+    <PageHeader>
+      <ReportItems>
+        <Textbox Name="HdrReportName">
+          <Value>=Globals!ReportName</Value>
+        </Textbox>
+        <Textbox Name="HdrSubtitle">
+          <Value>Order summary</Value>
+        </Textbox>
+      </ReportItems>
+    </PageHeader>
+    <PageFooter>
+      <ReportItems>
+        <Textbox Name="FooterPage">
+          <Value>=Globals!PageNumber</Value>
+        </Textbox>
+      </ReportItems>
+    </PageFooter>
+  </Page>
+  <Body>
+    <ReportItems>
+      <Textbox Name="Title">
+        <Value>=Parameters!Title.Value</Value>
+        <Style>
+          <FontWeight>Bold</FontWeight>
+          <FontSize>16pt</FontSize>
+        </Style>
+      </Textbox>
+      <Tablix Name="LineTable">
+        <DataSetName>Lines</DataSetName>
+        <TablixBody>
+          <TablixColumns>
+            <TablixColumn>
+              <Width>2in</Width>
+            </TablixColumn>
+            <TablixColumn>
+              <Width>1.5in</Width>
+            </TablixColumn>
+          </TablixColumns>
+          <TablixRows>
+            <TablixRow>
+              <Height>0.25in</Height>
+              <TablixCells>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="LblName">
+                      <Value>Name</Value>
+                      <Style>
+                        <FontWeight>Bold</FontWeight>
+                      </Style>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="LblQty">
+                      <Value>Qty</Value>
+                      <Style>
+                        <FontWeight>Bold</FontWeight>
+                        <TextAlign>Right</TextAlign>
+                      </Style>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+              </TablixCells>
+            </TablixRow>
+            <TablixRow>
+              <Height>0.25in</Height>
+              <TablixCells>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="ValName">
+                      <Value>=Fields!Name.Value</Value>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="ValQty">
+                      <Value>=Fields!Qty.Value</Value>
+                      <Style>
+                        <TextAlign>Right</TextAlign>
+                      </Style>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+              </TablixCells>
+            </TablixRow>
+            <TablixRow>
+              <Height>0.25in</Height>
+              <TablixCells>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="LblTotal">
+                      <Value>Total</Value>
+                      <Style>
+                        <FontWeight>Bold</FontWeight>
+                      </Style>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+                <TablixCell>
+                  <CellContents>
+                    <Textbox Name="ValTotal">
+                      <Value>=Sum(Fields!Qty.Value)</Value>
+                      <Style>
+                        <TextAlign>Right</TextAlign>
+                      </Style>
+                    </Textbox>
+                  </CellContents>
+                </TablixCell>
+              </TablixCells>
+            </TablixRow>
+          </TablixRows>
+        </TablixBody>
+        <TablixRowHierarchy>
+          <TablixMembers>
+            <TablixMember />
+            <TablixMember />
+            <TablixMember />
+          </TablixMembers>
+        </TablixRowHierarchy>
+      </Tablix>
+      <Chart Name="QtyChart" />
+    </ReportItems>
+  </Body>
+</Report>

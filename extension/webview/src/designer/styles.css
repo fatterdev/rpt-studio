@@ -1,0 +1,663 @@
+/* Paginated WYSIWYG canvas chrome: scroll container with real
+   page sheets, selection outline + block badge, page chip. Content/document
+   typography lives in ../shared/renderIr.css + the sheet defaults below. */
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--vscode-editor-background, #1e1e1e);
+  font-family: var(--vscode-font-family);
+}
+
+.rs-canvas {
+  padding: 24px 16px 64px;
+}
+
+/* The canvas is the keyboard surface (D017 / WP31): a visible focus ring is
+   mandatory even though the whole viewport is the target. */
+.rs-canvas:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: -2px;
+}
+
+.rs-loading {
+  padding: 24px;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* Hidden source container: renderIr output fed to the Paged.js chunker.
+   (The chunker source is now a detached element — see canvas.tsx.) */
+
+.rs-sheets {
+  width: max-content;
+  max-width: max-content;
+  margin: 0 auto;
+  position: relative; /* containing block of the precision layer */
+}
+
+/* Zoom wrapper (D017 / WP26c2, U4): the sheets render at 1:1 inside and are
+   scaled by a CSS transform; the wrapper is sized (canvas.tsx) to the scaled
+   result plus a strip for the rulers — which sit OUTSIDE the sheet box and
+   would be clipped by a wrapper that stopped at the sheet edge. `clip` (not
+   `hidden`) keeps the layout overflow out of the page's scroll area WITHOUT
+   turning the wrapper into a scroll container: `scrollIntoView` would
+   otherwise scroll the sheets inside the wrapper and invalidate every
+   viewport measurement the precision layer holds. */
+.rs-zoom {
+  position: relative;
+  margin: 0 auto;
+  overflow: clip;
+  box-sizing: content-box;
+  /* Fallback before the first measurement: the wrapper is exactly as wide as
+     the sheets (the inline width takes over once sheetSize is known). */
+  width: max-content;
+}
+
+/* Centering is the wrapper's job: inside it the sheets start at the content
+   box origin, which is also the transform origin. */
+.rs-zoom > .rs-sheets {
+  margin: 0;
+}
+
+/* Paper sheet frame: border, shadow, white page. */
+.pagedjs_page {
+  background: #ffffff;
+  border: 1px solid rgba(128, 128, 128, 0.45);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  margin: 0 auto 26px; /* room for the precision layer's horizontal rulers */
+  color: #1a1a1a;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 11pt;
+  line-height: 1.45;
+}
+
+/* The Paged.js content area anchors the sheet-nested overlay (margin guides). */
+.pagedjs_page .pagedjs_area {
+  position: relative;
+}
+
+.pagedjs_pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* Selection: outline + block badge on every chunked instance of the id. */
+.rs-selected {
+  outline: 2px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+  position: relative;
+}
+
+.rs-block-badge {
+  position: absolute;
+  top: -17px;
+  left: 0;
+  z-index: 6;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--rs-text-xs);
+  line-height: 1.4;
+  /* Theme button colors carry a contrast-checked pair in every bundled theme
+     (the old white-on-focusBorder badge failed at 10px). */
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+  padding: 1px 6px;
+  border-radius: 2px 2px 2px 0;
+  white-space: nowrap;
+}
+
+/* Inline text editing (WP26a): double-click a plain Text block to type on the
+   page. The paper look stays (no background change); the selection badge is
+   hidden so it can never leak into the edited/committed text (innerText). */
+.rs-editing,
+[contenteditable="true"] {
+  cursor: text;
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 2px;
+}
+
+[contenteditable="true"] .rs-block-badge {
+  display: none;
+}
+
+/* Validation markers (D017 / WP30): a dashed outline and a corner dot. The dot
+   is a pseudo-element so it never pollutes text extraction or inline editing. */
+.rs-issue-error,
+.rs-issue-warning {
+  position: relative;
+}
+
+.rs-issue-error {
+  outline: 1px dashed var(--vscode-editorError-foreground, #f14c4c);
+  outline-offset: 1px;
+}
+
+.rs-issue-warning {
+  outline: 1px dashed var(--vscode-editorWarning-foreground, #cca700);
+  outline-offset: 1px;
+}
+
+.rs-issue-error::after,
+.rs-issue-warning::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  z-index: 7;
+  pointer-events: none;
+}
+
+.rs-issue-error::after {
+  background: var(--vscode-editorError-foreground, #f14c4c);
+}
+
+.rs-issue-warning::after {
+  background: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+/* Positioned resize handles (WP26b): 8 grips INSIDE the block edges (text
+   wrappers clip overflow). Presentation only — the drag previews the frame and
+   the release posts one setProps op. Visible only on the selected block; the
+   inline editor hides them (the block itself is the contenteditable). */
+.rs-resize-handle {
+  position: absolute;
+  z-index: 7;
+  display: none;
+  width: 8px;
+  height: 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  background: var(--vscode-editor-background, #1e1e1e);
+  touch-action: none;
+}
+
+.rs-selected > .rs-resize-handle {
+  display: block;
+}
+
+[contenteditable="true"] .rs-resize-handle {
+  display: none;
+}
+
+.rs-resize-nw {
+  left: 0;
+  top: 0;
+  cursor: nwse-resize;
+}
+
+.rs-resize-n {
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.rs-resize-ne {
+  right: 0;
+  top: 0;
+  cursor: nesw-resize;
+}
+
+.rs-resize-e {
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+
+.rs-resize-se {
+  right: 0;
+  bottom: 0;
+  cursor: nwse-resize;
+}
+
+.rs-resize-s {
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.rs-resize-sw {
+  left: 0;
+  bottom: 0;
+  cursor: nesw-resize;
+}
+
+.rs-resize-w {
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+
+/* Resize gesture: the direction cursor wins over the block's move cursor and
+   text selection is suppressed while the pointer is captured. */
+body.rs-resizing,
+body.rs-resizing * {
+  user-select: none !important;
+}
+
+body.rs-resizing--ew,
+body.rs-resizing--ew * {
+  cursor: ew-resize !important;
+}
+
+body.rs-resizing--ns,
+body.rs-resizing--ns * {
+  cursor: ns-resize !important;
+}
+
+body.rs-resizing--nwse,
+body.rs-resizing--nwse * {
+  cursor: nwse-resize !important;
+}
+
+body.rs-resizing--nesw,
+body.rs-resizing--nesw * {
+  cursor: nesw-resize !important;
+}
+
+/* Precision decorations (d3 subset): grid + margin guides on each sheet. */
+.rs-sheet-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.rs-sheet-grid {
+  background-image:
+    linear-gradient(to right, rgba(0, 127, 212, 0.13) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 127, 212, 0.13) 1px, transparent 1px);
+}
+
+.rs-sheet-margins {
+  border: 1px dashed rgba(0, 127, 212, 0.55);
+}
+
+/* Canvas-native precision layer (canvas.tsx → precision.ts): ruler strips,
+   cursor readout and smart guides over the real sheets. Presentation only —
+   the whole layer ignores pointer events. */
+.rs-precision-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.rs-ruler {
+  position: absolute;
+  background: var(--vscode-editorWidget-background, rgba(37, 37, 38, 0.96));
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  overflow: hidden;
+}
+
+.rs-ruler--x {
+  border-bottom: none;
+}
+
+.rs-ruler--y {
+  border-right: none;
+}
+
+.rs-ruler-tick {
+  position: absolute;
+  background: var(--vscode-descriptionForeground, rgba(160, 160, 160, 0.8));
+}
+
+.rs-ruler-tick--major {
+  background: var(--vscode-foreground, rgba(220, 220, 220, 0.95));
+}
+
+.rs-ruler-label {
+  position: absolute;
+  font-size: 0.692rem;
+  line-height: 1;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  white-space: nowrap;
+}
+
+/* Y labels run along the strip (a 5-char mm label would clip horizontally). */
+.rs-ruler--y .rs-ruler-label {
+  transform-origin: top left;
+  transform: rotate(90deg);
+}
+
+.rs-ruler-cursor {
+  position: absolute;
+  display: none;
+  background: var(--vscode-focusBorder, #007fd4);
+}
+
+.rs-ruler--x .rs-ruler-cursor {
+  top: 0;
+  width: 1px;
+  height: 100%;
+}
+
+.rs-ruler--y .rs-ruler-cursor {
+  left: 0;
+  height: 1px;
+  width: 100%;
+}
+
+.rs-ruler-size {
+  position: absolute;
+  right: 4px;
+  top: 2px;
+  font-size: 0.692rem;
+  line-height: 1.2;
+  padding: 0 4px;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  background: var(--vscode-editorWidget-background, rgba(37, 37, 38, 0.96));
+}
+
+.rs-cursor-chip {
+  position: absolute;
+  display: none;
+  z-index: 2;
+  background: var(--vscode-badge-background, #4d4d4d);
+  color: var(--vscode-badge-foreground, #ffffff);
+  font-size: var(--rs-text-xs);
+  padding: 1px 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+.rs-cursor-line {
+  position: absolute;
+  display: none;
+  background: rgba(0, 127, 212, 0.45);
+}
+
+.rs-guide {
+  position: absolute;
+  background: var(--vscode-focusBorder, #007fd4);
+  opacity: 0.8;
+}
+
+.rs-guide--center {
+  background: rgba(0, 127, 212, 0.5);
+}
+
+.rs-dist {
+  position: absolute;
+  z-index: 2;
+  transform: translate(-50%, -50%);
+  background: var(--vscode-editorWidget-background, rgba(37, 37, 38, 0.92));
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.4));
+  color: var(--vscode-foreground, #dddddd);
+  font-size: var(--rs-text-xs);
+  padding: 0 4px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+/* Drag alignment guides: same line language as the smart guides, full tone. */
+.rs-guide--drag {
+  opacity: 1;
+}
+
+/* Pointer-drag state: no text selection, move cursor. */
+body.rs-dragging,
+body.rs-dragging * {
+  cursor: move !important;
+  user-select: none !important;
+}
+
+/* Block context menu (pointer interactions): a canvas popover over the sheets. */
+.rs-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 150px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--vscode-menu-background, #252526);
+  border: 1px solid var(--vscode-menu-border, rgba(128, 128, 128, 0.45));
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+
+.rs-menu-item {
+  font-family: var(--vscode-font-family);
+  font-size: var(--rs-text-md);
+  text-align: left;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-menu-foreground, #cccccc);
+  cursor: pointer;
+}
+
+.rs-menu-item:hover:not(:disabled),
+.rs-menu-item:focus-visible:not(:disabled) {
+  background: var(--vscode-menu-selectionBackground, #094771);
+  color: var(--vscode-menu-selectionForeground, #ffffff);
+  outline: none;
+}
+
+.rs-menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (forced-colors: active) {
+  .rs-menu {
+    border: 1px solid CanvasText;
+  }
+
+  .rs-menu-item:hover:not(:disabled),
+  .rs-menu-item:focus-visible:not(:disabled) {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .rs-block-badge,
+  .rs-page-chip,
+  .rs-cursor-chip {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .rs-resize-handle {
+    border-color: Highlight;
+    background: Canvas;
+  }
+
+  .rs-insert-plus {
+    background: ButtonFace;
+    color: ButtonText;
+    border-color: ButtonText;
+  }
+}
+
+/* Contextual insertion bar (D017 / WP25): a thin gap line with a `+` button.
+   Viewport-fixed (no offset-parent math); the host owns the insertion op. */
+.rs-insert-bar {
+  position: fixed;
+  z-index: 25;
+  height: 1px;
+  background: var(--vscode-focusBorder, #007fd4);
+}
+
+.rs-insert-plus {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  border-radius: 50%;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+  font-family: var(--vscode-font-family);
+  font-size: var(--rs-text-lg);
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.rs-insert-plus:hover {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.rs-insert-plus:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+/* Flow drag (D017 / WP26c1): the drop line marks the gap under the pointer.
+   Viewport-fixed like the insertion bar; presentation only — the release posts
+   one move op and the host re-chunks. */
+.rs-drop-line {
+  position: fixed;
+  z-index: 26;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--vscode-focusBorder, #007fd4);
+  pointer-events: none;
+}
+
+.rs-drop-line::before,
+.rs-drop-line::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vscode-focusBorder, #007fd4);
+}
+
+.rs-drop-line::before {
+  left: -3px;
+}
+
+.rs-drop-line::after {
+  right: -3px;
+}
+
+/* Forced-break marker: honest, visible page-break affordance (§7). */
+[data-break-before="page"]:not([data-split-from]) {
+  border-top: 2px dashed var(--vscode-focusBorder, #007fd4);
+}
+
+/* Floating page chip: n / m */
+.rs-page-chip {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 10;
+  background: var(--vscode-badge-background, #4d4d4d);
+  color: var(--vscode-badge-foreground, #ffffff);
+  font-size: var(--rs-text-sm);
+  padding: 2px 10px;
+  border-radius: 10px;
+}
+
+/* Zoom chip (D017 / WP26c2): fixed bottom-left, the only pointer-interactive
+   canvas chrome. Presentation only — it never posts an op. */
+.rs-zoom-chip {
+  position: fixed;
+  left: 12px;
+  bottom: 12px;
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.92));
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  color: var(--vscode-foreground, #dddddd);
+  font-size: var(--rs-text-sm);
+}
+
+.rs-zoom-btn {
+  padding: 1px 7px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.rs-zoom-btn:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.rs-zoom-btn:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: -1px;
+}
+
+.rs-zoom-label {
+  min-width: 34px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--vscode-foreground, #dddddd);
+}
+
+.rs-zoom-fit {
+  border-left: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: 0 7px 7px 0;
+  padding-left: 9px;
+}
+
+/* Pan (D017 / WP26c2): Space is the grab modifier, a pan drag grabs. */
+body.rs-space-pan,
+body.rs-space-pan .rs-canvas {
+  cursor: grab;
+}
+
+body.rs-panning,
+body.rs-panning * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.rs-hint {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 12px;
+  z-index: 10;
+  color: var(--vscode-descriptionForeground, #cccccc);
+  font-size: var(--rs-text-sm);
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.85));
+  padding: 2px 10px;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+.rs-chunk-error {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  top: 12px;
+  z-index: 12;
+  color: var(--vscode-errorForeground, #f14c4c);
+  font-size: var(--rs-text-sm);
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.9));
+  border: 1px solid var(--vscode-errorForeground, #f14c4c);
+  padding: 4px 10px;
+  border-radius: 4px;
+  max-width: 80%;
+}

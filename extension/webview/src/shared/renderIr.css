@@ -1,0 +1,156 @@
+/* Shared document content styles for the IR renderer (canvas + preview tab).
+   Design view shows speaking placeholders; data view shows evaluated values.
+   styleHints (WP6 closed struct): the visual declarations arrive as the inline
+   style (nodeStyleToCss); only the break hints additionally map to paged-media
+   classes here, and keepWithNext wraps blocks in .rs-keep. */
+
+.rs-section {
+  display: block;
+}
+
+.rs-text {
+  margin: 0 0 0.5em;
+}
+
+.rs-field {
+  font-family: var(--vscode-editor-font-family, monospace);
+  background: rgba(127, 127, 127, 0.12);
+  border-radius: 2px;
+  padding: 0 3px;
+}
+
+.rs-field--unset {
+  color: var(--vscode-descriptionForeground, #888);
+  font-style: italic;
+  outline: 1px dashed rgba(127, 127, 127, 0.6);
+}
+
+.rs-field--missing {
+  color: var(--vscode-editorWarning-foreground, #b58900);
+  font-weight: 600;
+}
+
+.rs-repeat,
+.rs-conditional {
+  display: block;
+}
+
+.rs-repeat-tag,
+.rs-conditional-tag {
+  display: block;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--vscode-descriptionForeground, #888);
+  border-bottom: 1px dotted rgba(127, 127, 127, 0.5);
+  margin-bottom: 2px;
+}
+
+.rs-repeat--unset > .rs-repeat-tag,
+.rs-conditional--unset > .rs-conditional-tag,
+.rs-conditional--unknown > .rs-conditional-tag {
+  color: var(--vscode-editorWarning-foreground, #b58900);
+}
+
+/* Barcode leaves (D014 / WP10, docs/FORMAT.md §Barcode): the runtime encoder
+   emits the SVG at its natural mm size; the wrapper keeps canvas selection
+   working, the unset variant speaks the placeholder. */
+.rs-barcode {
+  display: inline-block;
+}
+
+.rs-barcode svg {
+  display: block;
+}
+
+.rs-barcode--unset {
+  outline: 1px dashed rgba(127, 127, 127, 0.6);
+  min-width: 40px;
+  min-height: 12px;
+}
+
+.rs-barcode-tag {
+  display: block;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--vscode-descriptionForeground, #888);
+}
+
+/* Crosstab leaves (D014 / WP10, docs/FORMAT.md §Crosstab): the runtime walk
+   emits the table; the wrapper keeps canvas selection working, the unset
+   variant speaks the placeholder. */
+.rs-crosstab {
+  display: block;
+}
+
+.rs-crosstab table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.rs-crosstab td {
+  padding: 1px 4px;
+  white-space: nowrap;
+}
+
+.rs-crosstab--unset {
+  outline: 1px dashed rgba(127, 127, 127, 0.6);
+  min-width: 60px;
+  min-height: 16px;
+}
+
+.rs-crosstab-tag {
+  display: block;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--vscode-descriptionForeground, #888);
+}
+
+/* Chart leaves (D014 / WP10, docs/FORMAT.md §Chart): the runtime walk emits
+   the SVG; the wrapper keeps canvas selection working, the unset variant
+   speaks the placeholder. */
+.rs-chart {
+  display: block;
+}
+
+.rs-chart svg {
+  display: block;
+}
+
+.rs-chart--unset {
+  outline: 1px dashed rgba(127, 127, 127, 0.6);
+  min-width: 60px;
+  min-height: 16px;
+}
+
+.rs-chart-tag {
+  display: block;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--vscode-descriptionForeground, #888);
+}
+
+/* styleHints break hints → paged-media properties (docs/FORMAT.md §styleHints);
+   the struct's other declarations come in as inline styles. */
+.rs-break-before-page {
+  break-before: page;
+}
+
+.rs-break-before-avoid {
+  break-before: avoid;
+}
+
+.rs-break-after-page {
+  break-after: page;
+}
+
+.rs-break-after-avoid {
+  break-after: avoid;
+}
+
+.rs-keep {
+  break-inside: avoid;
+}

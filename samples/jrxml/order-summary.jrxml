@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Neutral order-summary sample for the JRXML import smoke path (JasperReports ≤6.x shape). -->
+<jasperReport name="order-summary" pageWidth="612" pageHeight="792" columnCount="1"
+              topMargin="36" bottomMargin="36" leftMargin="72" rightMargin="72">
+    <queryString><![CDATA[SELECT Name, Qty, Price, OrderedOn, Flag FROM OrderLines]]></queryString>
+    <field name="Name" class="java.lang.String"/>
+    <field name="Qty" class="java.lang.Integer"/>
+    <field name="Price" class="java.math.BigDecimal"/>
+    <field name="OrderedOn" class="java.util.Date"/>
+    <field name="Flag" class="java.lang.Boolean"/>
+    <parameter name="Title" class="java.lang.String"/>
+    <variable name="TotalQty" class="java.lang.Double" calculation="Sum">
+        <variableExpression>$F{Qty}</variableExpression>
+    </variable>
+    <style name="Base" fontName="Arial" fontSize="10"/>
+    <style name="Heading" parent="Base" isBold="true" fontSize="16"/>
+    <style name="RightLabel" isBold="true" hTextAlign="Right"/>
+    <title>
+        <band height="50">
+            <staticText>
+                <reportElement key="DocTitle" x="0" y="0" width="552" height="30"/>
+                <textElement/>
+                <text><![CDATA[Order summary]]></text>
+            </staticText>
+            <image>
+                <reportElement key="Logo" x="470" y="0" width="82" height="40"/>
+            </image>
+        </band>
+    </title>
+    <pageHeader>
+        <band height="24">
+            <staticText>
+                <reportElement x="0" y="0" width="300" height="20"/>
+                <textElement><font size="9"/></textElement>
+                <text>Monthly report</text>
+            </staticText>
+            <textField>
+                <reportElement x="300" y="0" width="252" height="20"/>
+                <textElement textAlignment="Right"/>
+                <textFieldExpression>$P{Title}</textFieldExpression>
+            </textField>
+        </band>
+    </pageHeader>
+    <columnHeader>
+        <band height="20">
+            <staticText>
+                <reportElement key="LblName" x="0" y="0" width="276" height="20"/>
+                <textElement><font isBold="true"/></textElement>
+                <text>Name</text>
+            </staticText>
+            <staticText>
+                <reportElement key="LblQty" x="276" y="0" width="276" height="20"/>
+                <textElement><font isBold="true"/></textElement>
+                <text>Qty</text>
+            </staticText>
+        </band>
+    </columnHeader>
+    <detail>
+        <band height="20">
+            <textField>
+                <reportElement key="ValName" x="0" y="0" width="276" height="20"/>
+                <textFieldExpression class="java.lang.String">$F{Name}</textFieldExpression>
+            </textField>
+            <textField>
+                <reportElement key="ValQty" x="276" y="0" width="276" height="20"/>
+                <textElement textAlignment="Right"/>
+                <textFieldExpression>$F{Qty}</textFieldExpression>
+            </textField>
+            <textField>
+                <reportElement key="LineTotal" x="0" y="0" width="552" height="20"/>
+                <textFieldExpression>$F{Qty} * $F{Price}</textFieldExpression>
+            </textField>
+        </band>
+    </detail>
+    <summary>
+        <band height="30">
+            <staticText>
+                <reportElement key="LblTotal" x="0" y="0" width="276" height="20"/>
+                <textElement><font isBold="true"/></textElement>
+                <text>Total</text>
+            </staticText>
+            <textField>
+                <reportElement key="ValTotal" x="276" y="0" width="276" height="20"/>
+                <textElement textAlignment="Right"/>
+                <textFieldExpression>$V{TotalQty}</textFieldExpression>
+            </textField>
+        </band>
+    </summary>
+    <pageFooter>
+        <band height="20">
+            <textField>
+                <reportElement x="0" y="0" width="552" height="20"/>
+                <textElement textAlignment="Right"/>
+                <textFieldExpression>$V{PAGE_NUMBER}</textFieldExpression>
+            </textField>
+        </band>
+    </pageFooter>
+</jasperReport>

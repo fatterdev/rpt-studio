@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Neutral order-summary sample for the BIRT import smoke path (ROM design file). -->
+<report xmlns="http://www.eclipse.org/birt/2005/design" version="3.2.26" id="1">
+    <property name="title">Neutral order summary for the BIRT import smoke path</property>
+    <property name="units">in</property>
+    <data-sources>
+        <oda-data-source extensionID="org.eclipse.birt.report.data.oda.jdbc" name="Main" id="2">
+            <property name="odaDriverClass">org.example.Driver</property>
+        </oda-data-source>
+    </data-sources>
+    <data-sets>
+        <oda-data-set extensionID="org.eclipse.birt.report.data.oda.jdbc.JdbcSelectDataSet" name="Lines" id="3">
+            <property name="dataSource">Main</property>
+            <property name="queryText">SELECT Name, Qty, Price, OrderedOn FROM OrderLines</property>
+            <list-property name="resultSet">
+                <structure>
+                    <property name="columnName">Name</property>
+                    <property name="dataType">string</property>
+                </structure>
+                <structure>
+                    <property name="columnName">Qty</property>
+                    <property name="dataType">integer</property>
+                </structure>
+                <structure>
+                    <property name="columnName">Price</property>
+                    <property name="dataType">decimal</property>
+                </structure>
+                <structure>
+                    <property name="columnName">OrderedOn</property>
+                    <property name="dataType">date-time</property>
+                </structure>
+            </list-property>
+        </oda-data-set>
+    </data-sets>
+    <parameters>
+        <scalar-parameter name="Title" id="5">
+            <property name="dataType">string</property>
+            <property name="paramType">simple</property>
+            <property name="defaultValue">Order summary</property>
+        </scalar-parameter>
+    </parameters>
+    <styles>
+        <style name="Heading">
+            <property name="font-family">Arial</property>
+            <property name="font-size">16pt</property>
+            <property name="font-weight">bold</property>
+        </style>
+    </styles>
+    <page-setup>
+        <simple-master-page name="Simple MasterPage" id="6">
+            <property name="type">letter</property>
+            <property name="orientation">portrait</property>
+            <property name="margins">
+                <property name="top">0.5in</property>
+                <property name="bottom">0.5in</property>
+                <property name="left">1in</property>
+                <property name="right">1in</property>
+            </property>
+            <page-header>
+                <label name="HdrTitle">
+                    <property name="text">Monthly report</property>
+                </label>
+                <auto-text>
+                    <property name="type">page-number</property>
+                </auto-text>
+            </page-header>
+        </simple-master-page>
+    </page-setup>
+    <body>
+        <label name="DocTitle">
+            <property name="styleName">Heading</property>
+            <property name="text">Order summary</property>
+        </label>
+        <table name="LineTable" id="10">
+            <property name="dataSet">Lines</property>
+            <property name="width">100%</property>
+            <list-property name="columnBindings">
+                <structure>
+                    <property name="columnName">Name</property>
+                    <expression name="expression" type="javascript">dataSetRow["Name"]</expression>
+                </structure>
+                <structure>
+                    <property name="columnName">Qty</property>
+                    <expression name="expression" type="javascript">dataSetRow["Qty"]</expression>
+                </structure>
+                <structure>
+                    <property name="columnName">GrandTotal</property>
+                    <expression name="expression" type="javascript">Total.sum(dataSetRow["Qty"])</expression>
+                </structure>
+            </list-property>
+            <column id="11"/>
+            <column id="12"/>
+            <header>
+                <row id="13">
+                    <cell id="14">
+                        <label name="LblName">
+                            <property name="font-weight">bold</property>
+                            <property name="text">Name</property>
+                        </label>
+                    </cell>
+                    <cell id="15">
+                        <label name="LblQty">
+                            <property name="font-weight">bold</property>
+                            <property name="text-align">right</property>
+                            <property name="text">Qty</property>
+                        </label>
+                    </cell>
+                </row>
+            </header>
+            <detail>
+                <row id="16">
+                    <cell id="17">
+                        <data name="ValName">
+                            <property name="resultSetColumn">Name</property>
+                        </data>
+                    </cell>
+                    <cell id="18">
+                        <data name="ValQty">
+                            <property name="text-align">right</property>
+                            <property name="resultSetColumn">Qty</property>
+                        </data>
+                    </cell>
+                </row>
+            </detail>
+            <footer>
+                <row id="19">
+                    <cell id="20">
+                        <label name="LblTotal">
+                            <property name="font-weight">bold</property>
+                            <property name="text">Total</property>
+                        </label>
+                    </cell>
+                    <cell id="21">
+                        <data name="ValTotal">
+                            <property name="text-align">right</property>
+                            <property name="resultSetColumn">GrandTotal</property>
+                        </data>
+                    </cell>
+                </row>
+            </footer>
+            <groups>
+                <group name="Category" id="22">
+                    <property name="keyExpr">row["Category"]</property>
+                </group>
+            </groups>
+        </table>
+        <extended-item extensionName="Chart" name="QtyChart" id="23">
+            <property name="height">3in</property>
+        </extended-item>
+    </body>
+</report>

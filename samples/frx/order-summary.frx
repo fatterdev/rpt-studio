@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Neutral order-summary sample for the FastReport .frx import smoke path. -->
+<Report ScriptLanguage="CSharp" ReportInfo.Created="01/01/2026 00:00:00" ReportInfo.Modified="01/01/2026 00:00:00">
+  <Styles>
+    <Style Name="Heading" Font="Arial, 16pt, style=Bold" TextFill.Color="Black"/>
+  </Styles>
+  <Dictionary>
+    <TableDataSource Name="OrderLines" ReferenceName="Data.OrderLines" DataType="System.Int32" Enabled="true">
+      <Column Name="Name" DataType="System.String"/>
+      <Column Name="Qty" DataType="System.Int32"/>
+      <Column Name="Price" DataType="System.Decimal"/>
+      <Column Name="OrderedOn" DataType="System.DateTime"/>
+    </TableDataSource>
+    <Parameter Name="Title" DataType="System.String"/>
+    <Total Name="TotalQty" TotalType="Sum" Expression="[OrderLines.Qty]" Evaluator="Data1"/>
+  </Dictionary>
+  <ReportPage Name="Page1" PaperWidth="215.9" PaperHeight="279.4" LeftMargin="25.4" TopMargin="25.4" RightMargin="25.4" BottomMargin="25.4">
+    <ReportTitleBand Name="ReportTitle1" Height="56.7">
+      <TextObject Name="TextTitle" Text="Order summary" Font="Arial, 16pt, style=Bold"/>
+      <TextObject Name="TextParam" Text="[Title]" HorzAlign="Right"/>
+    </ReportTitleBand>
+    <PageHeaderBand Name="PageHeader1" Height="18.9">
+      <TextObject Name="TextHeader" Text="Monthly report"/>
+    </PageHeaderBand>
+    <ColumnHeaderBand Name="ColumnHeader1" Height="18.9">
+      <TextObject Name="TextLblName" Text="Name" Font="Arial, 10pt, style=Bold"/>
+      <TextObject Name="TextLblQty" Text="Qty" Font="Arial, 10pt, style=Bold" HorzAlign="Right"/>
+    </ColumnHeaderBand>
+    <DataBand Name="Data1" Height="18.9" DataSource="OrderLines">
+      <TextObject Name="TextName" Text="[OrderLines.Name]"/>
+      <TextObject Name="TextQty" Text="[OrderLines.Qty]" HorzAlign="Right"/>
+    </DataBand>
+    <ReportSummaryBand Name="ReportSummary1" Height="28.35">
+      <TextObject Name="TextTotalLbl" Text="Total" Font="Arial, 10pt, style=Bold"/>
+      <TextObject Name="TextTotal" Text="[TotalQty]" HorzAlign="Right"/>
+      <PictureObject Name="Logo"/>
+    </ReportSummaryBand>
+    <PageFooterBand Name="PageFooter1" Height="18.9">
+      <TextObject Name="TextPage" Text="[PageN]" HorzAlign="Right"/>
+    </PageFooterBand>
+  </ReportPage>
+</Report>

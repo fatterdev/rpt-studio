@@ -1,0 +1,22 @@
+[package]
+name = "rpt-runtime-core"
+description = "rpt-studio client runtime core: .rpts template + data -> rendered HTML (v1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+rpt-export-core = { path = "../rpt-export-core" }
+rpt-expr = { path = "../rpt-expr" }
+rhai = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+miniz_oxide = { workspace = true }
+# QR symbology (D014 / WP10, docs/FORMAT.md §Barcode): the module matrix
+# comes from the `qrcode` crate (MIT) with all optional encoders disabled —
+# zero transitive dependencies, byte mode only.
+qrcode = { version = "0.14", default-features = false }

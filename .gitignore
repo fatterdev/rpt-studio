@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+**/node_modules/
+target/
+dist/
+out/
+.vscode-test/
+
+# Build outputs (not tracked: compiled wasm and bundles are
+# built by CI/release, never committed)
+extension/vendor/
+extension/runtime/wasm/
+extension/runtime/dist/
+extension/webview/dist/
+extension/dist/
+
+# Build / cache
+*.vsix
+extension/LICENSE
+.turbo/
+.cache/
+*.log
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+credentials.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+*.user
+
+# Local scratch
+tmp/
+.scratch/
+
+# IDE auto-generated (e.g. iis.configDir noise)
+**/.vscode/settings.json
+.cursor/*

@@ -1,0 +1,13 @@
+[package]
+name = "rpt-export-core"
+description = "rpt-studio exporter core: Project IR -> template files (Handlebars, Liquid, Razor, Vue)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

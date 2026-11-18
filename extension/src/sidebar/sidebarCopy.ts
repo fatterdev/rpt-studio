@@ -1,0 +1,326 @@
+// Sidebar/tree user-facing copy (D017 / WP31, U5). The native views
+// (Reportsets, Toolbox, Outline, Data & bindings, Problems, Actions) hardcode
+// their labels in the providers, so they get their own catalog here. `en` is
+// the fallback and keeps the original wording; the only deliberate copy change
+// is replacing the old `node(s)`/`repeat(s)` shorthand with real plurals.
+//
+// Pure and `vscode`-free: the providers pass the workbench locale in through
+// `setSidebarCopyLocale`, and `problems.ts` reuses `sidebarLocale()` for its
+// own group/summary catalog. Block names/details come from the shared content
+// dictionary (`src/blockCopy.ts`); the Toolbox resolves the workbench locale
+// for them.
+import type { BlockType } from "../blocks";
+import { blockDetail, blockLabel } from "../blockCopy";
+import { resolveLocale, translator } from "../i18n";
+import type { Catalog, Locale } from "../i18n";
+
+export const SIDEBAR_COPY = {
+  // ── Reportsets tree ──────────────────────────────────────────────────────
+  formAmbiguous: { en: "ambiguous", it: "ambiguo" },
+  formError: { en: "form error", it: "errore di formato" },
+  reportsetCurrent: {
+    en: "current · {form} · {nodes}",
+    it: "corrente · {form} · {nodes}",
+  },
+  reportsetPlain: { en: "{form} · {nodes}", it: "{form} · {nodes}" },
+  nodeOne: { en: "{count} node", it: "{count} nodo" },
+  nodeMany: { en: "{count} nodes", it: "{count} nodi" },
+  workspaceRootSuffix: {
+    en: " (workspace root)",
+    it: " (radice dell'area di lavoro)",
+  },
+  ambiguousTooltip: {
+    en: "**Ambiguous**: `{a}` and `{b}` are the same id.",
+    it: "**Ambiguo**: `{a}` e `{b}` hanno lo stesso id.",
+  },
+  errorTooltip: { en: "**Error**: {error}", it: "**Errore**: {error}" },
+  dataNodeOne: { en: "{count} data node", it: "{count} nodo dati" },
+  dataNodeMany: { en: "{count} data nodes", it: "{count} nodi dati" },
+  repeatNodeOne: { en: "{count} repeat", it: "{count} ripetizione" },
+  repeatNodeMany: { en: "{count} repeats", it: "{count} ripetizioni" },
+  statsLine: { en: "{data}, {repeats}", it: "{data}, {repeats}" },
+  openReportset: { en: "Open Reportset", it: "Apri reportset" },
+
+  // ── Toolbox ──────────────────────────────────────────────────────────────
+  clickToInsert: {
+    en: "Click to insert into the working reportset.",
+    it: "Fai clic per inserire nel reportset di lavoro.",
+  },
+  insertBlockTitle: { en: "Insert {label}", it: "Inserisci {label}" },
+
+  // ── Outline ──────────────────────────────────────────────────────────────
+  pageLabel: { en: "Page", it: "Pagina" },
+  emptyOutline: {
+    en: "Open a reportset to see its structure.",
+    it: "Apri un reportset per vederne la struttura.",
+  },
+  selectInCanvas: {
+    en: "Select in Canvas",
+    it: "Seleziona nell'area di lavoro",
+  },
+  emptyText: { en: "(empty)", it: "(vuoto)" },
+  embeddedDataUri: { en: "embedded data URI", it: "URI dati incorporato" },
+  noData: { en: "no data", it: "nessun dato" },
+  unsetPath: { en: "unset", it: "non impostato" },
+  kindSection: { en: "Section", it: "Sezione" },
+  kindTable: { en: "Table", it: "Tabella" },
+  textLabel: { en: "Text — {text}", it: "Testo — {text}" },
+  fieldLabel: { en: "Field — {{ {path} }}", it: "Campo — {{ {path} }}" },
+  checkboxLabel: {
+    en: "Checkbox — {{ {path} }}",
+    it: "Casella di controllo — {{ {path} }}",
+  },
+  barcodeLabel: {
+    en: "Barcode ({symbology}) — {{ {path} }}",
+    it: "Codice a barre ({symbology}) — {{ {path} }}",
+  },
+  imageLabel: { en: "Image — {source}", it: "Immagine — {source}" },
+  crosstabLabel: {
+    en: "Crosstab ({agg}) — {rows} × {cols}",
+    it: "Tabella incrociata ({agg}) — {rows} × {cols}",
+  },
+  chartLabel: {
+    en: "Chart ({kind}) — {category}",
+    it: "Grafico ({kind}) — {category}",
+  },
+  repeatLabel: {
+    en: "Repeat — {collection} as {alias}",
+    it: "Ripetizione — {collection} come {alias}",
+  },
+  conditionalLabel: {
+    en: "If — {path} {op}{value}",
+    it: "Se — {path} {op}{value}",
+  },
+  opFalsy: { en: "is falsy", it: "è falso" },
+  opTruthy: { en: "is truthy", it: "è vero" },
+  rolePrefix: { en: "role: {role}", it: "ruolo: {role}" },
+  notesPrefix: { en: "notes: {notes}", it: "note: {notes}" },
+
+  // ── Data & bindings ──────────────────────────────────────────────────────
+  emptyRefs: {
+    en: "Open a reportset to inspect data and bindings.",
+    it: "Apri un reportset per esaminare dati e associazioni.",
+  },
+  distinctBoundPaths: {
+    en: "Distinct bound field paths",
+    it: "Percorsi di campo associati distinti",
+  },
+  useOne: { en: "{count} use", it: "{count} uso" },
+  useMany: { en: "{count} uses", it: "{count} usi" },
+  fieldOne: { en: "{count} field", it: "{count} campo" },
+  fieldMany: { en: "{count} fields", it: "{count} campi" },
+  boundFieldTooltip: {
+    en: "Bound field `{path}`\n\nClick to insert a Field block; right-click to bind the selected Field block.",
+    it: "Campo associato `{path}`\n\nFai clic per inserire un blocco Campo; fai clic con il pulsante destro per associare il blocco Campo selezionato.",
+  },
+  insertFieldTitle: { en: "Insert Field", it: "Inserisci campo" },
+  inContainer: { en: "in {container}", it: "in {container}" },
+  selectInCanvasTooltip: {
+    en: "Select this block in the designer canvas",
+    it: "Seleziona questo blocco nell'area di lavoro del designer",
+  },
+  pathAsAlias: { en: "{path} as {alias}", it: "{path} come {alias}" },
+  repeatContainer: {
+    en: "repeat {path} as {alias}",
+    it: "ripetizione {path} come {alias}",
+  },
+  ifContainer: { en: "if {path} {op}{value}", it: "se {path} {op}{value}" },
+  declarativeSource: {
+    en: "Declarative data source `{id}` ({kind})\n\n{description}",
+    it: "Origine dati dichiarativa `{id}` ({kind})\n\n{description}",
+  },
+  inertDataSource: {
+    en: "Declarative, inert data source (never executed)",
+    it: "Origine dati dichiarativa e inerte (mai eseguita)",
+  },
+  sourceLabel: { en: "source: {source}", it: "origine: {source}" },
+  declaredFieldTooltip: {
+    en: "Declared field `{path}` (source `{source}`)\n\nClick to insert a Field block; right-click to bind the selected Field block.",
+    it: "Campo dichiarato `{path}` (origine `{source}`)\n\nFai clic per inserire un blocco Campo; fai clic con il pulsante destro per associare il blocco Campo selezionato.",
+  },
+  declaredNeverBound: {
+    en: "declared, never bound",
+    it: "dichiarato, mai associato",
+  },
+  unboundFieldTooltip: {
+    en: "Declared field `{path}` is never bound.\n\nClick to insert a Field block; right-click to bind the selected Field block.",
+    it: "Il campo dichiarato `{path}` non è mai associato.\n\nFai clic per inserire un blocco Campo; fai clic con il pulsante destro per associare il blocco Campo selezionato.",
+  },
+  groupBindings: { en: "Field bindings", it: "Campi associati" },
+  groupRepeats: { en: "Repeat collections", it: "Raccolte ripetute" },
+  groupConditions: { en: "Conditions", it: "Condizioni" },
+  groupDataSources: { en: "Data sources", it: "Origini dati" },
+  groupUnused: { en: "Declared but unused", it: "Dichiarati ma non usati" },
+  rootScope: { en: "root", it: "radice" },
+
+  // ── Problems tree ────────────────────────────────────────────────────────
+  noValidationProblems: {
+    en: "No validation problems.",
+    it: "Nessun problema di convalida.",
+  },
+  emptyProblems: {
+    en: "Open a reportset to see validation problems.",
+    it: "Apri un reportset per vedere i problemi di convalida.",
+  },
+  goToBlock: { en: "Go to Block", it: "Vai al blocco" },
+
+  // ── Actions tree: workflow stages ────────────────────────────────────────
+  groupDesign: { en: "Design", it: "Progettazione" },
+  groupCanvas: { en: "Canvas", it: "Area di lavoro" },
+  groupImport: { en: "Import", it: "Importazione" },
+  groupExport: { en: "Export", it: "Esportazione" },
+  groupForms: { en: "Forms", it: "Forme" },
+  groupDeploy: { en: "Deploy", it: "Distribuzione" },
+
+  // ── Actions tree: commands ───────────────────────────────────────────────
+  actionOpenDesigner: { en: "Open Designer", it: "Apri designer" },
+  actionOpenDesignerDetail: {
+    en: "Edit the current reportset in the visual canvas",
+    it: "Modifica il reportset corrente nell'area di lavoro visiva",
+  },
+  actionSaveReport: { en: "Save Report", it: "Salva report" },
+  actionSaveReportDetail: {
+    en: "Write the current reportset to disk (Ctrl+S in the canvas)",
+    it: "Scrive il reportset corrente su disco (Ctrl+S nell'area di lavoro)",
+  },
+  actionRevertReport: {
+    en: "Revert Report from Disk",
+    it: "Ripristina report dal disco",
+  },
+  actionRevertReportDetail: {
+    en: "Reload the open reportset from disk (workbench revert)",
+    it: "Ricarica il reportset aperto dal disco (ripristino dell'area di lavoro)",
+  },
+  actionPreviewPaged: { en: "Preview (Paged.js)", it: "Anteprima (Paged.js)" },
+  actionPreviewPagedDetail: {
+    en: "Paginated preview of the current reportset",
+    it: "Anteprima impaginata del reportset corrente",
+  },
+  actionEditSampleData: { en: "Edit Sample Data", it: "Modifica dati di esempio" },
+  actionEditSampleDataDetail: {
+    en: "Open or generate sample-data.json for the current reportset (folder form)",
+    it: "Apre o genera sample-data.json per il reportset corrente (forma in cartella)",
+  },
+  actionToggleGrid: {
+    en: "Toggle Grid (Snap to Grid)",
+    it: "Attiva/disattiva griglia (aggancia alla griglia)",
+  },
+  actionToggleGridDetail: {
+    en: "Show/hide the grid overlay in the canvas",
+    it: "Mostra/nasconde la griglia nell'area di lavoro",
+  },
+  actionCycleUnit: { en: "Cycle Editor Unit", it: "Cambia unità dell'editor" },
+  actionCycleUnitDetail: {
+    en: "Switch rulers, guides and grid between mm / cm / in / pt / px",
+    it: "Passa righelli, guide e griglia tra mm / cm / in / pt / px",
+  },
+  actionImportCrystal: {
+    en: "Import Crystal Report (.rpt)…",
+    it: "Importa report Crystal (.rpt)…",
+  },
+  actionImportRdl: {
+    en: "Import SSRS Report (.rdl)…",
+    it: "Importa report SSRS (.rdl)…",
+  },
+  actionImportJrxml: {
+    en: "Import JasperReports Report (.jrxml)…",
+    it: "Importa report JasperReports (.jrxml)…",
+  },
+  actionImportBirt: {
+    en: "Import BIRT Report Design (.rptdesign)…",
+    it: "Importa progetto di report BIRT (.rptdesign)…",
+  },
+  actionImportFrx: {
+    en: "Import FastReport Report (.frx)…",
+    it: "Importa report FastReport (.frx)…",
+  },
+  actionImportMrt: {
+    en: "Import Stimulsoft Report (.mrt)…",
+    it: "Importa report Stimulsoft (.mrt)…",
+  },
+  actionImportRepx: {
+    en: "Import DevExpress Report (.repx)…",
+    it: "Importa report DevExpress (.repx)…",
+  },
+  actionBatchImport: {
+    en: "Batch Import Legacy Reports…",
+    it: "Importa report legacy in batch…",
+  },
+  actionBatchConvert: {
+    en: "Batch Convert Legacy Reports…",
+    it: "Converti report legacy in batch…",
+  },
+  actionExportAs: { en: "Export As…", it: "Esporta come…" },
+  actionExportAsDetail: {
+    en: "Export the current reportset to a template language",
+    it: "Esporta il reportset corrente in un linguaggio di modello",
+  },
+  actionBatchExport: {
+    en: "Batch Export Projects…",
+    it: "Esporta progetti in batch…",
+  },
+  actionConvertToRptz: { en: "Pack as .rptz", it: "Compatta come .rptz" },
+  actionConvertToRptzDetail: {
+    en: "Pack the current reportset and remove the .rpts form after confirmation",
+    it: "Compatta il reportset corrente e rimuove la forma .rpts dopo conferma",
+  },
+  actionConvertToRpts: { en: "Unpack .rptz to .rpts", it: "Estrai .rptz in .rpts" },
+  actionConvertToRptsDetail: {
+    en: "Unpack a packed reportset and remove the .rptz after confirmation",
+    it: "Estrae un reportset compattato e rimuove il file .rptz dopo conferma",
+  },
+  actionNormalizeToFiles: {
+    en: "Normalize Images to Files",
+    it: "Normalizza immagini su file",
+  },
+  actionNormalizeToFilesDetail: {
+    en: "Externalize embedded data: images under assets/ (explicit)",
+    it: "Esterna i dati incorporati: immagini in assets/ (esplicito)",
+  },
+  actionNormalizeToEmbedded: {
+    en: "Normalize Images to Embedded",
+    it: "Normalizza immagini incorporate",
+  },
+  actionNormalizeToEmbeddedDetail: {
+    en: "Embed external images as data: URIs; missing files are reported",
+    it: "Incorpora le immagini esterne come URI dati: i file mancanti vengono segnalati",
+  },
+  actionPackageReport: {
+    en: "Package Report (.rptz runtime artifact)",
+    it: "Impacchetta report (artefatto runtime .rptz)",
+  },
+  actionBundleRuntime: {
+    en: "Bundle Runtime (deployable client HTML)",
+    it: "Crea bundle runtime (HTML client distribuibile)",
+  },
+} satisfies Catalog;
+
+export type SidebarKey = keyof typeof SIDEBAR_COPY;
+
+let locale: Locale = "en";
+
+/** The host calls this once at activation with `vscode.env.language`. */
+export function setSidebarCopyLocale(tag: string | undefined): void {
+  locale = resolveLocale(tag);
+}
+
+/** The locale currently used by the tree providers (Problems reuses it). */
+export function sidebarLocale(): Locale {
+  return locale;
+}
+
+export function tSidebar(
+  key: SidebarKey,
+  params?: Record<string, string | number>
+): string {
+  return translator(SIDEBAR_COPY, locale)(key, params);
+}
+
+/** Block names/details live in the shared content dictionary (blockCopy.ts). */
+export function tBlockLabel(type: BlockType, blockLocale: Locale = locale): string {
+  return blockLabel(type, blockLocale);
+}
+
+export function tBlockDetail(type: BlockType, blockLocale: Locale = locale): string {
+  return blockDetail(type, blockLocale);
+}

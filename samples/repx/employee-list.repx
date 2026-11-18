@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Neutral employee-list sample for the DevExpress .repx import smoke path (XtraReports layout serializer). -->
+<XtraReportsLayoutSerializer SerializerVersion="20.2.3.0" Name="EmployeeList" PageWidth="850" PageHeight="1100" Margins="50,100,50,100" DataSource="#Ref-0">
+  <Bands>
+    <Item1 Ref="2" ControlType="TopMarginBand" Name="TopMargin" />
+    <Item2 Ref="3" ControlType="BottomMarginBand" Name="BottomMargin">
+      <Controls>
+        <Item1 Ref="4" ControlType="XRPageInfo" Name="pageInfo2" TextFormatString="Page {0} of {1}" TextAlignment="TopRight" />
+      </Controls>
+    </Item2>
+    <Item3 Ref="6" ControlType="ReportHeaderBand" Name="ReportHeader" HeightF="60">
+      <Controls>
+        <Item1 Ref="7" ControlType="XRLabel" Name="label1" Text="Employee list" StyleName="Title" />
+      </Controls>
+    </Item3>
+    <Item4 Ref="8" ControlType="GroupHeaderBand" Name="GroupHeader1" GroupUnion="WithFirstDetail" HeightF="28">
+      <GroupFields>
+        <Item1 Ref="9" FieldName="Floor" />
+      </GroupFields>
+      <Controls>
+        <Item1 Ref="10" ControlType="XRTable" Name="table1">
+          <Rows>
+            <Item1 Ref="11" ControlType="XRTableRow" Name="tableRow1">
+              <Cells>
+                <Item1 Ref="12" ControlType="XRTableCell" Name="tableCell1" Text="Floor" TextAlignment="MiddleRight" StyleName="DetailCaption1" />
+                <Item2 Ref="13" ControlType="XRTableCell" Name="tableCell2" Text="Person Name" StyleName="DetailCaption1" />
+              </Cells>
+            </Item1>
+          </Rows>
+        </Item1>
+      </Controls>
+    </Item4>
+    <Item5 Ref="18" ControlType="DetailBand" Name="Detail" HeightF="25" DataMember="Employees">
+      <Controls>
+        <Item1 Ref="19" ControlType="XRTable" Name="table2" OddStyleName="DetailData1">
+          <Rows>
+            <Item1 Ref="20" ControlType="XRTableRow" Name="tableRow2">
+              <Cells>
+                <Item1 Ref="21" ControlType="XRTableCell" Name="tableCell6" TextAlignment="MiddleRight" StyleName="DetailData1">
+                  <ExpressionBindings>
+                    <Item1 Ref="22" EventName="BeforePrint" PropertyName="Text" Expression="[Floor]" />
+                  </ExpressionBindings>
+                </Item1>
+                <Item2 Ref="24" ControlType="XRTableCell" Name="tableCell7">
+                  <ExpressionBindings>
+                    <Item1 Ref="25" EventName="BeforePrint" PropertyName="Text" Expression="[Person.Office]" />
+                  </ExpressionBindings>
+                </Item2>
+                <Item3 Ref="27" ControlType="XRTableCell" Name="tableCell8">
+                  <ExpressionBindings>
+                    <Item1 Ref="28" EventName="BeforePrint" PropertyName="Text" Expression="[Floor] + [Person.Office]" />
+                  </ExpressionBindings>
+                </Item3>
+              </Cells>
+            </Item1>
+          </Rows>
+        </Item1>
+      </Controls>
+    </Item5>
+  </Bands>
+  <StyleSheet>
+    <Item1 Ref="33" Name="Title" Font="Arial, 14.25pt" ForeColor="255,75,75,75" BackColor="Transparent" />
+    <Item2 Ref="34" Name="DetailCaption1" Font="Arial, 8.25pt, style=Bold" ForeColor="White" BackColor="255,75,75,75" TextAlignment="MiddleLeft" />
+    <Item3 Ref="35" Name="DetailData1" Font="Arial, 8.25pt" ForeColor="Black" TextAlignment="MiddleLeft" />
+  </StyleSheet>
+</XtraReportsLayoutSerializer>

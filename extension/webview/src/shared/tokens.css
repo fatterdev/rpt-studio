@@ -1,0 +1,78 @@
+/* Shared craft tokens (D017 / WP31): one typography and spacing scale for every
+   webview app, plus the accessibility primitives every surface uses.
+   - The root font size follows the workbench, so labels scale with the user's
+     VS Code font size; chrome uses rem, never fixed px.
+   - Reduced motion is a hard preference, not a hint.
+   - Forced colors (Windows high contrast) swaps the brand accents for system
+     colors; component-specific rules live in each app's stylesheet. */
+
+:root {
+  --rs-space-1: 0.25rem;
+  --rs-space-2: 0.5rem;
+  --rs-space-3: 0.75rem;
+  --rs-space-4: 1rem;
+  --rs-space-5: 1.5rem;
+  --rs-radius-sm: 3px;
+  --rs-radius-pill: 999px;
+  --rs-text-xs: 0.769rem; /* 10px at the 13px default */
+  --rs-text-sm: 0.846rem; /* 11px */
+  --rs-text-md: 0.923rem; /* 12px */
+  --rs-text-lg: 1rem;
+  --rs-line: 1.5;
+  --rs-motion-fast: 120ms;
+  --rs-focus-ring: 1px solid var(--vscode-focusBorder, #007fd4);
+}
+
+html {
+  /* Workbench font size when the host provides it; the webview default is 13px. */
+  font-size: var(--vscode-font-size, 13px);
+}
+
+/* Visually hidden but available to assistive technology (live regions,
+   instructions). Never `display: none` - that removes it from the a11y tree. */
+.rs-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* One visible focus language across the webviews. */
+:focus-visible {
+  outline: var(--rs-focus-ring);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+
+  .rs-selected {
+    outline: 2px solid Highlight !important;
+  }
+}
+
+/* VS Code's high-contrast themes set these classes on the body. */
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --rs-focus-ring: 1px solid var(--vscode-contrastActiveBorder, Highlight);
+}

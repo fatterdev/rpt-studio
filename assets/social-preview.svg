@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none" role="img" aria-label="rpt-studio — Unbind the bands. Open-source visual report designer for VS Code.">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#141E33"/>
+      <stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="52" y1="36" x2="76" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FBBF24"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="1268" y1="96" x2="1382" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FBBF24"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.3" fill="#22304A" opacity="0.55"/>
+    </pattern>
+    <filter id="sheetShadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <g id="sheets">
+      <g transform="rotate(-5 1248 214)">
+        <rect x="1128" y="44" width="240" height="340" rx="10" fill="#E9E4DA" filter="url(#sheetShadow)"/>
+        <rect x="1152" y="84" width="132" height="12" rx="6" fill="#CFC8BA"/>
+        <rect x="1152" y="108" width="188" height="12" rx="6" fill="#CFC8BA"/>
+        <rect x="1152" y="132" width="160" height="12" rx="6" fill="#CFC8BA"/>
+        <rect x="1152" y="156" width="188" height="12" rx="6" fill="#CFC8BA"/>
+      </g>
+      <g>
+        <rect x="1240" y="60" width="240" height="340" rx="10" fill="#F7F5F0" filter="url(#sheetShadow)"/>
+        <rect x="1232" y="40" width="256" height="14" rx="4" fill="#111A2E" stroke="#22304A"/>
+        <path d="M1244 44v6M1260 44v6M1276 44v6M1292 44v6M1308 44v6M1324 44v6M1340 44v6M1372 44v6M1388 44v6M1404 44v6M1420 44v6M1436 44v6M1452 44v6M1468 44v6" stroke="#8FA0BF" stroke-opacity="0.6" stroke-width="1"/>
+        <path d="M1356 44v8" stroke="#F59E0B" stroke-width="1.4"/>
+        <text class="mono" x="1480" y="51" text-anchor="end" font-size="10" fill="#8FA0BF">A4</text>
+        <rect x="1268" y="96" width="112" height="14" rx="4" fill="url(#amberBar)"/>
+        <rect x="1268" y="118" width="176" height="10" rx="4" fill="#CFC8BA"/>
+        <rect x="1268" y="152" width="168" height="30" rx="15" fill="#FEF3C7" stroke="#F59E0B"/>
+        <text class="mono" x="1284" y="172" font-size="13" fill="#92400E">{{customer.name}}</text>
+        <rect x="1268" y="210" width="8" height="8" rx="2" fill="#F59E0B"/>
+        <rect x="1284" y="208" width="150" height="12" rx="3" fill="#DED8CC"/>
+        <rect x="1268" y="236" width="8" height="8" rx="2" fill="#F59E0B"/>
+        <rect x="1284" y="234" width="120" height="12" rx="3" fill="#DED8CC"/>
+        <rect x="1268" y="262" width="8" height="8" rx="2" fill="#F59E0B"/>
+        <rect x="1284" y="260" width="150" height="12" rx="3" fill="#DED8CC"/>
+        <rect x="1258" y="198" width="186" height="86" rx="6" fill="none" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="6 4"/>
+        <rect x="1255" y="195" width="6" height="6" fill="#F7F5F0" stroke="#F59E0B"/>
+        <rect x="1441" y="195" width="6" height="6" fill="#F7F5F0" stroke="#F59E0B"/>
+        <rect x="1255" y="281" width="6" height="6" fill="#F7F5F0" stroke="#F59E0B"/>
+        <rect x="1441" y="281" width="6" height="6" fill="#F7F5F0" stroke="#F59E0B"/>
+        <rect x="1268" y="312" width="96" height="8" rx="4" fill="#DED8CC"/>
+        <text class="mono" x="1360" y="366" text-anchor="middle" font-size="11" fill="#8FA0BF">1</text>
+      </g>
+    </g>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; }
+    .mono { font-family: "Cascadia Code", Consolas, "SF Mono", ui-monospace, monospace; }
+  </style>
+
+  <rect width="1280" height="640" fill="#0B1220"/>
+  <rect width="1280" height="640" fill="url(#dots)"/>
+  <circle cx="1150" cy="300" r="400" fill="url(#glow)"/>
+
+  <use href="#sheets" transform="translate(-58.8,131) scale(0.85)"/>
+
+  <g transform="translate(80,64) scale(0.4375)">
+    <rect width="128" height="128" rx="30" fill="url(#tile)"/>
+    <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="29.25" fill="none" stroke="#22304A" stroke-width="1.5"/>
+    <rect x="34" y="22" width="60" height="84" rx="9" fill="#F7F5F0"/>
+    <rect x="45.5" y="40.8" width="36.9" height="11" rx="5.5" fill="url(#amber)"/>
+    <rect x="45.5" y="60.7" width="25.4" height="11" rx="5.5" fill="url(#amber)"/>
+    <rect x="45.5" y="80.6" width="36.9" height="11" rx="5.5" fill="url(#amber)"/>
+  </g>
+  <text class="sans" x="152" y="102" font-size="30" font-weight="700" letter-spacing="-0.5"><tspan fill="#FBBF24">rpt</tspan><tspan fill="#8FA0BF">-</tspan><tspan fill="#F7F5F0">studio</tspan></text>
+
+  <text class="sans" x="80" y="360" font-size="84" font-weight="700" letter-spacing="-2" fill="#F7F5F0">Unbind the <tspan fill="#FBBF24">bands</tspan>.</text>
+  <text class="sans" x="80" y="408" font-size="24" fill="#8FA0BF">Open-source visual report designer for VS Code.</text>
+</svg>

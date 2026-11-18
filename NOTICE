@@ -1,0 +1,15 @@
+rpt-studio
+Copyright 2026 fatterdev
+
+Visual report designer for VS Code and Cursor: paginated WYSIWYG canvas,
+engine-neutral project IR (.rpts), legacy report import, multi-target
+template export, and a client runtime with HTML/PDF output.
+
+https://github.com/fatterdev/rpt-studio
+
+This product includes rpt-rs (https://github.com/MrSrsen/rpt-rs), used for
+Crystal .rpt decoding.
+
+Attribution requirement: any redistribution of this work or of derivative
+works must retain the attribution notices contained in this NOTICE file,
+as required by Section 4(d) of the Apache License, Version 2.0.

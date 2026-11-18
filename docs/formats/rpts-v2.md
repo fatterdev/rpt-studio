@@ -1,0 +1,556 @@
+# rpt-studio template format v2 — the semantic `.rpts`
+
+`schemaVersion: "2"` — the AI-semantic reshape of the rpt-studio project IR.
+The normative machine shape is [`ir-schema-v2.json`](ir-schema-v2.json);
+this document defines identity, semantics and invariants, the same split
+`docs/FORMAT.md` uses for v0/v1.
+
+## 1. Why v2 — design goals
+
+v2 exists because the format gained a first-class consumer class: **AI agents
+managing the report lifecycle end to end** (MCP tools, direct file editing by
+LLMs). Against that goal, v0/v1 had five structural frictions:
+
+| v0/v1 friction | v2 answer |
+|---|---|
+| Side-table registries (`bindings[]`, `repeats[]`, `conditions[]`, `visibilities[]`, `totals[].nodeIds`) keyed by `nodeId`: an edit must coordinate up to six structures with cross-registry invariants | **Registries are inlined on the node** (`data`, `repeat`, `condition`, `hideWhen`, `totalId`). One node = one place to read and patch |
+| Opaque ids and no intent: a model had to infer purpose from content | Optional `label` and `notes` on every node; `description` on fields; `version`/`author` in `meta` |
+| Raw millimetre frames only: continuous-unit arithmetic is where LLMs hallucinate geometry | **Grid layer**: `pageSetup.grid.columns` + per-node `gridRef {col, span}`, coherent with `frame` at micrometre precision |
+| Overflow/anchoring behavior implicit (documented prose, not expressible per node) | `behavior { overflow, anchor }` per node, defaults = the v1 runtime semantics |
+| No provenance for imported banded documents beyond two roles | `role` extended with inert semantic roles (`reportHeader`…`detail`) |
+
+The band vocabulary of the legacy engines is **not** reintroduced as an
+authoring model (D003 stands): roles are metadata, sections remain the only
+containers, and the designer stays IR-native.
+
+## 2. Identity and the reportset
+
+- Extension **`.rpts`**, single JSON object, UTF-8, `additionalProperties: false` at every level.
+- The pre-rename name `report.rptstudio.json` is still accepted on load; saving always writes the current forms (§2.1).
+- Source of truth for a reportset. The sealed alternative (`.rptz`) is defined in [`rptz.md`](rptz.md) and carries a v2 document.
+- Encoding: JSON. Serialization is not normative beyond the schema; the designer writes pretty-printed JSON with stable key order (serde declaration order) so git diffs stay meaningful.
+- **`$schema`** (optional): the canonical schema URL
+  (`https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json`).
+  Producers write it; readers ignore its value (informational — editors and
+  AI agents use it to fetch the contract).
+
+### 2.1 Reportset layout — three forms, one id
+
+A reportset is one of three forms. The **id is the stem** (`orders`), so the
+same report exists as `orders.rpts`, `orders.rpts/` or `orders.rptz`:
+
+```text
+reports/
+  orders.rpts            ← FILE form: self-contained; zero external companions
+  orders.rpts/           ← CONTAINER form: external companions
+    orders.rpts          ← the manifest (same stem as the folder)
+    assets/              ← external image assets (convention, §5.6)
+    sample-data.json     ← preview data for the designer data view (optional)
+  orders.rptz            ← SEALED form: one file containing the reportset ([rptz.md](rptz.md))
+```
+
+Rules (normative for tooling):
+
+- **File vs container share the name** `orders.rpts`; a filesystem cannot hold
+  both, so the form is simply the entry type — no ambiguity is possible there.
+- **File form = zero external companions.** Embedded `data:` URI images are
+  allowed (they are self-contained). The moment a companion is needed (an
+  external asset file, sample data), the reportset is **promoted to the
+  container form** — a visible, explicit operation (the manifest moves into
+  `orders.rpts/`); never a silent filesystem trick.
+- **Container manifest stem-match**: the folder `orders.rpts/` must contain the
+  manifest `orders.rpts`. A missing or differently named manifest is a loud
+  error.
+- **Ambiguity** is only possible against the sealed form: `orders.rpts` (file
+  or folder) and `orders.rptz` in the same parent are the same id in two forms
+  — a loud error with an explicit resolution command. The product never writes
+  both.
+- **Demotion** (container → file) exists only as an explicit command, never
+  automatically (removing assets from a document does not delete files).
+- **`sample-data.json`** (dash form; the legacy `sample.data.json` name is
+  read-tolerated, never written) is preview data, not template content; it
+  never enters the IR.
+- **Legacy layout** `<folder>/report.rpts` (and `report.rptstudio.json`) stays
+  readable, never written; new reportsets always use the forms above.
+- `loss-ledger.md` is a generated projection written beside the manifest; it is
+  not part of the reportset's canonical file set (never packed into `.rptz`).
+
+## 3. Versioning and compatibility
+
+- `schemaVersion` is the **only** version field of the IR. `"2"` is the semantic version; `"0"` (flow) and `"1"` (positioned) are legacy.
+- **v2 decouples `schemaVersion` from `layout`.** A v2 document is `"2"` with an explicit `layout: "flow" | "positioned"` (default `flow`). The v0/v1 coupling (flow ⇔ `"0"`, positioned ⇔ `"1"`) is retired with the versions it belonged to.
+- Readers accept `"0"`, `"1"` and `"2"`; older files are migrated **in memory** (§10) and validated as v2. Producers write `"2"` only.
+- Readers refuse any `schemaVersion` they do not support — fail loudly, never guess.
+- Additive changes (new optional property, new enum value) stay on `"2"`; readers tolerate unknown optional properties and unknown enum values with honest degradation. Breaking changes bump to `"3"`.
+- The `.rptz` `containerVersion` is independent (see `rptz.md` §11).
+
+## 4. Top-level shape
+
+```jsonc
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "positioned",                 // "flow" | "positioned" (default "flow")
+  "meta": {
+    "name": "Invoice",
+    "description": "Sales invoice, Q3",
+    "version": "1.0.0",                  // free-form, semver recommended
+    "author": "rpt-studio MCP agent",    // human or agent
+    "importer": "crystal"                // the importer that produced the file (loss panel filter)
+  },
+  "pageSetup": {
+    "size": "A4",                         // preset | {width, height} mm
+    "margins": { "top": 20, "right": 15, "bottom": 20, "left": 15 },
+    "columns": 1,                         // paginator columns (positioned-only)
+    "grid": { "columns": 12 },            // AI-facing grid (positioned-only)
+    "runningHeader": "Invoice {page} / {pages}",
+    "showPageNumbers": true
+  },
+  "dataSources": [                        // declarative, inert — never executed
+    { "id": "crm", "kind": "sql", "query": "SELECT …", "description": "Production orders" }
+  ],
+  "fields": [
+    { "path": "invoice.customer.name", "type": "string", "label": "Customer",
+      "description": "Legal name", "sourceId": "crm" }
+  ],
+  "document": { "…": "node tree, §5" },
+  "totals": [ { "id": "totalQtySum", "kind": "sum", "fieldPath": "line.Qty", "scope": "report" } ],
+  "losses": [],                           // ledger, unchanged from v1
+  "decisions": []
+}
+```
+
+`$schema`, `layout`, `dataSources`, `totals`, `losses` and `decisions` are
+optional in the schema (readers tolerate absence); producers always write them
+(`$schema` included).
+
+## 5. Node model
+
+Every node of the `document` tree carries:
+
+| Property | Applies to | Meaning |
+|---|---|---|
+| `id` | all (required) | `^[A-Za-z0-9_-]+$`, globally unique. **Semantic ids are the norm**: kebab-case, intent-revealing (`invoice-title`, `line-qty`) |
+| `kind` | all (required) | `section` \| `text` \| `field` \| `repeat` \| `conditional` \| `image` \| `table` \| `checkbox` \| `barcode` \| `crosstab` \| `chart` |
+| `label` | all | Human/AI-facing display name. Not rendered; used by outlines, MCP semantic views and props panels |
+| `notes` | all | Free annotation channel — typically AI-to-AI editing guidance ("do not break across pages") |
+| `text` | `text` | Literal text. Template syntax typed here is **never** evaluated (v1 rule unchanged) |
+| `runs` | `text` | Rich content alternative to `text`: `[{text, style?}]`, exactly one of the two (§5.4) |
+| `children` | containers | Ordered children; z-order is sibling order |
+| `styleHints` | all | Closed style struct (v1 keys: `fontFamily`, `fontSize` pt, `bold`, `italic`, `underline`, `strike`, `textTransform` `uppercase\|lowercase\|capitalize`, `color`, `background`, `borderTop/Right/Bottom/Left`, `padding`, `hAlign`, `vAlign`, `letterSpacing`, `lineHeight`, `breakBefore`, `breakAfter`, `keepWithNext`) - never a free map |
+| `frame` | positioned-only (required there) | `{x, y, width, height}` in mm — the rendering truth |
+| `gridRef` | positioned-only | `{col, span}` — the AI-facing intent, coherent with `frame` (§7) |
+| `role` | sections, positioned-only | Semantic role (§6) |
+| `behavior` | positioned-only | `{overflow, anchor}` (§8) |
+| `data` | `field`, `checkbox`, `barcode` | The node's data source: `{fieldPath}` **xor** `{expr {lang, source}}` (§5.1) |
+| `totalId` | `field` | Declares the node a display node of the named total |
+| `repeat` | `repeat` | `{collectionPath, alias, groups?, filter?}` (§5.5) |
+| `condition` | `conditional` | `{fieldPath, operator, value?}` (§5.2) |
+| `hideWhen` | all | Visibility guard: `{lang, source}` or `null` — hidden where the script evaluates truthy (§5.3) |
+| `image` | `image` | `{source, fit?}` — optional: an image node without `image` is a legal placement without data (§5.6) |
+| `table` | `table` | `{columns, rows[{cells}]}` — the grid definition (§5.7) |
+| `checkbox` | `checkbox` | The closed empty def (§5.8) |
+| `barcode` | `barcode` | `{symbology}` (§5.8) |
+| `crosstab` | `crosstab` | The closed pivot def (§5.8) |
+| `chart` | `chart` | The closed chart def (§5.8) |
+
+### 5.1 Node data sources — one node, one source
+
+```jsonc
+{ "id": "line-qty", "kind": "field", "label": "Quantity",
+  "data": { "fieldPath": "line.Qty" } }
+
+{ "id": "line-gross", "kind": "field", "label": "Gross w/ discount",
+  "data": { "expr": { "lang": "rhai", "source": "field(\"line.Qty\") * field(\"line.Price\") * (1 - field(\"line.DiscPct\") / 100)" } } }
+
+{ "id": "qty-total", "kind": "field", "label": "Total quantity",
+  "totalId": "totalQtySum" }
+```
+
+Rules (invariants 4–5): `data.fieldPath` xor `data.expr`, never both —
+exactly one data source per node; a `totalId` node carries **no** `data`
+(the total is its source); `data.expr.lang` is `"rhai"` for this producer
+(open set for future engines, honest degradation on unknown). A `field` node
+with neither `data` nor `totalId` is unbound → the honest placeholder rule
+(v1 unchanged). The value-bearing leaves `checkbox` and `barcode` (§5.8)
+resolve their value through the same `data` property — the v1 bindings
+registry is gone; `totalId` remains field-only. Path resolution, expression
+evaluation and the Rhai contract are unchanged from `docs/FORMAT.md`
+§Expressions.
+
+### 5.2 Conditional guards
+
+`condition.operator` is an open string: `truthy`, `falsy`, `equals`,
+`notEquals` are known today (with the v1 scalar-value rules); unknown values
+are preserved in the file and degrade honestly (children render once behind
+a placeholder + warning), and `validate` reports them as warnings. `else`
+branches and numeric comparators remain the next additive candidates — same
+version, no bump.
+
+`condition` is the **declarative** guard of a conditional container;
+`hideWhen` (§5.3) is the **evaluated-script** guard of any node. Two
+mechanisms, one purpose each; the expression engine is the same Rhai contract.
+
+### 5.3 Visibility guards — `hideWhen`
+
+The per-node form of the v1 `visibilities[]` registry. The node (and, for
+containers, its whole subtree) is **hidden where the guard script evaluates
+truthy** (suppress semantics — the sources carry suppress-shaped guards:
+Crystal `Suppress` and RDL `Hidden` lower direct, jrxml `printWhenExpression`
+lowers negated).
+
+```jsonc
+{ "id": "legacy-block", "kind": "section",
+  "hideWhen": { "lang": "rhai", "source": "field(\"Command.name\") == \"x\"" } }
+
+{ "id": "unresolved", "kind": "text", "text": "…",
+  "hideWhen": null }        // guard exists but could not be lowered → stays hidden
+```
+
+Rules (invariant 20): absence → always visible; `hideWhen: null` marks a guard
+the import could not lower — the node stays **hidden**, the ledger keeps the
+`Open` row with the source payload (the structure stays for the author to fix).
+A guard script that **fails** at evaluation hides the node too and warns
+(fail-safe polarity, v1 unchanged). Placement semantics are v1's (evaluated
+where the node is placed; the positioned paginator evaluates at placement).
+
+### 5.4 Text content — `runs`
+
+A `text` node carries **either** the plain `text` string **or** `runs[]` —
+exactly one (invariant 16). One entry per run: `{ text, style? }`, where
+`"\n"` as a run's text is the line-break marker. `style` is the closed
+`RunStyle` subset: `fontFamily`, `fontSize` (pt), `bold`, `italic`,
+`underline`, `color` — unknown keys are a hard read error. Source run
+attributes outside the grammar keep honest `Open` ledger rows at import
+(`loss.kind.rich-text`). Semantics are v1's (`docs/FORMAT.md` §Runs).
+
+### 5.5 Repeat groups and filters
+
+`repeat.groups[]` is the ordered group level list (outermost first) — the
+WP8 evaluated form, **the single representation** (the early flat `groupBy`
+draft is superseded: it could not express sort direction, header reprints or
+bands, and two representations of one thing is the friction v2 removes).
+
+```jsonc
+{ "id": "lines", "kind": "repeat", "role": "detail",
+  "repeat": {
+    "collectionPath": "invoice.lines", "alias": "line",
+    "groups": [
+      { "id": "byRegion", "keyPath": "line.region", "sortDir": "asc" },
+      { "id": "byProduct", "keyPath": "line.product", "repeatHeader": true,
+        "header": { "id": "group-header", "kind": "section", "frame": {…}, "children": [ … ] } }
+    ],
+    "filter": { "lang": "rhai", "source": "field(\"line.Qty\") > 0" }
+  },
+  "children": [ /* one repeat row */ ] }
+```
+
+- **Groups** (invariant 23): one entry per level, `{id, keyPath, sortDir?,
+  repeatHeader?, header?, footer?}`. The positioned paginator stable-sorts the
+  row source by the keys and breaks at key change; bands are full nodes with
+  global ids, repeat-box-relative frames and **no role**; nested repeats with
+  groups render flat + `groupsUnsupported`. Groups are **positioned-only** (a
+  flow document carrying groups fails validation). Semantics: v1
+  `docs/FORMAT.md` §Groups, unchanged.
+- **Filter** (invariant 24): the lowered Rhai script of the source record
+  selection; a row stays in the repeat's row source where the script is
+  truthy. Selection is the row source for every consumer (paginator, flow
+  chunker, totals, crosstab/chart walks); a failed script drops the row and
+  warns `filterFailed`. Works in flow and positioned. An unlowered selection
+  keeps the honest `Open` ledger row and the repeat renders the full
+  collection.
+
+### 5.6 Image nodes — hybrid sources
+
+```jsonc
+{ "id": "logo", "kind": "image", "label": "Company logo",
+  "image": { "source": "assets/company-logo.png", "fit": "contain" } }
+
+{ "id": "seal", "kind": "image",
+  "image": { "source": "data:image/png;base64,iVBORw0KGgo…", "fit": "contain" } }
+```
+
+- `source` is **either** a relative path from the `.rpts` file **or** a
+  `data:` URI (base64, `image/*`). One field, two schemes; the discriminator
+  is the `data:` prefix (invariant 15). The engine handles both forms in every
+  consumer.
+- `fit`: `contain` (default) | `cover` | `fill` — the CSS `object-fit`
+  vocabulary (`fill` distorts to the box, exactly like CSS).
+- **External assets** live as files beside the `.rpts`, by convention under
+  `assets/`; the path grammar allows other relative paths (no leading `/`, no
+  `..`, no drive letters, no backslashes). The same path may be referenced by
+  multiple image nodes (one file, many placements); the uniqueness rule below
+  applies to **distinct** paths, and two different casings of one path are
+  ambiguous on case-insensitive filesystems. **Naming rule for producers**
+  (importers, conversions): use the **sanitized original source name**
+  (`Company Logo.PNG` → `assets/company-logo.png`); when the source carries no
+  name, fall back to `assets/img-<12hex sha256>.<ext>`; dedup by content (same
+  bytes = one file, first name wins); name collisions with different content
+  get `-2`, `-3`. The **node's `label` carries the original name as a trace**
+  whenever one exists. Extension: from the original name when recognized,
+  otherwise from the media type; bytes always decide the decode (magic
+  numbers), the extension is a hint.
+- Recognized media types / extensions: `png`, `jpg`/`jpeg`, `gif`, `webp`,
+  `bmp`, `svg` (`image/svg+xml`). HTML renders all; the PDF writer renders
+  JPEG/PNG/BMP XObjects and degrades the rest with `unsupportedImage`.
+- A **placement without data** is legal: an `image` node without the `image`
+  property (the source carried a reference but no bytes — classpath, URL,
+  runtime field) renders the honest empty box + `missingAsset` warning and has
+  **no ledger row** (v1 rule unchanged).
+- Missing bytes at render time degrade like an unbound field: placeholder +
+  `missingAsset` warning, never a broken render, never silent (invariant 15).
+- Embedded (`data:` URI) sources are part of the document (self-contained
+  file form); converting between embedded and external forms is an explicit
+  conversion (§2.1, `rptz.md` §9), never a silent rewrite.
+
+### 5.7 Table nodes
+
+`node.table` is the grid definition; cell subtrees are full nodes (invariant
+17), unchanged from v1 `docs/FORMAT.md` §Tables:
+
+```jsonc
+{ "id": "grid", "kind": "table",
+  "table": {
+    "columns": [20, 40],                       // mm, one entry per column
+    "rows": [ { "cells": [
+      { "children": [ /* leaf nodes: text/field/image */ ],
+        "colSpan": 2, "rowSpan": 1,
+        "styleHints": { "bold": true, "background": "#eef" } } ] } ] } }
+```
+
+Cells auto-place at the first free column; collisions and overflows are
+producer lies (validate rejects); cell content is leaf content; default cell
+padding 0.75pt. Page-break semantics: v1 unchanged.
+
+### 5.8 Leaf kinds — checkbox, barcode, crosstab, chart
+
+The four closed leaf kinds are unchanged from v1 (semantics, validation and
+consumer contracts in `docs/FORMAT.md` §Checkbox/§Barcode/§Crosstab/§Chart).
+v2 only inlines their value source on the node (`data`/`totalId`, §5.1) — the
+v1 registries are gone:
+
+- **checkbox** `{}` — the boolean value resolves through the node's `data`;
+  only a JSON boolean decides the state (`checkboxFailed` otherwise). No static
+  checked state.
+- **barcode** `{ "symbology": "code128" | "code39" | "ean13" | "qr" }` — the
+  value resolves through `data`; geometry and encoders are v1's.
+- **crosstab** `{ rowKeyPath, colKeyPath, measurePath, agg, totals?,
+  grid?, suppressEmptyRows?, suppressEmptyColumns? }` — the closed 1×1×1
+  pivot; matrix computed at render time.
+- **chart** `{ kind: "bar" | "line" | "pie", categoryPath, series[{path, agg}] }`
+  — closed shape; points aggregated at render time; pie = exactly one series.
+
+## 6. Section roles
+
+| Role | Class | Semantics |
+|---|---|---|
+| `pageHeader` / `pageFooter` | **behavioral** (v1) | The positioned paginator stamps the section on every page — header at the top of the content box, footer anchored at the bottom |
+| `reportHeader`, `reportFooter` | inert | Provenance of imported report-level bands; navigation hint |
+| `groupHeader`, `groupFooter` | inert | Provenance of imported group bands; pairs with `repeat.groups[]` (§5.5) |
+| `detail` | inert | Provenance of the imported detail band |
+
+Inert roles have **no evaluation semantics** in any consumer: they carry
+banded provenance honestly (importers), give AI agents stable anchors
+("the `groupHeader` section of the customer group") and label the outline.
+The designer never *authors* by bands (D003/D013): inserting a section and
+tagging a role are two independent operations. One role per section
+(invariant 13); the group bands attached to `repeat.groups[]` carry no role
+(they are not part of the document tree, invariant 23).
+
+## 7. Grid layer — `pageSetup.grid` and `gridRef`
+
+The grid is the **discrete X-coordinate vocabulary** for AI authoring; the
+`frame` stays the single rendering truth (D014 honored: the grid never
+introduces a second geometry, it is a checked projection of the first).
+
+- `pageSetup.grid = { "columns": N }`, N ≥ 1 (positioned documents only;
+  recommended 12). Absent = the document declares no grid and no node may
+  carry `gridRef`.
+- `gridRef = { "col": c, "span": s }` on a node: c ≥ 0, s ≥ 1, c + s ≤ N.
+  It covers **only** `frame.x` and `frame.width`; vertical placement stays
+  millimetres (the Y axis is isolated per section, which is what roles give
+  you — the band model's isolation without its vocabulary).
+
+**Derivation (normative, micrometre-exact).** For a node whose parent content
+box has width `W_um` (root: page content box = page size − margins; nested:
+`parent.frame.width` − `padding.left` − `padding.right`, all in µm):
+
+```
+frame.x     = µm→mm( round( W_um × c / N ) )
+frame.width = µm→mm( round( W_um × s / N ) )
+```
+
+`µm→mm` expresses the value at 3 decimals (the `rpt-core::units` quantum).
+
+**Coherence rule (validate).** When a node carries `gridRef`, its `frame.x`
+and `frame.width` must equal the derived values **exactly** — same integer
+formula, same result, no tolerance. Any mismatch means the file lies about
+one of the two and is rejected loudly, with the expected values in the error
+(§13, actionable validation).
+
+**Precedence.** `gridRef` is the authoring intent: when both exist, tools
+treat `frame.x`/`frame.width` as derived and recompute them from `gridRef`
+on write. A node with `gridRef` always carries the matching frame; a node
+without `gridRef` is simply not grid-aligned (imported mm-precise geometry
+stays honest — the producer never fabricates a `gridRef`).
+
+## 8. Behavior — `overflow` and `anchor`
+
+Explicit per-node form of the implicit v1 positioned semantics; defaults
+equal the v1 behavior, so a v1-migrated document renders identically without
+carrying `behavior` at all.
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `overflow` | `wrap` \| `truncate` | `wrap` | `wrap`: content wraps within `frame.width` and participates in the stack push (v1 semantics). `truncate`: content clips at `frame.height`; no push, and the clip is declared — no `positionedOverflow` warning |
+| `anchor` | `float` \| `fixed` | `float` | `float`: the node participates in the sibling stack (placement `y` shifts with preceding growth — v1 semantics). `fixed`: `y` is absolute in the parent content box, exempt from stack pushes |
+
+Unknown `behavior` values degrade honestly: the consumer applies the defaults
+and emits a warning, never a hard failure (the additive-enum rule), and
+`validate` reports them as warnings (invariant 14).
+
+## 9. Data sources and fields
+
+`dataSources[]` is **declarative and inert**: `id`, `kind` (open set — `sql`,
+`nosql`, `rest`, `file`, …), `description`, and optionally the source's
+query/endpoint text **as documentation**. rpt-studio never executes it, never
+opens a connection, never resolves a host (D006/D010 unchanged — data stays
+with the host). What it buys: the AI agent sees the data contract in-file;
+importers stop discarding source queries and declare them instead.
+
+`fields[]` carries `path`, `type` (`string`/`number`/`date`/`boolean`),
+`label`, `description` (human/AI-facing), `sourceId` (must resolve to a
+`dataSources[].id`), the display `format` (`{kind: number|date|boolean,
+pattern}` — the closed token grammar of `docs/FORMAT.md` §Formatting) and the
+parameter contract `prompt`/`default`/`multi` (v1 semantics unchanged).
+Paths stay non-empty and unique.
+
+## 10. Migration (v0/v1 → v2)
+
+In-memory, deterministic, lossless. The parity requirement is normative:
+`renderToHtml(v1 file)` and `renderToHtml(migrated v2)` produce the same
+output and warnings (assets resolve from the in-memory bytes carried by the
+migration; see the asset row).
+
+| v0/v1 | v2 |
+|---|---|
+| `bindings[i] → node.data` (fieldPath, or expr with the empty path) | `node.data = {fieldPath}` **xor** `{expr}` on the referenced value-bearing leaf (`field`, `checkbox` or `barcode`) |
+| `repeats[i]` | `node.repeat = {collectionPath, alias, groups, filter}` on the referenced `repeat` node (groups/filter were already node-local) |
+| `conditions[i]` | `node.condition` on the referenced `conditional` node |
+| `visibilities[i]` | `node.hideWhen` (`expr: null` → `hideWhen: null`) |
+| `totals[i].nodeIds[k]` | `totalId = totals[i].id` on each display node; `nodeIds` removed from the total |
+| `assets[]` + `node.assetId` | `node.image = {source: "assets/<assetId>.<ext>", fit: "contain"}`; the bytes ride the session's in-memory asset map (the host materializes them as files on save/import; a missing file at render degrades with `missingAsset`) |
+| `schemaVersion` "0"/"1" + implied layout | `"2"` + explicit `layout` (the v0/v1 ⇄ layout coupling is retired) |
+| `$schema` absent | added by producers (informational) |
+| — | `groupBy` (the early flat draft) never shipped: `groups[]` is the evaluated form (§5.5) |
+| — | `dataSources[]`, `fields.description/sourceId`, `meta.version/author`, inert roles, `behavior`, `gridRef` are **never fabricated** — they appear only when a real source provides them (importers) or an author sets them |
+
+The loss ledger (`losses[]`/`decisions[]`), evaluation semantics, totals
+accumulation semantics, expression contract and page-setup semantics are
+unchanged — v2 reorganizes *where* the data lives, not *what* it means.
+Legacy node payloads (`runs`, `table`, `checkbox`, `barcode`, `crosstab`,
+`chart`, `styleHints`, `fields.format/prompt/default/multi`) migrate 1:1.
+
+## 11. Invariants (normative — enforced by `rpt-core::validate`)
+
+| # | Invariant |
+|---|---|
+| 1 | `schemaVersion` ∈ supported set; new writes are `"2"`; `layout` ∈ {`flow`, `positioned`}, default `flow` |
+| 2 | Node ids match `^[A-Za-z0-9_-]+$` and are globally unique across the document tree, group bands and table cell subtrees |
+| 3 | Kind payloads: `text` carries `text` **xor** non-empty `runs`; `image` may carry `image` (source required when present); `table`/`checkbox`/`barcode`/`crosstab`/`chart` carry their def; leaf kinds carry no `children`; only `section`/`repeat`/`conditional` carry `children` |
+| 4 | A value-bearing leaf (`field`, `checkbox`, `barcode`) carries at most one data source: `data` with `fieldPath` xor `expr` (never both; `expr.lang` is a supported engine — `"rhai"` for this producer); only `field` may carry `totalId`, and then no `data` |
+| 5 | `totalId` references an existing `totals[].id`; a `totalId` node is `kind: "field"` and carries no `data` |
+| 6 | `repeat.collectionPath`/`alias` non-empty when `repeat` is present; group entries: id pattern + unique within the repeat, `keyPath` non-empty, `sortDir` in the enum |
+| 7 | `condition.fieldPath` non-empty; `equals`/`notEquals` carry a scalar `value`; `truthy`/`falsy` carry none; unknown operators are preserved and reported as warnings |
+| 8 | `fields[]` paths non-empty and unique; `type` in the enum; `sourceId` (when present) resolves to a `dataSources[].id`; `format.pattern` speaks the closed token grammar; `prompt` non-empty when present; `default` is a scalar; `multi` is boolean |
+| 9 | `dataSources[].id` non-empty (`^[A-Za-z0-9_-]+$`) and unique; `kind` non-empty |
+| 10 | `pageSetup.margins` ≥ 0; `size` is a preset or `{width, height}` mm; `columns` ≥ 1 and `grid.columns` ≥ 1 (positioned-only) |
+| 11 | `positioned` ⇔ every node of the tree (group bands and cell subtrees included) carries `frame` and may carry `role`/`gridRef`/`behavior`; `flow` ⇔ no `frame`, no `role`, no `gridRef`, no `behavior`, no `pageSetup.columns`, no `pageSetup.grid` |
+| 12 | `gridRef`: `col ≥ 0`, `span ≥ 1`, `col + span ≤ grid.columns`; only when `pageSetup.grid` exists; `frame.x`/`frame.width` equal the µm-derived values exactly (§7) |
+| 13 | `role` on sections only, positioned only, one role per section; behavioral roles never combine with inert ones on the same section |
+| 14 | `behavior.overflow`/`anchor` in their enums; unknown values are preserved and reported as warnings (consumers apply defaults) |
+| 15 | `image.source` is a valid relative path (§5.6 grammar, no traversal) or a `data:` URI (`image/*` media type, base64 payload); `fit` in the enum; distinct path sources are unique case-insensitively across the document (the same path may back multiple nodes); a missing asset file is a render-time degradation, never a read error |
+| 16 | `runs` is non-empty; `RunStyle` is the closed subset (unknown keys are hard read errors) |
+| 17 | `table.columns` non-empty and positive; `colSpan`/`rowSpan` ≥ 1; cell placement never collides or overflows; cell children are leaf kinds |
+| 18 | `checkbox` def empty; `barcode.symbology` in the enum; `crosstab.agg` in the enum with the v1 measure rules; `chart.kind` in the enum and `pie` carries exactly one series |
+| 19 | `totals[]`: id matches `^[A-Za-z0-9_-]+$` and is unique; `fieldPath` non-empty except for `count`/`rowNumber`; `scope: group` ⇔ `resetOn` present, otherwise absent |
+| 20 | `hideWhen` is `null` or `{lang, source}` with a supported lang and non-empty source |
+| 21 | Millimetre values are exact at the micrometre quantum (3 decimals); sub-µm precision is rejected loudly with the offending value |
+| 22 | Loss ledger invariants unchanged from v1 (`occurrenceId` = sha256(catalogId+NUL+sourceRef) first 16 hex, unique; decisions self-consistent; orphans conserved; `nodeIds` hints may dangle) |
+| 23 | Group bands are full nodes with global ids, repeat-box-relative frames and no `role`; groups are positioned-only |
+| 24 | `filter` carries a supported lang and a non-empty source |
+| 25 | `$schema` is informational; readers ignore its value |
+
+## 12. Evaluation semantics (v2 deltas only)
+
+Everything in `docs/FORMAT.md` §Evaluation semantics still binds, verbatim:
+field resolution, repeat iteration, unbound placeholders, `styleHints`
+mapping, `pageSetup` → `@page`, totals accumulation, expression evaluation.
+The v2 additions:
+
+| Construct | Rule |
+|---|---|
+| `image` node | HTML: `<img>` + `object-fit`; PDF: real XObjects when the bytes are available (JPEG/PNG/BMP), honest placeholder + `unsupportedImage` for undecodable media; exporters emit the reference in their target idiom. A missing asset degrades like an unbound field — placeholder + `missingAsset` warning, never a broken render |
+| `repeat.groups[]` | The WP8 evaluator (sort, break, bands, reprints, group totals) — evaluated, not shape-only |
+| `repeat.filter` | The WP11 row selection — executed by every row walker |
+| `behavior` | Defaults = v1 semantics; unknown values → defaults + warning, never a failure |
+| `gridRef` | No evaluation semantics at all — it is checked metadata about `frame`; consumers may ignore it beyond validation |
+| Inert roles | No evaluation semantics; consumers may use them for labels/outlines only |
+
+## 13. AI conventions (normative for MCP tooling)
+
+- **`create_report` defaults**: `layout: "positioned"`, A4 portrait, margins
+  20 mm, `grid.columns: 12`, empty registries. Deterministic geometry makes
+  render-and-reflect converge in fewer iterations; `flow` remains available
+  for prose-like documents.
+- **Semantic ids**: producers and agents name nodes for intent
+  (`invoice-title`, `line-qty`), never positional noise (`node-1a`). Renames
+  keep the old id as `label` when the intent survives. Duplicates mint
+  readable ids (`x-copy`, `x-2`) — never reuse an id that still exists.
+- **`notes` is the agent-to-agent channel**: constraints that survive
+  round-trips ("do not reorder", "keep with next row group") live there, not
+  in commit messages.
+- **Direct LLM file editing** is a v2 design goal *for `.rpts`*: the JSON is
+  self-describing (`$schema` + schema + labels + invariants). The `.rptz`
+  container is machine-first: agents edit through MCP (unpack → ops → pack) —
+  the honest boundary documented in `rptz.md` §9.
+- **Actionable validation**: `validate_report` returns structured findings —
+  hard errors and degradation warnings — each with the node id, a JSON path,
+  the expected and actual values where applicable, and a fix hint. Grid
+  coherence failures include the computed expected `frame.x`/`frame.width`;
+  sub-µm precision failures include the offending value; unknown enum values
+  are warnings, never silent.
+- **Semantic view** (served live by the MCP server at
+  `reports://{id}/semantic-view`, never stored in the file): report id and
+  form (file/container/sealed), layout, page geometry and grid, then the
+  outline — one entry per node with `id`, `kind`, `label`, `role`,
+  `frame`/`gridRef` (positioned), data references (`fieldPath`/`expr`/
+  `totalId`), `hideWhen` presence, repeat collection/alias/groups/filters,
+  condition summary, image source form (path or embedded), and children
+  (depth-limited). Plus the `totals[]`, `dataSources[]` and ledger counters.
+  The shape is stable and machine-parseable; it is a projection, never a
+  second source of truth.
+- **Grid is the authoring surface for agents**: patch `gridRef` and let the
+  tooling recompute `frame` (precedence rule, §7). Direct file editing must
+  keep both coherent (validate enforces it with expected values).
+
+## Changelog
+
+- **v2 (this document)** — semantic reshape: inline registries (`data`,
+  `repeat` with `groups[]`/`filter`, `condition`, `hideWhen`, `totalId`),
+  `label`/`notes`, `meta.version/author/importer`, extended roles,
+  `pageSetup.grid` + `gridRef` (µm-coherent), `behavior`, `kind: "image"` with
+  hybrid sources (relative path or `data:` URI, naming rules, `label` trace),
+  declarative `dataSources[]`, `fields.description/sourceId`, `schemaVersion`
+  decoupled from `layout`. Readers accept `"0"`/`"1"` via in-memory migration;
+  producers write `"2"` only. Decision records: D015 (v2 + MCP), D016
+  (`.rptz`). Spec + schema land before implementation (repo rule).
+- **v2 completion (2026-11-08, before implementation)** — the first draft
+  (2026-11-05) predated WP6–WP12; this revision carries every closed D014
+  capability into v2: visibility (`hideWhen`), filters, the WP8 evaluated
+  `groups[]` (the flat `groupBy` draft is withdrawn), runs, tables,
+  checkbox/barcode/crosstab/chart, `fields.format/prompt/default/multi`,
+  `meta.importer`, the hybrid asset model with naming rules, `$schema`,
+  `fit: contain|cover|fill`, the reportset layout (file / container / sealed,
+  §2.1), actionable validation and the semantic-view contract. No
+  implementation shipped against the draft; no compatibility concern.

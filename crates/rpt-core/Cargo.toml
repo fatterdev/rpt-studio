@@ -1,0 +1,15 @@
+[package]
+name = "rpt-core"
+description = "rpt-studio Project IR: legacy v0/v1 types and the v2 core model (migration, validation, grid, assets)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_ignored = { workspace = true }
+sha2 = { workspace = true }
+miniz_oxide = { workspace = true }
