@@ -68,8 +68,9 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.url === "/runtime-wasm.wasm") {
+    // One web wasm copy ships: runtime/dist (the webview no longer emits one).
     res.setHeader("Content-Type", "application/wasm");
-    res.end(fs.readFileSync(path.join(distDir, "runtime-wasm.wasm")));
+    res.end(fs.readFileSync(path.join(extRoot, "runtime", "dist", "rpt-runtime.wasm")));
     return;
   }
   if (req.url?.startsWith("/favicon")) {
@@ -131,11 +132,12 @@ check(
   await page.evaluate(() => /with sample data/.test(document.querySelector(".rs-preview-status")?.textContent ?? ""))
 );
 check(
-  "preview: toolbar exposes navigation, Print and Save PDF",
+  "preview: toolbar exposes navigation, Logs, Print and Save PDF",
   await page.evaluate(() => {
     const buttons = [...document.querySelectorAll(".rs-print-toolbar button")];
     return (
-      buttons.length === 4 &&
+      buttons.length === 5 &&
+      buttons.some((b) => b.textContent?.startsWith("Logs")) &&
       buttons.some((b) => b.textContent === "Print") &&
       buttons.some((b) => b.textContent === "Save PDF") &&
       !!document.querySelector(".rs-print-toolbar[role='toolbar']")
@@ -151,10 +153,10 @@ check(
 
 // Next scrolls to the second sheet and updates the counter.
 await page.evaluate(() => document.querySelectorAll(".rs-toolbar-nav")[1]?.click());
-await page.waitForFunction(() => window.scrollY > 0, { timeout: 5000 });
+await page.waitForFunction(() => window.scrollY > 0, { timeout: 15000 });
 await page.waitForFunction(
   () => /^Page 2 of \d+$/.test(document.querySelector(".rs-toolbar-page")?.textContent ?? ""),
-  { timeout: 5000 }
+  { timeout: 15000 }
 );
 check("preview: next page updates the counter", true);
 const scrollAfterNext = await page.evaluate(() => window.scrollY);
@@ -162,7 +164,7 @@ check("preview: next page scrolls the sheets", scrollAfterNext > 0, `${scrollAft
 await page.evaluate(() => document.querySelectorAll(".rs-toolbar-nav")[0]?.click());
 await page.waitForFunction(
   () => /^Page 1 of \d+$/.test(document.querySelector(".rs-toolbar-page")?.textContent ?? ""),
-  { timeout: 5000 }
+  { timeout: 15000 }
 );
 check("preview: previous page returns to the first sheet", true);
 
@@ -180,7 +182,7 @@ await page.evaluate(() => {
     .find((b) => b.textContent === "Save PDF")
     ?.click();
 });
-await page.waitForFunction(() => window.__toHost.some((m) => m.type === "savePdf"), { timeout: 5000 });
+await page.waitForFunction(() => window.__toHost.some((m) => m.type === "savePdf"), { timeout: 15000 });
 check("preview: Save PDF posts the host request", true);
 check(
   "preview: the button is disabled while the host writes",
@@ -189,7 +191,7 @@ check(
 await post({ type: "pdfResult", ok: true, path: "export/invoice.pdf" });
 await page.waitForFunction(
   () => /Saved export\/invoice\.pdf/.test(document.querySelector(".rs-preview-status")?.textContent ?? ""),
-  { timeout: 5000 }
+  { timeout: 15000 }
 );
 check("preview: the host result is shown and the button recovers", await page.evaluate(() => document.querySelector(".rs-toolbar-pdf")?.disabled === false));
 

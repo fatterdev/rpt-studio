@@ -11,8 +11,50 @@
 //!   rows to raw samples.
 //!
 //! Anything else — GIF, TIFF, metafiles, interlaced or 16-bit-deep PNG —
-//! fails with a decode error: the caller reports the honest
+//! fails with a decode error: the caller reports the typed
 //! `missingAsset`/`unsupportedImage` warning, it never draws a guess.
+
+use serde_json::Value;
+
+/// The `src` value of a data-bound image (D018 / CE3, docs/FORMAT.md §Images):
+/// a `data:` URI passes through, base64 text or a byte array becomes a
+/// `data:` URI with the sniffed media type. Anything else is no image.
+pub fn image_src_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.starts_with("data:image/") {
+                return Some(text.to_string());
+            }
+            let bytes = rpt_core::b64::decode(text)?;
+            data_uri_for_bytes(&bytes)
+        }
+        Value::Array(items) => {
+            let bytes = items
+                .iter()
+                .map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect::<Option<Vec<u8>>>()?;
+            data_uri_for_bytes(&bytes)
+        }
+        _ => None,
+    }
+}
+
+/// A `data:` URI for image bytes when the format is recognizable.
+pub fn data_uri_for_bytes(bytes: &[u8]) -> Option<String> {
+    let media = rpt_core::v2::media_type_for_bytes(bytes)?;
+    Some(format!(
+        "data:{media};base64,{}",
+        rpt_core::b64::encode(bytes)
+    ))
+}
+
+/// The bytes behind a `data:` URI (the PDF writer's dynamic-image path).
+pub fn bytes_from_data_uri(uri: &str) -> Option<Vec<u8>> {
+    let payload = uri.strip_prefix("data:")?;
+    let (_, base64) = payload.split_once(";base64,")?;
+    rpt_core::b64::decode(base64)
+}
 
 /// One decodable image for the PDF writer.
 #[derive(Debug, Clone, PartialEq)]
@@ -178,7 +220,12 @@ fn decode_png(data: &[u8]) -> Result<PdfImage, ImageDecodeError> {
                 });
             }
             b"PLTE" => {
-                palette = body.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                palette = body
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
             }
             b"tRNS" => trns = body.to_vec(),
             b"IDAT" => idat.extend_from_slice(body),
@@ -208,7 +255,7 @@ fn decode_png(data: &[u8]) -> Result<PdfImage, ImageDecodeError> {
         4 => 2,
         _ => 4,
     };
-    let stride_in = ((h.width as usize * channels * h.depth as usize) + 7) / 8;
+    let stride_in = (h.width as usize * channels * h.depth as usize).div_ceil(8);
     if raw.len() < (stride_in + 1) * h.height as usize {
         return Err(err("truncated pixel data"));
     }
@@ -426,10 +473,10 @@ fn decode_bmp(data: &[u8]) -> Result<PdfImage, ImageDecodeError> {
     } else {
         Vec::new()
     };
-    let row_bytes = ((w_px * bpp as usize + 31) / 32) * 4;
+    let row_bytes = (w_px * bpp as usize).div_ceil(32) * 4;
     let stride = if header_size == 12 {
         // Core header rows are word-aligned.
-        ((w_px * bpp as usize + 15) / 16) * 2
+        (w_px * bpp as usize).div_ceil(16) * 2
     } else {
         row_bytes
     };
@@ -444,7 +491,7 @@ fn decode_bmp(data: &[u8]) -> Result<PdfImage, ImageDecodeError> {
             match bpp {
                 32 => {
                     // BGRX (or BGRA — alpha is dropped, PDF SMask comes from
-                    // PNG only; BMP transparency is rare and honest to skip).
+                    // PNG only; BMP transparency is rare and safely skipped).
                     let at = x * 4;
                     rgb.push(row[at + 2]);
                     rgb.push(row[at + 1]);
@@ -482,7 +529,7 @@ fn decode_bmp(data: &[u8]) -> Result<PdfImage, ImageDecodeError> {
                 other => {
                     return Err(err(&format!(
                         "{other}-bit BMP is not embeddable; the HTML surface renders it"
-                    )))
+                    )));
                 }
             }
         }
@@ -505,7 +552,7 @@ mod tests {
     fn tiny_rgba_png() -> Vec<u8> {
         // Hand-built: signature + IHDR + IDAT(zlib) + IEND, CRCs zero (the
         // decoder does not verify CRCs).
-        let ihdr = |w: u32, h: u32, depth: u8, color: u8| {
+        let _ihdr = |w: u32, h: u32, depth: u8, color: u8| {
             let mut b = vec![0, 0, 0, 13];
             b.extend_from_slice(b"IHDR");
             b.extend_from_slice(&w.to_be_bytes());

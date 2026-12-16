@@ -75,7 +75,8 @@ pub(crate) fn lower_crystal(
     let dialect = Dialect {
         keywords: VB_KEYWORDS,
         caret_power: true,
-        amp_concat: basic,
+        // Crystal and Basic both concatenate strings with `&`.
+        amp_concat: true,
         ternary: false,
         hash_dates: basic,
         member_calls: false,
@@ -87,6 +88,12 @@ pub(crate) fn lower_crystal(
     let mut p = P::new(source, dialect, host);
     let mut out = String::new();
     p.parse_statements(&mut out, &mut Vars::default(), &[])?;
+    // The statement layer terminates every statement with `;`. The formula's
+    // value is its last statement, so drop the final separator: the script
+    // stays a valid standalone expression and can be inlined as a block.
+    while out.ends_with(';') || out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
     Ok(out)
 }
 
@@ -303,10 +310,7 @@ impl<'h> P<'h> {
         let mut left = self.parse_and()?;
         loop {
             self.skip_trivia();
-            if self.eat("||") {
-                let right = self.parse_and()?;
-                left = format!("({left}) || ({right})");
-            } else if self.eat_keyword_op("||") {
+            if self.eat("||") || self.eat_keyword_op("||") {
                 let right = self.parse_and()?;
                 left = format!("({left}) || ({right})");
             } else {
@@ -319,10 +323,7 @@ impl<'h> P<'h> {
         let mut left = self.parse_not()?;
         loop {
             self.skip_trivia();
-            if self.eat("&&") {
-                let right = self.parse_not()?;
-                left = format!("({left}) && ({right})");
-            } else if self.eat_keyword_op("&&") {
+            if self.eat("&&") || self.eat_keyword_op("&&") {
                 let right = self.parse_not()?;
                 left = format!("({left}) && ({right})");
             } else {
@@ -346,9 +347,7 @@ impl<'h> P<'h> {
             self.skip_trivia();
             let op = if self.starts_with("==") {
                 Some("==")
-            } else if self.starts_with("!=") {
-                Some("!=")
-            } else if self.starts_with("<>") {
+            } else if self.starts_with("!=") || self.starts_with("<>") {
                 Some("!=")
             } else if self.starts_with("<=") {
                 Some("<=")
@@ -424,6 +423,14 @@ impl<'h> P<'h> {
                 None
             };
             let Some(op) = op else {
+                if self.eat("\\") {
+                    // Crystal integer division: Rhai's `/` on integers is
+                    // integer division; the operand kinds decide (decimal
+                    // operands stay decimal, as the source type does).
+                    let right = self.parse_pow()?;
+                    left = format!("({left}) / ({right})");
+                    continue;
+                }
                 if self.eat_keyword_op("%") {
                     let right = self.parse_pow()?;
                     left = format!("({left}) % ({right})");
@@ -778,6 +785,33 @@ impl<'h> P<'h> {
             }
             return Ok(format!("({inner})"));
         }
+        // Crystal syntax: `If cond Then a Else b` is an expression as well as
+        // a statement. `If (cond) Then ...` is the same form with a
+        // parenthesized condition; `If(cond, a, b)` is the function form and
+        // falls through to `resolve_call` (aliased to `IIf`).
+        if self
+            .peek_ident()
+            .is_some_and(|word| word.eq_ignore_ascii_case("if"))
+        {
+            let save = self.pos;
+            self.eat_keyword("if");
+            self.skip_trivia();
+            if self.peek() == Some('(') {
+                if let Ok(cond) = self.parse_expr() {
+                    self.skip_trivia();
+                    if self.eat_keyword("then") {
+                        return self.parse_if_branches(cond);
+                    }
+                }
+                self.pos = save;
+            } else {
+                let cond = self.parse_expr()?;
+                if !self.eat_keyword("then") {
+                    return Err(LowerError::Open("If expression without Then".to_string()));
+                }
+                return self.parse_if_branches(cond);
+            }
+        }
         if c == '[' {
             // Array literal (Crystal/JS).
             self.pos += 1;
@@ -807,6 +841,20 @@ impl<'h> P<'h> {
         )))
     }
 
+    /// The branches of an `If ... Then ... [Else ...]` expression (the
+    /// condition already parsed and `Then` consumed). A missing `Else` yields
+    /// the empty string: Crystal's valueless branch is Null, which string
+    /// concatenation reads as empty.
+    fn parse_if_branches(&mut self, cond: String) -> Result<String, LowerError> {
+        let then = self.parse_expr()?;
+        let otherwise = if self.eat_keyword("else") {
+            self.parse_expr()?
+        } else {
+            "\"\"".to_string()
+        };
+        Ok(format!("if ({cond}) {{ {then} }} else {{ {otherwise} }}"))
+    }
+
     fn ident_primary(&mut self, word: String) -> Result<String, LowerError> {
         let lower = word.to_ascii_lowercase();
         match lower.as_str() {
@@ -815,6 +863,14 @@ impl<'h> P<'h> {
             _ => {}
         }
         self.skip_trivia();
+        // Crystal's print-state names are valid without parentheses
+        // (`RecordNumber Mod 2`), unlike the callable aliases. They lower to
+        // the same cursor calls the parenthesized form uses.
+        if self.peek() != Some('(')
+            && let Some(alias) = bare_print_state(&lower)
+        {
+            return Ok(format!("{alias}()"));
+        }
         if self.peek() == Some('(') {
             return self.resolve_call(&word);
         }
@@ -987,7 +1043,7 @@ impl<'h> P<'h> {
         }
         match lower.as_str() {
             // ── control-flow helpers ─────────────────────────────────────
-            "iif" => {
+            "iif" | "if" => {
                 let args = self.call_args()?;
                 if args.len() != 3 {
                     return Err(LowerError::Open("IIf needs three arguments".to_string()));
@@ -1101,15 +1157,7 @@ impl<'h> P<'h> {
             // ── conversion / inspection / pattern ────────────────────────
             "cstr" | "totext" | "str" | "tostring" | "cstr$" => {
                 let args = self.call_args()?;
-                if args.len() > 1 {
-                    return Err(LowerError::Open(
-                        "CStr/ToText with a format pattern (WP6 format golden)".to_string(),
-                    ));
-                }
-                Ok(format!(
-                    "c_str({})",
-                    args.first().unwrap_or(&"()".to_string())
-                ))
+                lower_text_conversion(&args)
             }
             "cnum" | "cdbl" | "ccur" | "tonumber" | "val" => {
                 let args = self.call_args()?;
@@ -1232,12 +1280,15 @@ impl<'h> P<'h> {
                 let args = self.call_args()?;
                 match args.len() {
                     0 => Ok("today()".to_string()),
+                    // Crystal `Date(value)` converts a date/datetime value; the
+                    // engine's `c_date` parses the ISO string form.
+                    1 => Ok(format!("c_date({})", args[0])),
                     3 => Ok(format!(
                         "date_serial({}, {}, {})",
                         args[0], args[1], args[2]
                     )),
                     _ => Err(LowerError::Open(
-                        "Date() takes zero or three arguments".to_string(),
+                        "Date() takes zero, one or three arguments".to_string(),
                     )),
                 }
             }
@@ -1249,6 +1300,19 @@ impl<'h> P<'h> {
                     args.get(1).unwrap_or(&"1".to_string()),
                     args.get(2).unwrap_or(&"1".to_string())
                 ))
+            }
+            "time" | "timeserial" => {
+                let args = self.call_args()?;
+                match args.len() {
+                    0 => Ok("now()".to_string()),
+                    3 => Ok(format!(
+                        "time_serial({}, {}, {})",
+                        args[0], args[1], args[2]
+                    )),
+                    _ => Err(LowerError::Open(
+                        "Time() takes zero or three arguments".to_string(),
+                    )),
+                }
             }
             "datetimeserial" => {
                 let args = self.call_args()?;
@@ -1955,6 +2019,27 @@ enum MemberAlias {
     Equals,
 }
 
+/// The print-state names Crystal accepts without parentheses; the lowered form
+/// is the cursor call the parenthesized alias uses.
+fn bare_print_state(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "pagenumber" => "page_number",
+        "totalpagecount" | "totalpages" => "total_pages",
+        "recordnumber" => "record_number",
+        "groupnumber" => "group_number",
+        "onfirstrecord" => "on_first_record",
+        "onlastrecord" => "on_last_record",
+        "printdate" => "print_date",
+        "printtime" => "print_time",
+        "modificationdate" => "modification_date",
+        "modificationtime" => "modification_time",
+        "datadate" => "data_date",
+        "datatime" => "data_time",
+        "reporttitle" => "report_title",
+        _ => return None,
+    })
+}
+
 fn member_alias(name: &str) -> Option<MemberAlias> {
     Some(match name.to_ascii_lowercase().as_str() {
         "value" => MemberAlias::Identity,
@@ -2065,9 +2150,138 @@ fn instr_call(args: &[String], one_based: bool) -> Result<String, LowerError> {
     }
 }
 
+/// `CStr`/`ToText` lowering (PR4): the one-argument form is the plain string
+/// conversion; a literal pattern lowers to the shared `format_value` call; the
+/// numeric `(value, decimals[, separator])` form composes the equivalent closed
+/// number pattern. A non-literal argument has no import-time grammar check, so
+/// it keeps its `Open` row instead of becoming a runtime surprise.
+fn lower_text_conversion(args: &[String]) -> Result<String, LowerError> {
+    match args.len() {
+        0 => Ok("c_str(())".to_string()),
+        1 => Ok(format!("c_str({})", args[0])),
+        2 => {
+            if let Some(pattern) = string_literal_value(&args[1]) {
+                return lower_format_value(&args[0], &args[1], &pattern);
+            }
+            if let Some(decimals) = integer_literal_value(&args[1]) {
+                return lower_number_decimals(&args[0], decimals, "");
+            }
+            Err(LowerError::Open(
+                "CStr/ToText with a non-literal format argument has no closed-grammar validation"
+                    .to_string(),
+            ))
+        }
+        3 => {
+            let Some(decimals) = integer_literal_value(&args[1]) else {
+                return Err(LowerError::Open(
+                    "CStr/ToText decimal-count argument is not a literal integer".to_string(),
+                ));
+            };
+            let Some(separator) = string_literal_value(&args[2]) else {
+                return Err(LowerError::Open(
+                    "CStr/ToText thousands-separator argument is not a literal string".to_string(),
+                ));
+            };
+            lower_number_decimals(&args[0], decimals, &separator)
+        }
+        _ => Err(LowerError::Open(
+            "CStr/ToText takes at most three arguments".to_string(),
+        )),
+    }
+}
+
+fn lower_format_value(value: &str, literal: &str, pattern: &str) -> Result<String, LowerError> {
+    // Crystal's lone `#` is the optional integer-digit placeholder. The closed
+    // grammar's `0` is the integer form (no grouping, no decimals); the
+    // optional-digit nuance only differs for a zero value, which the field's
+    // own zero presentation owns. Any other pattern validates verbatim.
+    let (effective, literal) = if pattern == "#" {
+        ("0", "\"0\"")
+    } else {
+        (pattern, literal)
+    };
+    match rpt_core::format::infer_format_kind(effective) {
+        Some(_) => Ok(format!("format_value({value}, {literal})")),
+        None => Err(LowerError::Open(format!(
+            "CStr/ToText format pattern {pattern:?} is outside the closed token grammar"
+        ))),
+    }
+}
+
+/// The numeric `ToText(value, decimals[, thousands_separator])` form: the
+/// source carries no pattern, only the decimal count and the separator, so the
+/// composed pattern invents nothing (`0` / `0.00` / `#,##0.00`).
+fn lower_number_decimals(
+    value: &str,
+    decimals: i64,
+    separator: &str,
+) -> Result<String, LowerError> {
+    if !(0..=10).contains(&decimals) {
+        return Err(LowerError::Open(format!(
+            "CStr/ToText decimal count {decimals} is outside 0..=10"
+        )));
+    }
+    let grouping = match separator {
+        "" => None,
+        "," => Some(','),
+        "." => Some('.'),
+        other => {
+            return Err(LowerError::Open(format!(
+                "CStr/ToText thousands separator {other:?} has no token"
+            )));
+        }
+    };
+    let mut pattern = match grouping {
+        Some(separator) => format!("#{separator}##0"),
+        None => "0".to_string(),
+    };
+    if decimals > 0 {
+        // The pattern grammar needs distinct separators: a dot grouping uses
+        // the comma decimal (the source's locale convention).
+        pattern.push(if grouping == Some('.') { ',' } else { '.' });
+        for _ in 0..decimals {
+            pattern.push('0');
+        }
+    }
+    if rpt_core::check_format_pattern(rpt_core::FormatKind::Number, &pattern).is_err() {
+        return Err(LowerError::Open(format!(
+            "CStr/ToText numeric format {pattern:?} is outside the closed token grammar"
+        )));
+    }
+    Ok(format!("format_value({value}, \"{pattern}\")"))
+}
+
+/// The value of a lowered Rhai string literal (`"…"`), or `None` when the
+/// argument is not a literal (a field/expression) or carries an escape the
+/// pattern grammar cannot represent.
+fn string_literal_value(lowered: &str) -> Option<String> {
+    let inner = lowered.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn integer_literal_value(lowered: &str) -> Option<i64> {
+    lowered.parse::<i64>().ok()
+}
+
 /// VB `Switch(c1, v1, c2, v2, …, true, default)` → an if chain.
 fn switch_chain(args: &[String]) -> Result<String, LowerError> {
-    if args.len() < 2 || args.len() % 2 != 0 {
+    if args.len() < 2 || !args.len().is_multiple_of(2) {
         return Err(LowerError::Open(
             "Switch needs condition/value pairs".to_string(),
         ));

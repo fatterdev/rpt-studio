@@ -16,7 +16,7 @@ use rpt_core::v2::{
 };
 use rpt_core::{Frame, NodeId, NodeKind};
 
-use crate::{ImportReport, ImportedProject, LossLedger};
+use crate::{ImportError, ImportReport, ImportedProject, LossLedger};
 
 /// A v2 node with the given id/kind and every optional payload empty.
 pub(crate) fn node(id: NodeId, kind: NodeKind) -> Node {
@@ -36,12 +36,13 @@ pub(crate) fn text(id: NodeId, text: impl Into<String>, frame: Frame) -> Node {
 }
 
 /// A v2 image node; `source` is a relative path or a `data:` URI. `None`
-/// keeps the legal placement without data (honest empty box at render time).
+/// keeps the legal placement without data (empty box at render time).
 pub(crate) fn image(id: NodeId, source: Option<String>, frame: Frame) -> Node {
     let node = node(id, NodeKind::Image).with_frame(frame);
     match source {
         Some(source) => node.with_image(ImageSpec {
-            source,
+            source: Some(source),
+            path: None,
             fit: Some(v2::ImageFit::Contain),
         }),
         None => node,
@@ -66,13 +67,14 @@ pub(crate) struct DataSources {
 }
 
 impl DataSources {
+    /// Declares one data source and returns its final (unique) id.
     pub(crate) fn declare(
         &mut self,
         id_hint: &str,
         kind: &str,
         description: Option<String>,
         query: Option<String>,
-    ) {
+    ) -> String {
         let base = crate::util::sanitize_id(id_hint);
         let base = if base.is_empty() {
             "source".to_string()
@@ -86,17 +88,26 @@ impl DataSources {
             id = format!("{base}-{counter}");
         }
         let query = query
-            .map(|q| redact_secrets(&q))
+            .map(|q| rpt_core::redact::redact_secrets(&q))
             .filter(|q| !q.trim().is_empty());
         let description = description
-            .map(|d| redact_secrets(&d))
+            .map(|d| rpt_core::redact::redact_secrets(&d))
             .filter(|d| !d.trim().is_empty());
         self.items.push(DataSource {
-            id,
+            id: id.clone(),
             kind: kind.to_string(),
             description,
             query,
+            model: None,
         });
+        id
+    }
+
+    /// Attaches the neutral data model of a declared source (D019, §9.1).
+    pub(crate) fn attach_model(&mut self, id: &str, model: v2::DataModel) {
+        if let Some(source) = self.items.iter_mut().find(|source| source.id == id) {
+            source.model = Some(model);
+        }
     }
 
     /// Adopts a finished declaration verbatim (subreport inlining): the id is
@@ -114,31 +125,6 @@ impl DataSources {
     pub(crate) fn into_vec(self) -> Vec<DataSource> {
         self.items
     }
-}
-
-/// Removes connection-string secret fragments from inert documentation text.
-/// The ledger/file rule (WP11) is absolute: no `Password=`/`Pwd=` fragment ever
-/// reaches a serialized surface.
-pub(crate) fn redact_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (index, segment) in text.split(';').enumerate() {
-        if index > 0 {
-            out.push(';');
-        }
-        let lower = segment.to_ascii_lowercase();
-        let key = lower.trim_start();
-        if key.starts_with("password=")
-            || key.starts_with("pwd=")
-            || key.starts_with("user password=")
-        {
-            let head = segment.split('=').next().unwrap_or("");
-            out.push_str(head);
-            out.push_str("=***");
-        } else {
-            out.push_str(segment);
-        }
-    }
-    out
 }
 
 /// A v2 repeat spec (groups/filter inline; the early registry is gone).
@@ -169,6 +155,20 @@ pub(crate) fn chart(
         kind,
         category_path,
         series,
+        empty: false,
+    }
+}
+
+/// The explicit empty chart (D018 / CE6): the source declared a chart
+/// placement with no definition. The renderer draws the bare axes and warns
+/// `chart.empty`; importers emit it only for a source element that carries no
+/// chart content at all (never to hide a shape outside the closed set).
+pub(crate) fn chart_empty() -> v2::ChartDef {
+    v2::ChartDef {
+        kind: v2::ChartKind::Bar,
+        category_path: String::new(),
+        series: Vec::new(),
+        empty: true,
     }
 }
 
@@ -189,6 +189,7 @@ pub(crate) fn field(
         label,
         description: None,
         source_id: None,
+        model_path: None,
         format: format.map(field_format),
         prompt,
         default,
@@ -225,6 +226,8 @@ pub(crate) fn field_format(format: rpt_core::FieldFormat) -> FieldFormat {
             rpt_core::FormatKind::Boolean => FormatKind::Boolean,
         },
         pattern: format.pattern,
+        suppress_if_zero: format.suppress_if_zero,
+        reverse_sign: format.reverse_sign,
     }
 }
 
@@ -239,45 +242,72 @@ pub(crate) fn meta(importer: &str, name: String, description: Option<String>) ->
     }
 }
 
-/// Validates the produced v2 document and finishes the import: a validation
-/// failure keeps its honest decode row (the same contract as the legacy
-/// producer), then the ledger rides `ir.losses`.
+/// Validates the produced v2 document and finishes the import. A validation
+/// failure is a hard error (D018 / CE4): the caller receives nothing to write,
+/// never a partially-valid document with a decode note. The ledger's typed
+/// diagnostics ride [`ImportedProject::diagnostics`].
 pub(crate) fn finish(
     mut ir: ProjectIr,
     mut ledger: LossLedger,
     source_name: &str,
-) -> ImportedProject {
+) -> Result<ImportedProject, ImportError> {
     if let Err(errors) = v2::validate_errors(&ir) {
         let first = errors
             .first()
-            .map(|finding| finding.message.as_str())
-            .unwrap_or("unknown");
-        ledger.decode(
-            "loss.decode.validation",
+            .map(|finding| {
+                format!(
+                    "{} at {}: {}",
+                    finding.code,
+                    finding.path.as_deref().unwrap_or("/"),
+                    finding.message
+                )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(ImportError::new(
+            "import.validation",
             "ir",
-            format!("v2 validation: {} error(s); first: {first}", errors.len()),
-        );
+            format!(
+                "produced document failed v2 validation with {} error(s); first: {first}",
+                errors.len()
+            ),
+        ));
     }
+    let diagnostics = ledger.take_diagnostics();
     ir.losses = ledger.take();
-    ImportedProject {
+    Ok(ImportedProject {
         ir,
         report: ImportReport {
             source: source_name.to_string(),
         },
-    }
+        diagnostics,
+    })
+}
+
+/// The slots every importer supplies to the single v2 assembly point.
+pub(crate) struct ProjectParts {
+    pub(crate) meta: Meta,
+    pub(crate) page_setup: PageSetup,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) document: Node,
+    pub(crate) totals: Vec<TotalDef>,
+    pub(crate) data_sources: Vec<DataSource>,
+    pub(crate) variables: Vec<rpt_core::v2::VariableDef>,
+    pub(crate) decisions: Vec<rpt_core::LossDecision>,
 }
 
 /// A finished import with no ledger entries yet (the importers push into the
 /// ledger until the end).
-pub(crate) fn project(
-    meta: Meta,
-    page_setup: PageSetup,
-    fields: Vec<Field>,
-    document: Node,
-    totals: Vec<TotalDef>,
-    data_sources: Vec<DataSource>,
-    decisions: Vec<rpt_core::LossDecision>,
-) -> ProjectIr {
+pub(crate) fn project(parts: ProjectParts) -> ProjectIr {
+    let ProjectParts {
+        meta,
+        page_setup,
+        fields,
+        document,
+        totals,
+        data_sources,
+        variables,
+        decisions,
+    } = parts;
     ProjectIr {
         schema: Some(v2::SCHEMA_URL.to_string()),
         schema_version: v2::SCHEMA_VERSION.to_string(),
@@ -288,7 +318,93 @@ pub(crate) fn project(
         fields,
         document,
         totals,
+        variables,
         losses: Vec::new(),
         decisions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpt_core::{Frame, MmSigned, NodeKind};
+
+    fn blank_ir(document: Node) -> ProjectIr {
+        project(ProjectParts {
+            meta: meta("test", "t".to_string(), None),
+            page_setup: PageSetup {
+                size: rpt_core::PageSize::Preset(rpt_core::PresetSize::A4),
+                margins: rpt_core::Margins {
+                    top: crate::util::mm(0.0),
+                    right: crate::util::mm(0.0),
+                    bottom: crate::util::mm(0.0),
+                    left: crate::util::mm(0.0),
+                },
+                columns: None,
+                running_header: None,
+                running_footer: None,
+                show_page_numbers: None,
+                grid: None,
+            },
+            fields: Vec::new(),
+            document,
+            totals: Vec::new(),
+            data_sources: Vec::new(),
+            variables: Vec::new(),
+            decisions: Vec::new(),
+        })
+    }
+
+    fn empty_frame() -> Frame {
+        Frame {
+            x: MmSigned::from_f64(0.0).unwrap(),
+            y: MmSigned::from_f64(0.0).unwrap(),
+            width: crate::util::mm(0.0),
+            height: crate::util::mm(0.0),
+        }
+    }
+
+    /// D018 / CE4: a document that fails validation is a hard `import.validation`
+    /// error — the caller receives nothing to write, never a partial project.
+    #[test]
+    fn invalid_document_fails_with_a_typed_validation_error() {
+        let id = NodeId::new("dup").unwrap();
+        let duplicate = node(id.clone(), NodeKind::Text)
+            .with_text("a")
+            .with_frame(empty_frame());
+        let duplicate_again = node(id, NodeKind::Text)
+            .with_text("b")
+            .with_frame(empty_frame());
+        let root = section(
+            NodeId::new("root").unwrap(),
+            vec![duplicate, duplicate_again],
+            empty_frame(),
+        );
+        let error = finish(blank_ir(root), LossLedger::new(), "broken.rpts")
+            .expect_err("a duplicate node id fails validation");
+        assert_eq!(error.code, "import.validation");
+        assert_eq!(error.source_ref, "ir");
+        assert!(error.to_string().contains("node.duplicate-id"), "{error}");
+    }
+
+    /// A valid document still finishes, and its typed diagnostics ride the
+    /// project instead of the coverage ledger.
+    #[test]
+    fn valid_document_finishes_and_carries_diagnostics() {
+        let root = section(
+            NodeId::new("root").unwrap(),
+            vec![
+                node(NodeId::new("t1").unwrap(), NodeKind::Text)
+                    .with_text("a")
+                    .with_frame(empty_frame()),
+            ],
+            empty_frame(),
+        );
+        let mut ledger = LossLedger::new();
+        ledger.diagnostic("decode.page-default", "Page", "no page; A4 used");
+        let out = finish(blank_ir(root), ledger, "ok.rpts").expect("valid document");
+        assert_eq!(out.diagnostics.len(), 1);
+        assert_eq!(out.diagnostics[0].code, "decode.page-default");
+        assert!(out.ir.losses.is_empty(), "{:?}", out.ir.losses);
     }
 }

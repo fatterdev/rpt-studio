@@ -1,4 +1,4 @@
-//! Unit conversion: **one module** for every
+//! Unit conversion (EXECUTIVE-PLAN §3.1 / WP3): **one module** for every
 //! importer-side geometry conversion. Integer arithmetic up to the micrometre,
 //! then millimetres at exactly 3 decimals. No `f64` asserts: a length is an
 //! integer count of micrometres all the way through, so the same source value
@@ -86,7 +86,7 @@ pub fn mm_signed_from_um(um: i64) -> Option<MmSigned> {
 }
 
 /// Section height when the source carries no band height: `max(y + height)` of
-/// the children, computed in integer micrometres (a
+/// the children, computed in integer micrometres (EXECUTIVE-PLAN §3.1 — a
 /// determined value, not a loss). Empty input yields 0.
 pub fn max_y_plus_height_mm(items: impl IntoIterator<Item = (f64, f64)>) -> f64 {
     items
@@ -107,7 +107,7 @@ impl<T> Pipe for T {}
 /// Page size in millimetres: the preset name is written **only** when the
 /// source size matches the preset in the given orientation within 0.5 mm on
 /// both dimensions; otherwise the exact size in mm (3 decimals) is kept. No
-/// snap, no landscape swap.
+/// snap, no landscape swap (EXECUTIVE-PLAN §3.1).
 pub fn page_size_mm(width_mm: f64, height_mm: f64) -> PageSize {
     const TOL_UM: i64 = 500; // 0.5 mm
     const PRESETS: [(PresetSize, f64, f64); 4] = [

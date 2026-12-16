@@ -137,10 +137,10 @@ fn imported_images_are_self_contained_data_uris() {
             let Some(image) = &node.image else {
                 continue;
             };
+            let source = image.source.as_deref().unwrap_or("");
             assert!(
-                image.source.starts_with("data:image/"),
-                "{importer}/{file}: image source is not a self-contained data URI: {}",
-                image.source
+                source.starts_with("data:image/"),
+                "{importer}/{file}: image source is not a self-contained data URI: {source}"
             );
         }
     }
@@ -378,7 +378,15 @@ fn legacy_v1_document_still_migrates_in_memory() {
         .iter()
         .find(|node| node.id.as_str() == "logo")
         .unwrap();
-    assert!(logo.image.as_ref().unwrap().source.starts_with("assets/"));
+    assert!(
+        logo.image
+            .as_ref()
+            .unwrap()
+            .source
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("assets/")
+    );
     assert_eq!(migrated.assets.len(), 1);
 
     // The writer emits no legacy registry keys.

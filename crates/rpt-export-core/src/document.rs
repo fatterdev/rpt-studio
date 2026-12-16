@@ -11,7 +11,7 @@
 //!   v1 registries: those fields do not exist on `rpt_core::v2::ProjectIr`.
 //!
 //! Both paths build the same engine dictionaries the templates call
-//! (`rs-expr`, `rs-visibility`, `rs-filter`, `rs-total`, `rs-format`,
+//! (`rs-expr`, `rs-run`, `rs-visibility`, `rs-filter`, `rs-total`, `rs-format`,
 //! `rs-barcode`, `rs-crosstab`, `rs-chart`) through [`crate::resolve`] and
 //! [`crate::resolve_v2`]. `gridRef`, `behavior`, inert roles, `label` and
 //! `notes` carry no export semantics: they are not read here, so they cannot
@@ -62,13 +62,27 @@ pub struct ExportDocument {
     // dictionary/prop only when the document calls the corresponding engine.
     pub has_totals: bool,
     pub has_expressions: bool,
+    /// Inline dynamic runs (PR2): the host fills the `runs`/`Runs` dictionary
+    /// keyed by `<textNodeId>#<runIndex>`.
+    pub has_runs: bool,
     pub has_visibilities: bool,
+    /// Conditional styles (PR5, docs/FORMAT.md §Conditional styles): the node
+    /// ids whose `styleWhen` rules make the template call the target's
+    /// `rs-style-when`/`StyleWhen`/`styleWhen` engine.
+    pub style_when_nodes: std::collections::HashSet<String>,
     pub has_groups: bool,
     pub has_filters: bool,
     pub has_barcodes: bool,
     pub has_crosstabs: bool,
     pub has_charts: bool,
+    pub has_gauges: bool,
+    pub has_sparklines: bool,
+    pub has_maps: bool,
     pub has_formats: bool,
+    /// Strict pre-validation diagnostics (D018 / CE5): unknown enum values
+    /// from a newer producer and other document-level construct errors the
+    /// exporters must not degrade into placeholders.
+    pub diagnostics: Vec<rpt_core::Diagnostic>,
 }
 
 impl ExportDocument {
@@ -82,6 +96,9 @@ impl ExportDocument {
         let has_groups = ir.repeats.iter().any(|repeat| !repeat.groups.is_empty());
         let has_filters = ir.repeats.iter().any(|repeat| repeat.filter.is_some());
         let has_formats = resolved_has_format(&root);
+        let has_runs = resolved_has_dynamic_runs(&root);
+        let mut style_when_nodes = std::collections::HashSet::new();
+        crate::resolve::collect_style_when_ids(&root, &mut style_when_nodes);
         Self {
             meta_name: ir.meta.name.clone(),
             layout: ir.layout,
@@ -109,13 +126,19 @@ impl ExportDocument {
             assets,
             has_totals: !ir.totals.is_empty(),
             has_expressions,
+            has_runs,
             has_visibilities,
+            style_when_nodes,
             has_groups,
             has_filters,
             has_barcodes: ir.has_barcode_bindings(),
             has_crosstabs: ir.has_crosstabs(),
             has_charts: ir.has_charts(),
+            has_gauges: false,
+            has_sparklines: false,
+            has_maps: false,
             has_formats,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -139,6 +162,9 @@ impl ExportDocument {
             }
         });
         let has_formats = resolved_has_format(&root);
+        let has_runs = resolved_has_dynamic_runs(&root);
+        let mut style_when_nodes = std::collections::HashSet::new();
+        crate::resolve::collect_style_when_ids(&root, &mut style_when_nodes);
         Self {
             meta_name: ir.meta.name.clone(),
             layout: ir.layout,
@@ -158,7 +184,9 @@ impl ExportDocument {
             assets,
             has_totals: !ir.totals.is_empty(),
             has_expressions: maps.data.values().any(|data| data.expr.is_some()),
+            has_runs,
             has_visibilities: !maps.visibilities.is_empty(),
+            style_when_nodes,
             has_groups: maps
                 .repeats
                 .values()
@@ -167,9 +195,50 @@ impl ExportDocument {
             has_barcodes: !maps.barcodes.is_empty(),
             has_crosstabs: !maps.crosstabs.is_empty(),
             has_charts: !maps.charts.is_empty(),
+            has_gauges: !maps.gauges.is_empty(),
+            has_sparklines: !maps.sparklines.is_empty(),
+            has_maps: !maps.maps.is_empty(),
             has_formats,
+            diagnostics: v2_diagnostics(ir),
         }
     }
+}
+
+/// Maps the v2 validation report to the export diagnostic contract (D018 /
+/// CE5): unknown enum values that drive export semantics are
+/// `enum.unsupported` errors, inert provenance stays a warning, and hard
+/// validation errors (a caller bypassed the reader) are `template.invalid`.
+fn v2_diagnostics(ir: &core2::ProjectIr) -> Vec<rpt_core::Diagnostic> {
+    let report = ir.validate_report();
+    let errors = report.errors.iter().map(|finding| {
+        let diagnostic = rpt_core::Diagnostic::error(
+            rpt_core::diagnostic::codes::TEMPLATE_INVALID,
+            finding.message.clone(),
+        );
+        match &finding.path {
+            Some(path) => diagnostic.at_path(path.clone()),
+            None => diagnostic,
+        }
+    });
+    let warnings = report.warnings.iter().map(|finding| {
+        let diagnostic =
+            if finding.code == "node.unknown-role" || finding.code.starts_with("behavior.") {
+                rpt_core::Diagnostic::warning(
+                    rpt_core::diagnostic::codes::ROLE_UNKNOWN,
+                    finding.message.clone(),
+                )
+            } else {
+                rpt_core::Diagnostic::error(
+                    rpt_core::diagnostic::codes::ENUM_UNSUPPORTED,
+                    format!("{}: {}", finding.code, finding.message),
+                )
+            };
+        match &finding.node_id {
+            Some(node_id) => diagnostic.at_node(node_id.clone()),
+            None => diagnostic,
+        }
+    });
+    errors.chain(warnings).collect()
 }
 
 /// `true` when any resolved field node carries a display format (WP6). Walks
@@ -194,6 +263,38 @@ pub fn resolved_has_format(node: &ResolvedNode) -> bool {
             row.cells
                 .iter()
                 .any(|cell| cell.children.iter().any(resolved_has_format))
+        }),
+        _ => false,
+    }
+}
+
+/// `true` when any resolved text node carries an inline dynamic run (PR2,
+/// docs/FORMAT.md §Runs). Walks the document tree, table cells and group bands
+/// so the generated models declare the `runs`/`Runs` dictionary exactly when
+/// the template calls it.
+pub fn resolved_has_dynamic_runs(node: &ResolvedNode) -> bool {
+    let runs_dynamic = |runs: &Option<Vec<rpt_core::TextRun>>| {
+        runs.as_ref()
+            .is_some_and(|runs| runs.iter().any(rpt_core::TextRun::is_dynamic))
+    };
+    match node {
+        ResolvedNode::Text { runs, .. } => runs_dynamic(runs),
+        ResolvedNode::Section { children, .. } | ResolvedNode::Conditional { children, .. } => {
+            children.iter().any(resolved_has_dynamic_runs)
+        }
+        ResolvedNode::Repeat {
+            children, groups, ..
+        } => {
+            children.iter().any(resolved_has_dynamic_runs)
+                || groups.iter().any(|group| {
+                    group.header.as_ref().is_some_and(resolved_has_dynamic_runs)
+                        || group.footer.as_ref().is_some_and(resolved_has_dynamic_runs)
+                })
+        }
+        ResolvedNode::Table { table, .. } => table.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .any(|cell| cell.children.iter().any(resolved_has_dynamic_runs))
         }),
         _ => false,
     }
@@ -230,8 +331,10 @@ fn v2_image_sources(
 ) -> HashMap<String, String> {
     let mut out = HashMap::new();
     ir.document.for_each_node(&mut |node| {
-        if let Some(image) = &node.image {
-            out.insert(node.id.to_string(), image_src(&image.source, asset_bytes));
+        if let Some(image) = &node.image
+            && let Some(source) = &image.source
+        {
+            out.insert(node.id.to_string(), image_src(source, asset_bytes));
         }
     });
     out

@@ -43,13 +43,13 @@ One project format ([`.rpts`](docs/FORMAT.md)). Many destinations.
 |---|---|---|---|
 | Crystal Reports `.rpt` | Paginated WYSIWYG canvas | Handlebars | `.rpts` → HTML (print/Paged.js ready) |
 | SSRS `.rdl` | Fields, repeats, conditionals | Razor | Deterministic PDF writer (base-14 fonts) |
-| JasperReports `.jrxml` * | Rulers, grid, smart guides | Liquid | Deployable one-file client bundle |
+| JasperReports `.jrxml` * | Rulers, grid, smart guides | Liquid | Deployable offline client bundle |
 | Eclipse BIRT `.rptdesign` * | Subreport inlining | Vue | `@rpt-studio/runtime` npm package |
-| FastReport `.frx` * | Batch import / export / convert | | |
+| FastReport `.frx` * | Batch import / export / convert | | Build-all static site + PDFs |
 | Stimulsoft `.mrt` * | | | |
 | DevExpress `.repx` * | | | |
 
-\* experimental importers; every import writes its **loss ledger** — a catalogued construct either lowers into the IR (the designer, the exporters and the runtime execute it) or carries an `open`/`outOfScope` entry with its source payload. Carrying the source text is not coverage ([catalog](docs/LOSS-MAP.md), D014).
+\* experimental importers; every import writes its **loss ledger** — a catalogued construct either lowers into the IR (the designer, the exporters and the runtime execute it) or is `OutOfScope` for one of the four external boundaries; an unsupported construct is a structured error, never a placeholder. Carrying the source text is not coverage ([catalog](docs/LOSS-MAP.md), D018).
 
 ## Quick start
 
@@ -67,10 +67,10 @@ artifacts — they are not tracked in git, so a fresh clone builds them with the
 steps above (details in the [implementation guide](docs/IMPLEMENTATION.md) §16).
 
 1. Open the repo in VS Code / Cursor and launch the **Extension Development Host** (`F5`).
-2. Command palette → **rpt-studio: New Reportset**, then **rpt-studio: Open Designer**.
+2. Command palette → **rpt-studio: New Reportset** — Blank, From sample JSON, From data model or a starter template — then **rpt-studio: Open Designer**.
 3. Build your layout on the canvas: sections, fields, repeats, conditionals.
-4. **rpt-studio: Preview (Paged.js)** for paginated print output.
-5. **rpt-studio: Export As…** to generate Handlebars / Razor / Liquid / Vue templates — or **Bundle Runtime** to get a self-contained client HTML that renders the report itself.
+4. **rpt-studio: Preview (Paged.js)** for paginated print output; the **Logs** tab shows stages, timings and diagnostics.
+5. **rpt-studio: Export As…** to generate Handlebars / Razor / Liquid / Vue templates — or **Bundle Runtime** (offline, with **Verify Runtime Bundle**) and **Build All** for a static `export/site/` with an index and optional PDFs.
 
 Working from legacy reports? **rpt-studio: Import Crystal Report (.rpt)** (or `.rdl`, `.jrxml`, `.rptdesign`, `.frx`, `.mrt`, `.repx`) pulls them into IR — with a full loss ledger: browse it in the **Losses** sidebar (filter, jump, resolve with the row's capability) and read the deterministic `loss-ledger.md` beside the project. **Batch Import / Export / Convert** handle whole folders.
 
@@ -98,6 +98,7 @@ docs/                       Specs and product decisions
 - [Import catalog](docs/IMPORTS.md) / [Export catalog](docs/EXPORTS.md)
 - [Runtime](docs/RUNTIME.md) - client rendering, PDF writer
 - [MCP server](docs/MCP.md) - agent surface, tools and resources
+- [Security and privacy](docs/SECURITY.md) - CSP, host boundary, `.rptz` guards, redaction, SBOM
 - [Decisions log](docs/DECISIONS.md) / [Roadmap](docs/ROADMAP.md)
 
 ## What it is not
@@ -109,9 +110,33 @@ docs/                       Specs and product decisions
 
 ## Status
 
-MVP working and end-to-end tested (import → designer → export → runtime). The UI ships in **English and Italian**, the webviews pass an axe WCAG A/AA gate, and the print preview includes Print and Save PDF. v0.x, pre-marketplace: expect churn in the IR schema until v1. See the [roadmap](docs/ROADMAP.md).
+MVP working and end-to-end tested (import → designer → export → runtime). The UI ships in **English and Italian**, the webviews pass an axe WCAG A/AA gate, and the print preview includes Print and Save PDF. v0.x, pre-marketplace: **0.2 is the first published release**; expect churn in the IR schema until v1 (1.0 when the format and the runtime API are frozen). See the [roadmap](docs/ROADMAP.md).
 
-**Function coverage (D014):** on the pinned corpus, **49 of 65** in-scope catalog rows are closed end to end (75%) — the remainder are honest decode/inference diagnostics (12), constructs no capability claims yet (2) and two documented sample notes (unused variable definitions; empty chart shells). The gate is a Rust test (`crates/rpt-import-core/tests/fidelity.rs`); the ledger rides in the `.rpts` file and `loss-ledger.md` projects it deterministically — full accounting and the per-row review in the [loss catalog](docs/LOSS-MAP.md).
+**Coverage (D018):** every catalogued construct is either implemented end to end (designer, exporters, runtime) or `OutOfScope` for one of the four external boundaries; `Open` is a defect, never an accepted state. On the pinned corpus, **65 of 65** in-scope rows are closed (100%) - 68 catalog rows, 3 `OutOfScope`, zero `Open`; the gate is a Rust test (`crates/rpt-import-core/tests/fidelity.rs`) with no baseline. Decode decisions are typed diagnostics (capability rows), not coverage gaps, and no row is deleted to raise the percentage. The ledger rides in the `.rpts` file and `loss-ledger.md` projects it deterministically - full accounting and the per-row review in the [loss catalog](docs/LOSS-MAP.md).
+
+## Security and privacy
+
+- **No telemetry, no network.** The designer, preview, importers and client
+  runtime are local: no analytics, no crash reporting, no remote assets, no
+  update check. `@rpt-studio/runtime` has no runtime npm dependency. The
+  generated `export/runtime/index.html` sample loads Paged.js from a CDN for
+  its optional HTML preview; the WASM engine itself (`renderToHtml`,
+  `renderToPdf`, `loadBytes`) never fetches it. See [RUNTIME.md](docs/RUNTIME.md).
+- **Strict webview CSP.** `default-src 'none'`, local scripts only,
+  `wasm-unsafe-eval` only on the two wasm hosts (designer, preview), no
+  `eval`/`new Function`, no remote code.
+- **Validated host boundary.** Every webview → host message is a closed,
+  bounded schema; unknown keys, oversized payloads and path traversal are
+  rejected before the IR or a file is touched.
+- **Sealed containers fail loud.** `.rptz` enforces entry count, name grammar,
+  expansion cap, checksums and a future-version refusal; a deterministic
+  mutation harness runs in CI with no panic and bounded memory.
+- **Secrets are redacted.** One shared helper covers `.rpts`/`.rptz` producer
+  text, the loss ledger, diagnostics, logs and MCP responses; the WP11
+  `Password=`/`Pwd=` gate stays green. The audit is [SECURITY.md](docs/SECURITY.md).
+
+Report a vulnerability privately through the repository's security policy;
+do not open a public issue with exploit details.
 
 ## License
 

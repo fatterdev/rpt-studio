@@ -1,4 +1,4 @@
-/* Paginated WYSIWYG canvas chrome: scroll container with real
+/* Paginated WYSIWYG canvas chrome (REWRITE-PLAN d3): scroll container with real
    page sheets, selection outline + block badge, page chip. Content/document
    typography lives in ../shared/renderIr.css + the sheet defaults below. */
 
@@ -105,6 +105,55 @@ body {
   padding: 1px 6px;
   border-radius: 2px 2px 2px 0;
   white-space: nowrap;
+}
+
+/* D020 / WP33: an empty Image placement is visible authoring chrome (a dashed
+   box with room for the picker button), never an invisible zero-size span. */
+.rs-image--empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 72px;
+  min-height: 28px;
+  box-sizing: border-box;
+  border: 1px dashed var(--vscode-descriptionForeground, #888);
+}
+
+/* D020 / WP33: the empty-Image picker badge. A real button (keyboard reachable)
+   painted inside the selected empty box; it never changes the selection. */
+.rs-image-pick {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  font-family: var(--vscode-font-family);
+  font-size: var(--rs-text-sm);
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rs-image-pick:hover {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.rs-image-pick:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .rs-image-pick {
+    border: 1px solid ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+    forced-color-adjust: none;
+  }
 }
 
 /* Inline text editing (WP26a): double-click a plain Text block to type on the
@@ -551,7 +600,7 @@ body.rs-dragging * {
   right: -3px;
 }
 
-/* Forced-break marker: honest, visible page-break affordance (§7). */
+/* Forced-break marker: visible page-break affordance (§7). */
 [data-break-before="page"]:not([data-split-from]) {
   border-top: 2px dashed var(--vscode-focusBorder, #007fd4);
 }
@@ -660,4 +709,204 @@ body.rs-panning * {
   padding: 4px 10px;
   border-radius: 4px;
   max-width: 80%;
+}
+/* Fields panel (D019 / DM3): a fixed overlay beside the page. It never takes
+   part in the sheet geometry, so zoom/fit and every measured gesture keep the
+   same numbers; the panel is collapsible and keyboard-first. */
+.rs-fields-toggle {
+  position: fixed;
+  left: 12px;
+  top: 12px;
+  z-index: 22;
+  padding: 2px 10px;
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: 10px;
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.92));
+  color: var(--vscode-foreground, #dddddd);
+  font-family: var(--vscode-font-family);
+  font-size: var(--rs-text-sm);
+  cursor: pointer;
+}
+
+.rs-fields-toggle:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.rs-fields-toggle:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+.rs-fields {
+  position: fixed;
+  left: 12px;
+  top: 48px;
+  bottom: 56px;
+  width: 280px;
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  box-sizing: border-box;
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.96));
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: 6px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  color: var(--vscode-foreground, #dddddd);
+  font-family: var(--vscode-font-family);
+  font-size: var(--rs-text-sm);
+}
+
+.rs-fields-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rs-fields-title {
+  font-weight: 600;
+}
+
+.rs-fields-count {
+  min-width: 18px;
+  text-align: center;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--vscode-badge-background, #4d4d4d);
+  color: var(--vscode-badge-foreground, #ffffff);
+  font-size: var(--rs-text-xs);
+}
+
+.rs-fields-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 6px;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.45));
+  border-radius: 3px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, #cccccc);
+  font-family: inherit;
+  font-size: inherit;
+}
+
+.rs-fields-search:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 0;
+}
+
+.rs-fields-tree {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+
+.rs-fields-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 0;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rs-fields-row:hover {
+  background: var(--vscode-list-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.rs-fields-row:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: -1px;
+}
+
+.rs-fields-row--source {
+  font-weight: 600;
+}
+
+.rs-fields-row--array .rs-fields-name {
+  font-style: italic;
+}
+
+.rs-fields-twisty {
+  width: 12px;
+  flex: none;
+  text-align: center;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+}
+
+.rs-fields-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rs-fields-kind {
+  margin-left: auto;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  font-size: var(--rs-text-xs);
+}
+
+.rs-fields-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  justify-content: center;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+}
+
+.rs-fields-empty p {
+  margin: 0;
+}
+
+.rs-fields-import {
+  align-self: flex-start;
+  padding: 2px 10px;
+  border: none;
+  border-radius: 3px;
+  background: var(--vscode-button-background, #0e639c);
+  color: var(--vscode-button-foreground, #ffffff);
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.rs-fields-import:hover {
+  background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.rs-fields-import:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+.rs-fields-hint {
+  margin: 0;
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  font-size: var(--rs-text-xs);
+}
+
+/* Drop target (D019 / DM3): the block that receives the dragged model node. */
+.rs-drop-target {
+  outline: 2px dashed var(--vscode-focusBorder, #007fd4);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .rs-fields,
+  .rs-fields-toggle {
+    border: 1px solid CanvasText;
+  }
+
+  .rs-fields-import {
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonText;
+    forced-color-adjust: none;
+  }
+
+  .rs-drop-target {
+    outline-color: Highlight;
+  }
 }

@@ -1,19 +1,19 @@
 //! `.rpts` document evaluated against data → rendered HTML (v1).
 //!
 //! Shares the IR→HTML conventions with the exporters (same `rs-*` classes,
-//! `styleHints` → inline CSS, `@page` generator, honest placeholders) — one
+//! `styleHints`  inline CSS, `@page` generator, explicit empty values) - one
 //! generator, two delivery shells. See [docs/RUNTIME.md](../../docs/RUNTIME.md).
 
 use crate::barcode::BarcodeMatrix;
-use crate::eval::{compare, js_truthy, resolve_path, Scope};
+use crate::eval::{Scope, compare, js_truthy, resolve_path};
 use crate::exprs::{ExprInput, ExprsEngine};
 use crate::positioned::{self, Placed};
 use crate::totals::TotalEngine;
-use rpt_core::{Condition, ConditionOperator, FieldFormat, FormatKind, Layout, ProjectIr};
-use rpt_export_core::css::{escape_html, js_num, page_setup_css, style_attr};
+use rpt_core::v2::VariableDef;
+use rpt_core::{Condition, ConditionOperator, Layout, ProjectIr};
+use rpt_export_core::css::{escape_html, page_setup_css, style_attr};
 use rpt_export_core::resolve::{
-    known_condition, node_id, node_style_hints, node_visibility, resolve_document, root_children,
-    ResolvedNode,
+    ResolvedNode, known_condition, node_id, node_visibility, resolve_document, root_children,
 };
 use serde_json::Value;
 
@@ -32,102 +32,27 @@ pub struct RenderOptions {
     pub locale: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WarningCode {
-    UnboundField,
-    RepeatWithoutCollection,
-    UnboundConditional,
-    UnknownOperator,
-    /// PDF-only honesty signal: characters with no WinAnsi byte were replaced
-    /// with `?` (additive enum value — TS consumers tolerate unknown codes).
-    UnsupportedGlyphs,
-    /// Positioned honesty signal: content extended past the page body (nested
-    /// repeats never break; overlap is allowed). Additive enum value.
-    PositionedOverflow,
-    /// Totals honesty signal: a total display node could not resolve its
-    /// bucket (page scope outside the paginator, group scope without groups,
-    /// unknown kind, no value). Additive enum value.
-    UnresolvedTotal,
-    /// Expression honesty signal: a `bindings[].expr` script failed to compile
-    /// or evaluate (the lowered formula stays inert, the honest placeholder
-    /// renders instead). Additive enum value.
-    ExprFailed,
-    /// Visibility honesty signal (D014 / WP7): a `visibilities[]` guard could
-    /// not be evaluated (unresolved `expr: null` or script failure) — the
-    /// object stays hidden (fail-safe: content the source may have suppressed
-    /// never shows). Additive enum value.
-    VisibilityFailed,
-    /// Groups honesty signal (D014 / WP8): a repeat carries groups this
-    /// consumer does not execute (a nested repeat - groups break pages at
-    /// body level only) - rows render flat, never grouped, never silent.
-    /// Additive enum value.
-    GroupsUnsupported,
-    /// Row filter honesty signal (D014 / WP11, docs/FORMAT.md §Filters): the
-    /// repeat's record-selection script could not be evaluated for a row -
-    /// the row stays out (fail-safe: content the source may have selected
-    /// out never shows). Additive enum value.
-    FilterFailed,
-    /// Image honesty signal (D014 / WP9, docs/FORMAT.md §Images): an image
-    /// node carries no `assetId` reference, or the referenced asset is not in
-    /// `assets[]` — the box renders empty. Additive enum value.
-    MissingAsset,
-    /// Image honesty signal (D014 / WP9): the asset exists but its encoding
-    /// is not renderable on this surface (the PDF writer embeds JPEG/PNG/BMP
-    /// raw samples; interlaced PNG or a 4-plane JPEG stays HTML-only).
-    /// Additive enum value.
-    UnsupportedImage,
-    /// Table honesty signal (D014 / WP9, docs/FORMAT.md §Tables): a row does
-    /// not fit one page body (placed whole on a fresh page and clipped), or a
-    /// row span crosses a page break (the continuation is empty). Additive
-    /// enum value.
-    TableOverflow,
-    /// Checkbox honesty signal (D014 / WP10, docs/FORMAT.md §Checkbox): the
-    /// node has no binding, the data has no value at the bound path, or the
-    /// resolved value is not a JSON boolean — the box renders unchecked.
-    /// Additive enum value.
-    CheckboxFailed,
-    /// Barcode honesty signal (D014 / WP10, docs/FORMAT.md §Barcode): the
-    /// node has no binding, the data has no value there, the value is not
-    /// text, or the encoder rejected it (charset / length / check digit) —
-    /// the box renders empty. Additive enum value.
-    BarcodeFailed,
-    /// Crosstab honesty signal (D014 / WP10, docs/FORMAT.md §Crosstab): the
-    /// def has no row source (no repeat matches the measure path and the
-    /// document has no primary repeat) or the row source is missing / not an
-    /// array in the data — the matrix renders empty. A missing row×column
-    /// combination is not a failure: it renders the honest empty cell.
-    /// Additive enum value.
-    CrosstabFailed,
-    /// Chart honesty signal (D014 / WP10, docs/FORMAT.md §Chart): the def has
-    /// no row source (no repeat matches the category path and the document
-    /// has no primary repeat) or the row source is missing / not an array in
-    /// the data — the chart renders empty. A category a series never
-    /// observed is not a failure: it renders the honest gap.
-    /// Additive enum value.
-    ChartFailed,
-    /// Forward-compatible reader signal (D015 / WP16): a v2 document carried an
-    /// unknown additive property; it was ignored (the `*_strict` reader rejects
-    /// it). Additive enum value.
-    UnknownProperty,
-    /// Forward-compatible reader signal (D015 / WP16): a v2 document carried an
-    /// unknown additive enum value; the consumer applied the documented
-    /// fallback. Additive enum value.
-    UnsupportedValue,
-}
+// The shared diagnostic contract (D018 / CE5): one `Diagnostic` shape for
+// runtime, exporters and the designer. Codes are stable strings
+// (`rpt_core::diagnostic::codes`); an unsupported construct is an error and
+// fails the render, a missing optional value is a `value.missing` warning.
+pub use rpt_core::diagnostic::codes;
+pub use rpt_core::{Diagnostic, DiagnosticSeverity};
 
+/// The structured render result (D018 / CE5).
+///
+/// `ok == false` means the document could not be rendered as specified: the
+/// `errors` list says why and `html` is empty — a partial document is never
+/// returned as if it were valid. `warnings` are reported degradations that
+/// still render (missing optional values, layout overflow, PDF glyph
+/// substitution).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RuntimeWarning {
-    pub node_id: String,
-    pub code: WarningCode,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RenderResult {
+    pub ok: bool,
     pub html: String,
-    pub warnings: Vec<RuntimeWarning>,
+    pub warnings: Vec<Diagnostic>,
+    pub errors: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +62,24 @@ pub enum RenderError {
     /// failure, unsupported version or v2 validation errors). The message is
     /// the reader's loud diagnostic.
     Template(String),
+}
+
+impl RenderError {
+    /// The structured form of the load failure (D018 / CE5).
+    pub fn diagnostic(&self) -> Diagnostic {
+        match self {
+            RenderError::UnsupportedFormatVersion(version) => Diagnostic::error(
+                codes::TEMPLATE_VERSION,
+                format!(
+                    "unsupported schemaVersion {version:?}; this runtime accepts {:?}",
+                    SUPPORTED_FORMAT_VERSIONS
+                ),
+            ),
+            RenderError::Template(message) => {
+                Diagnostic::error(codes::TEMPLATE_INVALID, message.clone())
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for RenderError {
@@ -162,18 +105,80 @@ pub fn supported_format_versions() -> &'static [&'static str] {
 pub fn render_to_html(
     ir: &ProjectIr,
     data: &Value,
+    options: &RenderOptions,
+) -> Result<RenderResult, RenderError> {
+    render_to_html_with_variables(ir, data, options, &[])
+}
+
+/// The variable-aware form of [`render_to_html`] (D018 / CE3): the v2 template
+/// path passes `variables[]`; the legacy entry point passes none.
+pub fn render_to_html_with_variables(
+    ir: &ProjectIr,
+    data: &Value,
+    options: &RenderOptions,
+    variables: &[VariableDef],
+) -> Result<RenderResult, RenderError> {
+    render_to_html_with_kinds(
+        ir,
+        data,
+        options,
+        variables,
+        &std::collections::HashMap::new(),
+        &std::collections::HashSet::new(),
+    )
+}
+
+/// The CE3 form of [`render_to_html`]: the v2 template path passes its
+/// first-class variables and the gauge/sparkline/map nodes (the frozen v1
+/// model has no payload slot for them). `required` carries the binding paths
+/// the data model declares required (D019): an absent required value is an
+/// error, an absent optional value is a `value.missing` warning plus the
+/// explicit empty value.
+pub fn render_to_html_with_kinds(
+    ir: &ProjectIr,
+    data: &Value,
+    options: &RenderOptions,
+    variables: &[VariableDef],
+    special: &std::collections::HashMap<String, rpt_core::v2::Node>,
+    required: &std::collections::HashSet<String>,
+) -> Result<RenderResult, RenderError> {
+    render_to_html_with_kinds_and_styles(
+        ir,
+        data,
+        options,
+        variables,
+        special,
+        required,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// The PR5 form of [`render_to_html_with_kinds`]: the v2 template path passes
+/// the document's `node.styleWhen[]` rules as a side map keyed by node id (the
+/// adapted v1 execution model has no slot for them). The rules execute at each
+/// placement with the same expression engine as the rest of the render.
+pub fn render_to_html_with_kinds_and_styles(
+    ir: &ProjectIr,
+    data: &Value,
     _options: &RenderOptions,
+    variables: &[VariableDef],
+    special: &std::collections::HashMap<String, rpt_core::v2::Node>,
+    required: &std::collections::HashSet<String>,
+    style_when: &std::collections::HashMap<String, Vec<rpt_core::v2::StyleWhenRule>>,
 ) -> Result<RenderResult, RenderError> {
     if !LEGACY_EXECUTION_VERSIONS.contains(&ir.schema_version.as_str()) {
         return Err(RenderError::UnsupportedFormatVersion(
             ir.schema_version.clone(),
         ));
     }
-    let (body, warnings) = match ir.layout {
-        Layout::Positioned => render_positioned_body(ir, data),
+    let (body, diagnostics) = match ir.layout {
+        Layout::Positioned => {
+            render_positioned_body(ir, data, variables, special, required, style_when)
+        }
         Layout::Flow => {
             let engine = TotalEngine::build(ir, data);
             let mut exprs = ExprsEngine::new(data);
+            exprs.with_variables(variables.to_vec());
             let assets = rpt_export_core::tables::asset_data_uris(ir);
             let mut renderer = Renderer {
                 ir,
@@ -185,15 +190,33 @@ pub fn render_to_html(
                 rows: None,
                 row_index: None,
                 assets: &assets,
-                warnings: Vec::new(),
+                required,
+                diagnostics: Vec::new(),
                 lines: Vec::new(),
             };
-            for node in root_children(&resolve_document(ir)) {
+            let mut root = resolve_document(ir);
+            apply_special_kinds(&mut root, special);
+            apply_style_when(&mut root, style_when);
+            for node in root_children(&root) {
                 renderer.render(&node, 1);
             }
-            (renderer.lines.join("\n"), renderer.warnings)
+            let lines = std::mem::take(&mut renderer.lines);
+            let mut diagnostics = std::mem::take(&mut renderer.diagnostics);
+            drop(renderer);
+            diagnostics.extend(exprs.take_variable_diagnostics());
+            (lines.join("\n"), diagnostics)
         }
     };
+    let (warnings, errors) = split_diagnostics(diagnostics);
+    if !errors.is_empty() {
+        // A construct error fails the render: no partial HTML is returned.
+        return Ok(RenderResult {
+            ok: false,
+            html: String::new(),
+            warnings,
+            errors,
+        });
+    }
     let report_name = report_name(ir, data);
     let mut css = page_setup_css(&ir.page_setup);
     if ir.layout == Layout::Positioned {
@@ -210,7 +233,127 @@ pub fn render_to_html(
         css,
         body
     );
-    Ok(RenderResult { html, warnings })
+    Ok(RenderResult {
+        ok: true,
+        html,
+        warnings,
+        errors,
+    })
+}
+
+/// Splits the collected diagnostics into `(warnings, errors)` keeping the
+/// collection order inside each list.
+pub(crate) fn split_diagnostics(
+    diagnostics: Vec<Diagnostic>,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    diagnostics.into_iter().partition(Diagnostic::is_warning)
+}
+
+/// The diagnostic of an absent bound value (D018 / CE5): a required path
+/// (declared by the data model, D019) is an error; an optional path is a
+/// `value.missing` warning and the explicit empty value renders.
+pub(crate) fn missing_value_diagnostic(
+    node_id: &str,
+    path: &str,
+    required: &std::collections::HashSet<String>,
+) -> Diagnostic {
+    if required.contains(path) {
+        Diagnostic::error(
+            codes::VALUE_REQUIRED,
+            format!("field \"{node_id}\" is bound to required path {path:?} but the data has no value there"),
+        )
+        .at_node(node_id)
+        .at_field(path)
+    } else {
+        Diagnostic::warning(
+            codes::VALUE_MISSING,
+            format!(
+                "field \"{node_id}\" is bound to optional path {path:?}; the empty value renders"
+            ),
+        )
+        .at_node(node_id)
+        .at_field(path)
+    }
+}
+
+/// The diagnostic of an expression binding that evaluated to no value: the
+/// empty value renders with a `value.missing` warning (an expression carries
+/// no declared requirement).
+pub(crate) fn missing_expr_diagnostic(node_id: &str) -> Diagnostic {
+    Diagnostic::warning(
+        codes::VALUE_MISSING,
+        format!("expression of \"{node_id}\" evaluated to no value; the empty value renders"),
+    )
+    .at_node(node_id)
+}
+
+/// One inline dynamic run's rendered text (PR2, docs/FORMAT.md §Runs): a
+/// `fieldPath` resolves with the field's declared format (missing → empty +
+/// the same diagnostic a field node emits); an `expr` evaluates raw (missing →
+/// empty + warning, failure → structured error). Literal runs never reach here.
+pub(crate) fn run_value(
+    fields: &[rpt_core::Field],
+    run: &rpt_core::TextRun,
+    node_id: &str,
+    path_value: Option<&Value>,
+    expr_value: Option<Result<Value, String>>,
+    required: &std::collections::HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    if let Some(path) = &run.field_path {
+        return match path_value.filter(|value| !value.is_null()) {
+            Some(value) => format_or_raw(rpt_core::field_format_for(fields, path), value),
+            None => {
+                diagnostics.push(missing_value_diagnostic(node_id, path, required));
+                String::new()
+            }
+        };
+    }
+    match expr_value {
+        Some(Ok(value)) => {
+            if value.is_null() {
+                diagnostics.push(missing_expr_diagnostic(node_id));
+                String::new()
+            } else {
+                value_to_string(&value)
+            }
+        }
+        Some(Err(message)) => {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::EXPR_FAILED,
+                    format!("expression of run in \"{node_id}\" failed: {message}"),
+                )
+                .at_node(node_id),
+            );
+            String::new()
+        }
+        None => String::new(),
+    }
+}
+
+/// A run list with the inline dynamic runs resolved to literal text and the
+/// `"\n"`/literal page tokens substituted for the render cursor (PR2). The
+/// paragraph attributes and per-run styles ride through untouched; the caller
+/// renders the result with the shared HTML generator.
+pub(crate) fn resolve_runs(
+    runs: &[rpt_core::TextRun],
+    page: Option<(usize, usize)>,
+    mut resolve: impl FnMut(&rpt_core::TextRun) -> String,
+) -> Vec<rpt_core::TextRun> {
+    runs.iter()
+        .map(|run| {
+            let mut out = run.clone();
+            if run.is_dynamic() {
+                out.text = resolve(run);
+                out.field_path = None;
+                out.expr = None;
+            } else if let Some((page, total_pages)) = page {
+                out.text = substitute_page_tokens(&run.text, page, total_pages);
+            }
+            out
+        })
+        .collect()
 }
 
 /// JS `String(number)` semantics for mm values: integral lengths print without
@@ -236,12 +379,19 @@ fn positioned_page_css(ir: &ProjectIr) -> String {
 
 /// Positioned HTML body: one `rs-page` section per paginated page; the
 /// paginator's depth-first items rebuild the box tree by nesting on `depth`.
-fn render_positioned_body(ir: &ProjectIr, data: &Value) -> (String, Vec<RuntimeWarning>) {
+fn render_positioned_body(
+    ir: &ProjectIr,
+    data: &Value,
+    variables: &[VariableDef],
+    special: &std::collections::HashMap<String, rpt_core::v2::Node>,
+    required: &std::collections::HashSet<String>,
+    style_when: &std::collections::HashMap<String, Vec<rpt_core::v2::StyleWhenRule>>,
+) -> (String, Vec<Diagnostic>) {
     // One expression engine per positioned render: the paginator evaluated the
     // visibility guards on it (placement time), the backend keeps evaluating
     // the value scripts on the same cursor (D014 / WP7).
-    let (doc, engine, mut exprs) = positioned::paginate(ir, data);
-    let mut warnings = doc.warnings;
+    let (doc, engine, mut exprs) = positioned::paginate(ir, data, variables, special, style_when);
+    let mut diagnostics = doc.diagnostics;
     let m = &ir.page_setup.margins;
     let (pw, ph) = positioned::page_size_mm(ir);
     // Asset data URIs (D014 / WP9, docs/FORMAT.md §Images).
@@ -272,14 +422,17 @@ fn render_positioned_body(ir: &ProjectIr, data: &Value) -> (String, Vec<RuntimeW
                 &mut lines,
                 item,
                 m,
-                data,
-                ir,
-                &ir.fields,
-                &engine,
-                &mut exprs,
-                doc.page_count,
-                &assets,
-                &mut warnings,
+                PositionedRender {
+                    data,
+                    ir,
+                    fields: &ir.fields,
+                    engine: &engine,
+                    exprs: &mut exprs,
+                    total_pages: doc.page_count,
+                    assets: &assets,
+                    required,
+                    diagnostics: &mut diagnostics,
+                },
             ) {
                 open.push(item.depth);
             }
@@ -289,7 +442,22 @@ fn render_positioned_body(ir: &ProjectIr, data: &Value) -> (String, Vec<RuntimeW
         }
         lines.push("</section>".to_string());
     }
-    (lines.join("\n"), warnings)
+    diagnostics.extend(exprs.take_variable_diagnostics());
+    (lines.join("\n"), diagnostics)
+}
+
+/// The positioned HTML render context: the document/data registries, the
+/// shared total/expression engines and the diagnostics sink.
+struct PositionedRender<'a, 'b, 'd> {
+    data: &'a Value,
+    ir: &'a rpt_core::ProjectIr,
+    fields: &'a [rpt_core::Field],
+    engine: &'a TotalEngine<'d>,
+    exprs: &'b mut ExprsEngine,
+    total_pages: usize,
+    assets: &'a std::collections::HashMap<String, String>,
+    required: &'a std::collections::HashSet<String>,
+    diagnostics: &'b mut Vec<Diagnostic>,
 }
 
 /// One item: containers open a box (children nest inside by depth), leaves are
@@ -297,20 +465,23 @@ fn render_positioned_body(ir: &ProjectIr, data: &Value) -> (String, Vec<RuntimeW
 /// (depth 0) is offset by the page margins because placement coordinates are
 /// relative to the content box, while a nested box is positioned against its
 /// parent's absolute box — its own frame offsets are already parent-relative.
-#[allow(clippy::too_many_arguments)]
 fn emit_positioned_item(
     lines: &mut Vec<String>,
     item: &Placed,
     m: &rpt_core::Margins,
-    data: &Value,
-    ir: &rpt_core::ProjectIr,
-    fields: &[rpt_core::Field],
-    engine: &TotalEngine,
-    exprs: &mut ExprsEngine,
-    total_pages: usize,
-    assets: &std::collections::HashMap<String, String>,
-    warnings: &mut Vec<RuntimeWarning>,
+    ctx: PositionedRender<'_, '_, '_>,
 ) -> bool {
+    let PositionedRender {
+        data,
+        ir,
+        fields,
+        engine,
+        exprs,
+        total_pages,
+        assets,
+        required,
+        diagnostics,
+    } = ctx;
     let id = escape_html(node_id(&item.node));
     let frame_css = match rpt_export_core::resolve::node_frame(&item.node) {
         Some(frame) => {
@@ -322,22 +493,58 @@ fn emit_positioned_item(
             } else {
                 (frame.x.as_f64(), frame.y.as_f64())
             };
+            // PR3 grow-to-fit: the paginator measured the content height.
+            let height = item.height.unwrap_or_else(|| frame.height.as_f64());
             format!(
                 "left:{}mm;top:{}mm;width:{}mm;height:{}mm;",
                 mm_num(left),
                 mm_num(top),
                 mm_num(frame.width.as_f64()),
-                mm_num(frame.height.as_f64())
+                mm_num(height)
             )
         }
         None => String::new(),
     };
-    let hints = style_attr(node_style_hints(&item.node));
+    let effective = {
+        let input = ExprInput {
+            scopes: &item.scopes,
+            rows: item.rows,
+            row_index: item.row_index,
+            page: Some(item.display_page),
+            total_pages: Some(total_pages),
+            groups: &[],
+            row: None,
+        };
+        crate::exprs::effective_style_hints(&item.node, exprs, engine, input, diagnostics)
+    };
+    let hints = style_attr(effective.as_ref());
     let style = if hints.is_empty() {
         frame_css
     } else {
         let decls = hints.trim_start_matches(" style=\"").trim_end_matches('"');
         format!("{frame_css}{decls}")
+    };
+    // PR3 (docs/FORMAT.md §Layout behavior tokens): the rotation declarations
+    // override the frame width/height for 90/270 and rotate the swapped box
+    // back onto the frame.
+    let rotation = effective
+        .as_ref()
+        .map(rpt_core::NodeStyle::text_rotation_deg)
+        .unwrap_or(0);
+    let style = match rpt_export_core::resolve::node_frame(&item.node) {
+        Some(frame) if rotation != 0 => {
+            let mut style = style;
+            if !style.is_empty() && !style.ends_with(';') {
+                style.push(';');
+            }
+            style.push_str(&rpt_export_core::css::rotation_css(
+                rotation,
+                frame.width.as_f64(),
+                frame.height.as_f64(),
+            ));
+            style
+        }
+        _ => style,
     };
     let tag = if style.is_empty() {
         String::new()
@@ -367,22 +574,48 @@ fn emit_positioned_item(
             return true;
         }
         ResolvedNode::Text { text, runs, .. } => {
-            // Body page tokens resolve against the runtime's page cursor.
+            let node_key = node_id(&item.node);
+            // Body page tokens resolve against the runtime's page cursor;
+            // inline dynamic runs resolve with the placement's row scopes and
+            // print state (PR2, docs/FORMAT.md §Runs).
             let body = match runs {
-                // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): tokens
-                // resolve per run, the shared generator emits the spans.
-                Some(runs) => rpt_export_core::css::runs_to_html(
-                    &runs
-                        .iter()
-                        .map(|run| rpt_core::TextRun {
-                            text: substitute_page_tokens(&run.text, item.page, total_pages),
-                            style: run.style.clone(),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
+                Some(runs) => {
+                    let resolved = resolve_runs(
+                        runs,
+                        Some((item.display_page.saturating_sub(1), total_pages)),
+                        |run| {
+                            let path_value = run
+                                .field_path
+                                .as_deref()
+                                .and_then(|path| resolve_path(path, &item.scopes, data));
+                            let expr_value = run.expr.as_ref().map(|expr| {
+                                let input = ExprInput {
+                                    scopes: &item.scopes,
+                                    rows: item.rows,
+                                    row_index: item.row_index,
+                                    page: Some(item.display_page),
+                                    total_pages: Some(total_pages),
+                                    groups: &[],
+                                    row: None,
+                                };
+                                exprs.eval(&expr.source, engine, input)
+                            });
+                            run_value(
+                                fields,
+                                run,
+                                node_key,
+                                path_value,
+                                expr_value,
+                                required,
+                                diagnostics,
+                            )
+                        },
+                    );
+                    rpt_export_core::css::runs_to_html(&resolved)
+                }
                 None => escape_html(&substitute_page_tokens(
                     text.as_str(),
-                    item.page,
+                    item.display_page.saturating_sub(1),
                     total_pages,
                 )),
             };
@@ -392,24 +625,42 @@ fn emit_positioned_item(
             ));
         }
         ResolvedNode::Image { .. } => {
-            // D014 / WP9 (docs/FORMAT.md §Images): the data URI embeds the
-            // media; a placement without data renders the honest empty box.
-            // The frame box + styleHints ride the same `tag` as every leaf.
+            // D014 / WP9 + D018 / CE5 (docs/FORMAT.md §Images): the data URI
+            // embeds the media. An unresolvable image is a construct error —
+            // never an empty box.
             let image_id = node_id(&item.node).to_string();
-            let uri =
-                rpt_export_core::resolve::node_asset_id(&item.node).and_then(|a| assets.get(a));
+            let uri = image_uri(&item.node, data, &item.scopes, assets);
             if uri.is_none() {
-                warnings.push(RuntimeWarning {
-                    node_id: image_id.clone(),
-                    code: WarningCode::MissingAsset,
-                    message: format!(
-                        "image \"{image_id}\" carries no resolvable asset data; the box renders empty"
+                let asset_ref = rpt_export_core::resolve::node_asset_id(&item.node);
+                match asset_ref {
+                    // No source at all: the optional image is absent — the
+                    // explicit empty value renders with a warning.
+                    None => diagnostics.push(
+                        Diagnostic::warning(
+                            codes::VALUE_MISSING,
+                            format!("image \"{image_id}\" carries no image source; the empty value renders"),
+                        )
+                        .at_node(image_id.clone()),
                     ),
-                });
+                    Some(asset) => {
+                        let data_bound = asset.starts_with(rpt_core::v2::IMAGE_DATA_PATH_PREFIX);
+                        diagnostics.push(
+                            Diagnostic::error(
+                                if data_bound {
+                                    codes::IMAGE_DATA
+                                } else {
+                                    codes::IMAGE_ASSET
+                                },
+                                format!("image \"{image_id}\" carries no resolvable image data"),
+                            )
+                            .at_node(image_id.clone()),
+                        );
+                    }
+                }
             }
             lines.push(rpt_export_core::tables::image_html(
                 &image_id,
-                uri.map(String::as_str),
+                uri.as_deref(),
                 &style,
             ));
         }
@@ -429,10 +680,11 @@ fn emit_positioned_item(
                 fields,
                 engine,
                 exprs,
-                page: item.page,
+                page: item.display_page,
                 total_pages,
                 assets,
-                warnings,
+                required,
+                diagnostics,
             };
             lines.push(rpt_export_core::tables::table_html(
                 &table_id, table, &mut emit, &style,
@@ -448,25 +700,25 @@ fn emit_positioned_item(
                     .total_of_node(&node_id_str)
                     .and_then(|def| rpt_core::field_format_for(fields, &def.field_path))
                     .cloned();
-                match engine.display_value(&node_id_str, &item.scopes, Some(item.page)) {
+                match engine.display_value(
+                    &node_id_str,
+                    &item.scopes,
+                    Some(item.display_page.saturating_sub(1)),
+                ) {
                     Ok(value) => lines.push(format!(
                         "<span class=\"rs-abs rs-field\" data-node-id=\"{}\"{}>{}</span>",
                         id,
                         tag,
                         escape_html(&substitute_page_tokens(
                             &format_or_raw(format.as_ref(), &value),
-                            item.page,
+                            item.display_page,
                             total_pages
                         ))
                     )),
-                    Err(message) => {
-                        warnings.push(RuntimeWarning {
-                            node_id: node_id_str.clone(),
-                            code: WarningCode::UnresolvedTotal,
-                            message,
-                        });
-                        lines.push(unbound_abs_field(&id, &tag));
-                    }
+                    Err(message) => diagnostics.push(
+                        Diagnostic::error(codes::TOTAL_FAILED, message)
+                            .at_node(node_id_str.clone()),
+                    ),
                 }
             } else if let Some(source) = expr {
                 // D014 / WP5: the node's data source is the lowered Rhai
@@ -477,70 +729,68 @@ fn emit_positioned_item(
                     scopes: &item.scopes,
                     rows: item.rows,
                     row_index: item.row_index,
-                    page: Some(item.page + 1),
+                    page: Some(item.display_page),
                     total_pages: Some(total_pages),
+                    groups: &[],
+                    row: None,
                 };
                 match exprs.eval(source, engine, input) {
-                    Ok(value) => lines.push(format!(
-                        "<span class=\"rs-abs rs-field\" data-node-id=\"{}\"{}>{}</span>",
-                        id,
-                        tag,
-                        escape_html(&value_to_string(&value))
-                    )),
-                    Err(message) => {
-                        warnings.push(RuntimeWarning {
-                            node_id: node_id_str.clone(),
-                            code: WarningCode::ExprFailed,
-                            message: format!(
-                                "expression of field \"{node_id_str}\" failed: {message}"
-                            ),
-                        });
-                        lines.push(unbound_abs_field(&id, &tag));
-                    }
-                }
-            } else {
-                match path {
-                    Some(path) => match resolve_path(path.as_str(), &item.scopes, data) {
-                        Some(value) => lines.push(format!(
+                    Ok(value) => {
+                        if value.is_null() {
+                            diagnostics.push(missing_expr_diagnostic(&node_id_str));
+                        }
+                        lines.push(format!(
                             "<span class=\"rs-abs rs-field\" data-node-id=\"{}\"{}>{}</span>",
                             id,
                             tag,
-                            escape_html(&substitute_page_tokens(
-                                &format_or_raw(format.as_ref(), value),
-                                item.page,
-                                total_pages
-                            ))
-                        )),
-                        None => {
-                            warnings.push(RuntimeWarning {
-                                node_id: node_id_str.clone(),
-                                code: WarningCode::UnboundField,
-                                message: format!(
-                                    "field \"{}\" is bound to {:?} but the data has no value there",
-                                    id, path
-                                ),
-                            });
-                            lines.push(unbound_abs_field(&id, &tag));
-                        }
-                    },
-                    None => {
-                        warnings.push(RuntimeWarning {
-                            node_id: node_id_str.clone(),
-                            code: WarningCode::UnboundField,
-                            message: format!(
-                                "field \"{}\" has no bindings entry (no fieldPath)",
-                                id
-                            ),
-                        });
-                        lines.push(unbound_abs_field(&id, &tag));
+                            escape_html(&value_to_string(&value))
+                        ));
                     }
+                    Err(message) => diagnostics.push(
+                        Diagnostic::error(
+                            codes::EXPR_FAILED,
+                            format!("expression of field \"{node_id_str}\" failed: {message}"),
+                        )
+                        .at_node(node_id_str.clone()),
+                    ),
+                }
+            } else {
+                match path {
+                    Some(path) => {
+                        let value = resolve_path(path.as_str(), &item.scopes, data)
+                            .filter(|value| !value.is_null());
+                        if value.is_none() {
+                            diagnostics.push(missing_value_diagnostic(&node_id_str, path, required));
+                        }
+                        lines.push(format!(
+                            "<span class=\"rs-abs rs-field\" data-node-id=\"{}\"{}>{}</span>",
+                            id,
+                            tag,
+                            escape_html(
+                                &value
+                                    .map(|value| substitute_page_tokens(
+                                        &format_or_raw(format.as_ref(), value),
+                                        item.display_page,
+                                        total_pages
+                                    ))
+                                    .unwrap_or_default()
+                            )
+                        ));
+                    }
+                    None => diagnostics.push(
+                        Diagnostic::error(
+                            codes::FIELD_UNBOUND,
+                            format!("field \"{node_id_str}\" has no binding (no fieldPath, no expression)"),
+                        )
+                        .at_node(node_id_str.clone()),
+                    ),
                 }
             }
         }
         ResolvedNode::Checkbox { path, expr, .. } => {
-            // D014 / WP10 (docs/FORMAT.md §Checkbox): the native input in
-            // the frame box; the value must be a JSON boolean, anything
-            // else renders unchecked behind the honest warning.
+            // D014 / WP10 + D018 / CE5 (docs/FORMAT.md §Checkbox): the native
+            // input in the frame box; the value must be a JSON boolean.
+            // Anything else is a construct error, never a guessed checkbox.
             let node_id_str = node_id(&item.node).to_string();
             let checked = match (expr, path) {
                 (Some(source), _) => {
@@ -548,31 +798,35 @@ fn emit_positioned_item(
                         scopes: &item.scopes,
                         rows: item.rows,
                         row_index: item.row_index,
-                        page: Some(item.page + 1),
+                        page: Some(item.display_page),
                         total_pages: Some(total_pages),
+                        groups: &[],
+                        row: None,
                     };
                     match exprs.eval(source, engine, input) {
                         Ok(value) => match checkbox_bool(&value) {
                             Some(b) => b,
                             None => {
-                                warnings.push(RuntimeWarning {
-                                        node_id: node_id_str.clone(),
-                                        code: WarningCode::CheckboxFailed,
-                                        message: format!(
-                                            "checkbox \"{id}\" resolved to a non-boolean value; renders unchecked"
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        codes::CHECKBOX_FAILED,
+                                        format!(
+                                            "checkbox \"{id}\" resolved to a non-boolean value"
                                         ),
-                                    });
+                                    )
+                                    .at_node(node_id_str.clone()),
+                                );
                                 false
                             }
                         },
                         Err(message) => {
-                            warnings.push(RuntimeWarning {
-                                node_id: node_id_str.clone(),
-                                code: WarningCode::ExprFailed,
-                                message: format!(
-                                    "expression of checkbox \"{id}\" failed: {message}"
-                                ),
-                            });
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::EXPR_FAILED,
+                                    format!("expression of checkbox \"{id}\" failed: {message}"),
+                                )
+                                .at_node(node_id_str.clone()),
+                            );
                             false
                         }
                     }
@@ -581,35 +835,32 @@ fn emit_positioned_item(
                     Some(value) => match checkbox_bool(value) {
                         Some(b) => b,
                         None => {
-                            warnings.push(RuntimeWarning {
-                                        node_id: node_id_str.clone(),
-                                        code: WarningCode::CheckboxFailed,
-                                        message: format!(
-                                            "checkbox \"{id}\" is bound to a non-boolean value; renders unchecked"
-                                        ),
-                                    });
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::CHECKBOX_FAILED,
+                                    format!("checkbox \"{id}\" is bound to a non-boolean value"),
+                                )
+                                .at_node(node_id_str.clone())
+                                .at_field(path.as_str()),
+                            );
                             false
                         }
                     },
                     None => {
-                        warnings.push(RuntimeWarning {
-                                    node_id: node_id_str.clone(),
-                                    code: WarningCode::CheckboxFailed,
-                                    message: format!(
-                                        "checkbox \"{id}\" is bound to {path:?} but the data has no value there; renders unchecked"
-                                    ),
-                                });
+                        diagnostics.push(missing_value_diagnostic(&node_id_str, path, required));
                         false
                     }
                 },
                 _ => {
-                    warnings.push(RuntimeWarning {
-                            node_id: node_id_str.clone(),
-                            code: WarningCode::CheckboxFailed,
-                            message: format!(
-                                "checkbox \"{id}\" has no bindings entry (no fieldPath); renders unchecked"
+                    diagnostics.push(
+                        Diagnostic::error(
+                            codes::CHECKBOX_FAILED,
+                            format!(
+                                "checkbox \"{id}\" has no binding (no fieldPath, no expression)"
                             ),
-                        });
+                        )
+                        .at_node(node_id_str.clone()),
+                    );
                     false
                 }
             };
@@ -624,44 +875,39 @@ fn emit_positioned_item(
             expr,
             ..
         } => {
-            // D014 / WP10 (docs/FORMAT.md §Barcode): the symbol fills the
-            // frame box — the inner SVG stretches over it (module-unit
-            // viewBox, no aspect lock). Every unresolved value warns and
-            // renders the empty box, never a guessed symbol.
+            // D014 / WP10 + D018 / CE5 (docs/FORMAT.md §Barcode): the symbol
+            // fills the frame box — the inner SVG stretches over it. Every
+            // unresolved value is a structured error, never an empty box.
             let node_id_str = node_id(&item.node).to_string();
             let matrix = barcode_value_matrix(
                 &node_id_str,
                 *symbology,
                 path.as_deref(),
                 expr.as_deref(),
-                data,
-                &item.scopes,
-                item.rows,
-                item.row_index,
-                Some(item.page + 1),
-                Some(total_pages),
-                engine,
-                exprs,
-                warnings,
+                BarcodeState {
+                    data,
+                    scopes: &item.scopes,
+                    rows: item.rows,
+                    row_index: item.row_index,
+                    page: Some(item.display_page),
+                    total_pages: Some(total_pages),
+                    engine,
+                    exprs,
+                    diagnostics,
+                },
             );
-            match matrix {
-                Some(m) => lines.push(format!(
+            if let Some(m) = matrix {
+                lines.push(format!(
                     "<div class=\"rs-abs rs-barcode\" data-node-id=\"{id}\"{tag}>{}</div>",
                     crate::barcode::barcode_svg_fill(&m)
-                )),
-                None => lines.push(format!(
-                    "<div class=\"rs-abs rs-barcode\" data-node-id=\"{id}\"{tag}></div>"
-                )),
+                ));
             }
         }
         ResolvedNode::Crosstab { def, .. } => {
-            // D014 / WP10 (docs/FORMAT.md §Crosstab): the matrix aggregates
-            // over the row source (placement-independent); the table fills
-            // the frame box with the same even widths the PDF applies. A
-            // missing row source or a non-array collection warns and renders
-            // the honest empty table.
+            // D014 / WP10 + D018 / CE5 (docs/FORMAT.md §Crosstab): the matrix
+            // aggregates over the row source; a missing source is an error.
             let node_id_str = node_id(&item.node).to_string();
-            let matrix = crate::crosstab::crosstab_matrix(ir, data, def, &node_id_str, warnings);
+            let matrix = crate::crosstab::crosstab_matrix(ir, data, def, &node_id_str, diagnostics);
             let render = crate::crosstab::crosstab_render(
                 &matrix,
                 rpt_core::field_format_for(fields, &def.measure_path),
@@ -679,13 +925,10 @@ fn emit_positioned_item(
             ));
         }
         ResolvedNode::Chart { def, .. } => {
-            // D014 / WP10 (docs/FORMAT.md §Chart): the points aggregate over
-            // the row source (placement-independent); the SVG fills the frame
-            // box (positioned) or the content box at the pinned flow height.
-            // A missing row source or a non-array collection warns and renders
-            // the honest empty chart.
+            // D014 / WP10 + D018 / CE5 (docs/FORMAT.md §Chart): the points
+            // aggregate over the row source; a missing source is an error.
             let node_id_str = node_id(&item.node).to_string();
-            let points = crate::chart::chart_points(ir, data, def, &node_id_str, warnings);
+            let points = crate::chart::chart_points(ir, data, def, &node_id_str, diagnostics);
             let frame = rpt_export_core::resolve::node_frame(&item.node);
             let (width_mm, height_mm) = match frame {
                 Some(f) => (f.width.as_f64(), f.height.as_f64()),
@@ -697,6 +940,70 @@ fn emit_positioned_item(
                 &style,
                 &shapes,
                 Some(width_mm),
+            ));
+        }
+        ResolvedNode::Gauge { def, .. } => {
+            let node_id_str = node_id(&item.node).to_string();
+            let frame = rpt_export_core::resolve::node_frame(&item.node);
+            let (width_mm, height_mm) = match frame {
+                Some(f) => (f.width.as_f64(), f.height.as_f64()),
+                None => (content_width_mm(ir), crate::gauge::GAUGE_FLOW_HEIGHT_MM),
+            };
+            let value = crate::eval::resolve_path(&def.value_path, item.scopes.as_slice(), data);
+            lines.push(visual_gauge_svg(
+                ir,
+                def,
+                value,
+                VisualBox {
+                    id: &node_id_str,
+                    style: &style,
+                    width: width_mm,
+                    height: height_mm,
+                },
+                diagnostics,
+            ));
+        }
+        ResolvedNode::Sparkline { def, .. } => {
+            let node_id_str = node_id(&item.node).to_string();
+            let frame = rpt_export_core::resolve::node_frame(&item.node);
+            let (width_mm, height_mm) = match frame {
+                Some(f) => (f.width.as_f64(), f.height.as_f64()),
+                None => (
+                    content_width_mm(ir),
+                    crate::sparkline::SPARKLINE_FLOW_HEIGHT_MM,
+                ),
+            };
+            lines.push(visual_sparkline_svg(
+                ir,
+                data,
+                def,
+                VisualBox {
+                    id: &node_id_str,
+                    style: &style,
+                    width: width_mm,
+                    height: height_mm,
+                },
+                diagnostics,
+            ));
+        }
+        ResolvedNode::Map { def, .. } => {
+            let node_id_str = node_id(&item.node).to_string();
+            let frame = rpt_export_core::resolve::node_frame(&item.node);
+            let (width_mm, height_mm) = match frame {
+                Some(f) => (f.width.as_f64(), f.height.as_f64()),
+                None => (content_width_mm(ir), crate::map::MAP_FLOW_HEIGHT_MM),
+            };
+            lines.push(visual_map_svg(
+                ir,
+                data,
+                def,
+                VisualBox {
+                    id: &node_id_str,
+                    style: &style,
+                    width: width_mm,
+                    height: height_mm,
+                },
+                diagnostics,
             ));
         }
     }
@@ -711,13 +1018,6 @@ fn content_width_mm(ir: &rpt_core::ProjectIr) -> f64 {
     (pw - m.left.as_f64() - m.right.as_f64()).max(1.0)
 }
 
-fn unbound_abs_field(id: &str, tag: &str) -> String {
-    format!(
-        "<!-- rpt-studio: field \"{}\" is not bound to a data field -->\n<span class=\"rs-abs rs-field\"{}></span>",
-        id, tag
-    )
-}
-
 /// The boolean verdict of a checkbox value (D014 / WP10, docs/FORMAT.md
 /// §Checkbox): strictly boolean — a checkbox bound to a non-boolean value
 /// renders unchecked and warns; truthiness is never guessed.
@@ -728,28 +1028,43 @@ pub(crate) fn checkbox_bool(value: &Value) -> Option<bool> {
     }
 }
 
-/// The barcode node's value → module matrix (D014 / WP10, docs/FORMAT.md
-/// §Barcode): expr → engine, path → data (loop-alias-first like a field).
-/// The value must be text — strings as-is, numbers through the same
-/// deterministic `value_to_string` fields render with; every other outcome
-/// warns (`BarcodeFailed` / `ExprFailed`) and renders the empty box — the
-/// symbol is never guessed.
-#[allow(clippy::too_many_arguments)]
+/// The print state and registries one barcode leaf resolves against.
+pub(crate) struct BarcodeState<'a, 'b> {
+    pub(crate) data: &'a Value,
+    pub(crate) scopes: &'b [Scope<'a>],
+    pub(crate) rows: Option<&'a [Value]>,
+    pub(crate) row_index: Option<usize>,
+    pub(crate) page: Option<usize>,
+    pub(crate) total_pages: Option<usize>,
+    pub(crate) engine: &'b TotalEngine<'a>,
+    pub(crate) exprs: &'b mut ExprsEngine,
+    pub(crate) diagnostics: &'b mut Vec<Diagnostic>,
+}
+
+/// The barcode node's value → module matrix (D014 / WP10 + D018 / CE5,
+/// docs/FORMAT.md §Barcode): expr → engine, path → data (loop-alias-first like
+/// a field). The value must be text — strings as-is, numbers through the same
+/// deterministic `value_to_string` fields render with. Every other outcome is
+/// a structured error (`barcode.failed` / `expr.failed`); the symbol is never
+/// guessed and no empty box substitutes it.
 pub(crate) fn barcode_value_matrix(
     id: &str,
     symbology: rpt_core::BarcodeSymbology,
     path: Option<&str>,
     expr: Option<&str>,
-    data: &Value,
-    scopes: &[Scope<'_>],
-    rows: Option<&[Value]>,
-    row_index: Option<usize>,
-    page: Option<usize>,
-    total_pages: Option<usize>,
-    engine: &TotalEngine<'_>,
-    exprs: &mut ExprsEngine,
-    warnings: &mut Vec<RuntimeWarning>,
+    state: BarcodeState<'_, '_>,
 ) -> Option<BarcodeMatrix> {
+    let BarcodeState {
+        data,
+        scopes,
+        rows,
+        row_index,
+        page,
+        total_pages,
+        engine,
+        exprs,
+        diagnostics,
+    } = state;
     if let Some(source) = expr {
         let input = ExprInput {
             scopes,
@@ -757,88 +1072,96 @@ pub(crate) fn barcode_value_matrix(
             row_index,
             page,
             total_pages,
+            groups: &[],
+            row: None,
         };
         return match exprs.eval(source, engine, input) {
             Ok(value) => match crate::barcode::barcode_value_string(&value) {
-                Some(text) => encode_barcode(id, symbology, &text, warnings),
+                Some(text) => encode_barcode(id, symbology, &text, diagnostics),
                 None => {
-                    warnings.push(RuntimeWarning {
-                        node_id: id.to_string(),
-                        code: WarningCode::BarcodeFailed,
-                        message: format!(
-                            "barcode \"{id}\" resolved to a non-text value; renders empty"
-                        ),
-                    });
+                    diagnostics.push(
+                        Diagnostic::error(
+                            codes::BARCODE_FAILED,
+                            format!("barcode \"{id}\" resolved to a non-text value"),
+                        )
+                        .at_node(id),
+                    );
                     None
                 }
             },
             Err(message) => {
-                warnings.push(RuntimeWarning {
-                    node_id: id.to_string(),
-                    code: WarningCode::ExprFailed,
-                    message: format!("expression of barcode \"{id}\" failed: {message}"),
-                });
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::EXPR_FAILED,
+                        format!("expression of barcode \"{id}\" failed: {message}"),
+                    )
+                    .at_node(id),
+                );
                 None
             }
         };
     }
     match path {
-        Some(path) => match resolve_path(path, scopes, data) {
-            Some(value) => match crate::barcode::barcode_value_string(value) {
-                Some(text) => encode_barcode(id, symbology, &text, warnings),
+        Some(path) => {
+            match resolve_path(path, scopes, data) {
+                Some(value) => match crate::barcode::barcode_value_string(value) {
+                    Some(text) => encode_barcode(id, symbology, &text, diagnostics),
+                    None => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::BARCODE_FAILED,
+                                format!("barcode \"{id}\" is bound to a non-text value"),
+                            )
+                            .at_node(id)
+                            .at_field(path),
+                        );
+                        None
+                    }
+                },
                 None => {
-                    warnings.push(RuntimeWarning {
-                        node_id: id.to_string(),
-                        code: WarningCode::BarcodeFailed,
-                        message: format!(
-                            "barcode \"{id}\" is bound to a non-text value; renders empty"
-                        ),
-                    });
+                    diagnostics.push(
+                    Diagnostic::error(
+                        codes::BARCODE_FAILED,
+                        format!("barcode \"{id}\" is bound to {path:?} but the data has no value there"),
+                    )
+                    .at_node(id)
+                    .at_field(path),
+                );
                     None
                 }
-            },
-            None => {
-                warnings.push(RuntimeWarning {
-                    node_id: id.to_string(),
-                    code: WarningCode::BarcodeFailed,
-                    message: format!(
-                        "barcode \"{id}\" is bound to {path:?} but the data has no value there; renders empty"
-                    ),
-                });
-                None
             }
-        },
+        }
         None => {
-            warnings.push(RuntimeWarning {
-                node_id: id.to_string(),
-                code: WarningCode::BarcodeFailed,
-                message: format!(
-                    "barcode \"{id}\" has no bindings entry (no fieldPath); renders empty"
-                ),
-            });
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::BARCODE_FAILED,
+                    format!("barcode \"{id}\" has no binding (no fieldPath, no expression)"),
+                )
+                .at_node(id),
+            );
             None
         }
     }
 }
 
 /// Encode one resolved value; an encoder rejection (charset, length, check
-/// digit) keeps the honest empty box behind the warning.
+/// digit) is a structured `barcode.failed` error.
 fn encode_barcode(
     id: &str,
     symbology: rpt_core::BarcodeSymbology,
     text: &str,
-    warnings: &mut Vec<RuntimeWarning>,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<BarcodeMatrix> {
     match crate::barcode::barcode_modules(symbology, text) {
         Ok(matrix) => Some(matrix),
         Err(message) => {
-            warnings.push(RuntimeWarning {
-                node_id: id.to_string(),
-                code: WarningCode::BarcodeFailed,
-                message: format!(
-                    "barcode \"{id}\" could not be encoded ({message}); renders empty"
-                ),
-            });
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::BARCODE_FAILED,
+                    format!("barcode \"{id}\" could not be encoded ({message})"),
+                )
+                .at_node(id),
+            );
             None
         }
     }
@@ -860,7 +1183,8 @@ struct PositionedHtmlCells<'a> {
     page: usize,
     total_pages: usize,
     assets: &'a std::collections::HashMap<String, String>,
-    warnings: &'a mut Vec<RuntimeWarning>,
+    required: &'a std::collections::HashSet<String>,
+    diagnostics: &'a mut Vec<Diagnostic>,
 }
 
 impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
@@ -879,61 +1203,115 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                 row_index: self.row_index,
                 page: Some(self.page + 1),
                 total_pages: Some(self.total_pages),
+                groups: &[],
+                row: None,
             };
-            let warnings_ref: &mut Vec<RuntimeWarning> = self.warnings;
+            let diagnostics_ref: &mut Vec<Diagnostic> = self.diagnostics;
             let outcome = crate::exprs::visibility_outcome(
                 &id,
                 Some(visibility),
                 self.exprs,
                 self.engine,
                 input,
-                warnings_ref,
+                diagnostics_ref,
             );
             match outcome {
                 crate::exprs::GuardOutcome::Render => {}
                 crate::exprs::GuardOutcome::Hidden => return,
-                crate::exprs::GuardOutcome::HiddenDegraded => {
-                    out.push(format!(
-                        "<!-- rpt-studio: visibility \"{id}\" could not be evaluated; the object stays hidden -->"
-                    ));
-                    return;
-                }
+                // The guard failure is already a structured error; the render
+                // fails as a whole, so nothing is emitted for the node.
+                crate::exprs::GuardOutcome::HiddenDegraded => return,
             }
         }
-        match node {
-            ResolvedNode::Text { text, runs, .. } => out.push(match runs {
-                Some(runs) => rpt_export_core::css::runs_to_html(
-                    &runs
-                        .iter()
-                        .map(|run| rpt_core::TextRun {
-                            text: substitute_page_tokens(&run.text, self.page, self.total_pages),
-                            style: run.style.clone(),
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                None => escape_html(&substitute_page_tokens(
-                    text.as_str(),
-                    self.page,
-                    self.total_pages,
-                )),
-            }),
-            ResolvedNode::Image { .. } => {
-                let uri =
-                    rpt_export_core::resolve::node_asset_id(node).and_then(|a| self.assets.get(a));
-                if uri.is_none() {
-                    self.warnings.push(RuntimeWarning {
-                        node_id: id.clone(),
-                        code: WarningCode::MissingAsset,
-                        message: format!(
-                            "image \"{id}\" carries no resolvable asset data; the box renders empty"
-                        ),
-                    });
-                }
-                out.push(rpt_export_core::tables::image_html(
+        // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): inline dynamic
+        // runs resolve with the placement's row scopes and page cursor.
+        if let ResolvedNode::Text {
+            runs: Some(runs), ..
+        } = node
+        {
+            let fields = self.fields;
+            let data = self.data;
+            let scopes = self.scopes;
+            let rows = self.rows;
+            let row_index = self.row_index;
+            let engine = self.engine;
+            let exprs = &mut *self.exprs;
+            let required = self.required;
+            let diagnostics = &mut *self.diagnostics;
+            let page = self.page;
+            let total_pages = self.total_pages;
+            let resolved = resolve_runs(runs, Some((page, total_pages)), |run| {
+                let path_value = run
+                    .field_path
+                    .as_deref()
+                    .and_then(|path| resolve_path(path, scopes, data));
+                let expr_value = run.expr.as_ref().map(|expr| {
+                    let input = ExprInput {
+                        scopes,
+                        rows,
+                        row_index,
+                        page: Some(page + 1),
+                        total_pages: Some(total_pages),
+                        groups: &[],
+                        row: None,
+                    };
+                    exprs.eval(&expr.source, engine, input)
+                });
+                run_value(
+                    fields,
+                    run,
                     &id,
-                    uri.map(String::as_str),
-                    "",
-                ));
+                    path_value,
+                    expr_value,
+                    required,
+                    diagnostics,
+                )
+            });
+            out.push(rpt_export_core::css::runs_to_html(&resolved));
+            return;
+        }
+        match node {
+            // Runs returned above (resolved + rendered); plain text keeps the
+            // page-token substitution.
+            ResolvedNode::Text {
+                text, runs: None, ..
+            } => out.push(escape_html(&substitute_page_tokens(
+                text.as_str(),
+                self.page,
+                self.total_pages,
+            ))),
+            ResolvedNode::Text { runs: Some(_), .. } => {}
+            ResolvedNode::Image { .. } => {
+                let uri = image_uri(node, self.data, &[], self.assets);
+                if uri.is_none() {
+                    match rpt_export_core::resolve::node_asset_id(node) {
+                        None => self.diagnostics.push(
+                            Diagnostic::warning(
+                                codes::VALUE_MISSING,
+                                format!(
+                                    "image \"{id}\" carries no image source; the empty value renders"
+                                ),
+                            )
+                            .at_node(id.clone()),
+                        ),
+                        Some(asset) => {
+                            let data_bound =
+                                asset.starts_with(rpt_core::v2::IMAGE_DATA_PATH_PREFIX);
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    if data_bound {
+                                        codes::IMAGE_DATA
+                                    } else {
+                                        codes::IMAGE_ASSET
+                                    },
+                                    format!("image \"{id}\" carries no resolvable image data"),
+                                )
+                                .at_node(id.clone()),
+                            );
+                        }
+                    }
+                }
+                out.push(rpt_export_core::tables::image_html(&id, uri.as_deref(), ""));
             }
             ResolvedNode::Table { .. } => {
                 let Some(table) = rpt_export_core::resolve::node_table(node) else {
@@ -951,7 +1329,8 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                     page: self.page,
                     total_pages: self.total_pages,
                     assets: self.assets,
-                    warnings: self.warnings,
+                    required: self.required,
+                    diagnostics: self.diagnostics,
                 };
                 out.push(rpt_export_core::tables::table_html(
                     &id, table, &mut emit, "",
@@ -963,8 +1342,13 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                 // crosstab inside a table cell has no pinned width — the
                 // colgroup is omitted (browser auto-layout, the documented
                 // degradation of the cell case).
-                let matrix =
-                    crate::crosstab::crosstab_matrix(self.ir, self.data, def, &id, self.warnings);
+                let matrix = crate::crosstab::crosstab_matrix(
+                    self.ir,
+                    self.data,
+                    def,
+                    &id,
+                    self.diagnostics,
+                );
                 let render = crate::crosstab::crosstab_render(
                     &matrix,
                     rpt_core::field_format_for(self.fields, &def.measure_path),
@@ -979,13 +1363,56 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                 // pinned width — the SVG scales horizontally over 100% (the
                 // documented degradation of the cell case).
                 let points =
-                    crate::chart::chart_points(self.ir, self.data, def, &id, self.warnings);
+                    crate::chart::chart_points(self.ir, self.data, def, &id, self.diagnostics);
                 let shapes = crate::chart::chart_shapes(
                     &points,
                     content_width_mm(self.ir),
                     crate::chart::CHART_FLOW_HEIGHT_MM,
                 );
                 out.push(crate::chart::chart_svg(&id, "", &shapes, None));
+            }
+            ResolvedNode::Gauge { def, .. } => {
+                let value = crate::eval::resolve_path(&def.value_path, &[], self.data);
+                out.push(visual_gauge_svg(
+                    self.ir,
+                    def,
+                    value,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::gauge::GAUGE_FLOW_HEIGHT_MM,
+                    },
+                    self.diagnostics,
+                ));
+            }
+            ResolvedNode::Sparkline { def, .. } => {
+                out.push(visual_sparkline_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::sparkline::SPARKLINE_FLOW_HEIGHT_MM,
+                    },
+                    self.diagnostics,
+                ));
+            }
+            ResolvedNode::Map { def, .. } => {
+                out.push(visual_map_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::map::MAP_FLOW_HEIGHT_MM,
+                    },
+                    self.diagnostics,
+                ));
             }
             ResolvedNode::Field {
                 path, expr, format, ..
@@ -1003,11 +1430,9 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                             self.total_pages,
                         ))),
                         Err(message) => {
-                            self.warnings.push(RuntimeWarning {
-                                node_id: id.clone(),
-                                code: WarningCode::UnresolvedTotal,
-                                message,
-                            });
+                            self.diagnostics.push(
+                                Diagnostic::error(codes::TOTAL_FAILED, message).at_node(id.clone()),
+                            );
                         }
                     }
                     return;
@@ -1019,48 +1444,68 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                         row_index: self.row_index,
                         page: Some(self.page + 1),
                         total_pages: Some(self.total_pages),
+                        groups: &[],
+                        row: None,
                     };
                     match self.exprs.eval(source, self.engine, input) {
-                        Ok(value) => out.push(escape_html(&value_to_string(&value))),
+                        Ok(value) => {
+                            if value.is_null() {
+                                self.diagnostics.push(missing_expr_diagnostic(&id));
+                            }
+                            out.push(escape_html(&value_to_string(&value)));
+                        }
                         Err(message) => {
-                            self.warnings.push(RuntimeWarning {
-                                node_id: id.clone(),
-                                code: WarningCode::ExprFailed,
-                                message: format!("expression of field \"{id}\" failed: {message}"),
-                            });
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    codes::EXPR_FAILED,
+                                    format!("expression of field \"{id}\" failed: {message}"),
+                                )
+                                .at_node(id.clone()),
+                            );
                         }
                     }
                     return;
                 }
                 match path {
-                    Some(path) => match resolve_path(path.as_str(), self.scopes, self.data) {
-                        Some(value) => out.push(escape_html(&substitute_page_tokens(
-                            &format_or_raw(format.as_ref(), value),
-                            self.page,
-                            self.total_pages,
-                        ))),
-                        None => {
-                            self.warnings.push(RuntimeWarning {
-                                node_id: id.clone(),
-                                code: WarningCode::UnboundField,
-                                message: format!(
-                                    "field \"{id}\" is bound to {path:?} but the data has no value there"
-                                ),
-                            });
+                    Some(path) => {
+                        let value = resolve_path(path.as_str(), self.scopes, self.data)
+                            .filter(|value| !value.is_null());
+                        if value.is_none() {
+                            self.diagnostics.push(missing_value_diagnostic(
+                                &id,
+                                path,
+                                self.required,
+                            ));
                         }
-                    },
+                        out.push(escape_html(
+                            &value
+                                .map(|value| {
+                                    substitute_page_tokens(
+                                        &format_or_raw(format.as_ref(), value),
+                                        self.page,
+                                        self.total_pages,
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        ));
+                    }
                     None => {
-                        self.warnings.push(RuntimeWarning {
-                            node_id: id.clone(),
-                            code: WarningCode::UnboundField,
-                            message: format!("field \"{id}\" has no bindings entry (no fieldPath)"),
-                        });
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::FIELD_UNBOUND,
+                                format!(
+                                    "field \"{id}\" has no binding (no fieldPath, no expression)"
+                                ),
+                            )
+                            .at_node(id.clone()),
+                        );
                     }
                 }
             }
             ResolvedNode::Checkbox { path, expr, .. } => {
-                // D014 / WP10 (docs/FORMAT.md §Checkbox): cell leaves evaluate
-                // like positioned leaves — the value must be a JSON boolean.
+                // D014 / WP10 + D018 / CE5 (docs/FORMAT.md §Checkbox): cell
+                // leaves evaluate like positioned leaves — the value must be a
+                // JSON boolean; anything else is a structured error.
                 let checked = match (expr, path) {
                     (Some(source), _) => {
                         let input = ExprInput {
@@ -1069,29 +1514,35 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                             row_index: self.row_index,
                             page: Some(self.page + 1),
                             total_pages: Some(self.total_pages),
+                            groups: &[],
+                            row: None,
                         };
                         match self.exprs.eval(source, self.engine, input) {
                             Ok(value) => match checkbox_bool(&value) {
                                 Some(b) => b,
                                 None => {
-                                    self.warnings.push(RuntimeWarning {
-                                        node_id: id.clone(),
-                                        code: WarningCode::CheckboxFailed,
-                                        message: format!(
-                                            "checkbox \"{id}\" resolved to a non-boolean value; renders unchecked"
-                                        ),
-                                    });
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            codes::CHECKBOX_FAILED,
+                                            format!(
+                                                "checkbox \"{id}\" resolved to a non-boolean value"
+                                            ),
+                                        )
+                                        .at_node(id.clone()),
+                                    );
                                     false
                                 }
                             },
                             Err(message) => {
-                                self.warnings.push(RuntimeWarning {
-                                    node_id: id.clone(),
-                                    code: WarningCode::ExprFailed,
-                                    message: format!(
-                                        "expression of checkbox \"{id}\" failed: {message}"
-                                    ),
-                                });
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        codes::EXPR_FAILED,
+                                        format!(
+                                            "expression of checkbox \"{id}\" failed: {message}"
+                                        ),
+                                    )
+                                    .at_node(id.clone()),
+                                );
                                 false
                             }
                         }
@@ -1101,36 +1552,39 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                             Some(value) => match checkbox_bool(value) {
                                 Some(b) => b,
                                 None => {
-                                    self.warnings.push(RuntimeWarning {
-                                        node_id: id.clone(),
-                                        code: WarningCode::CheckboxFailed,
-                                        message: format!(
-                                            "checkbox \"{id}\" is bound to a non-boolean value; renders unchecked"
-                                        ),
-                                    });
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            codes::CHECKBOX_FAILED,
+                                            format!(
+                                                "checkbox \"{id}\" is bound to a non-boolean value"
+                                            ),
+                                        )
+                                        .at_node(id.clone())
+                                        .at_field(path.as_str()),
+                                    );
                                     false
                                 }
                             },
                             None => {
-                                self.warnings.push(RuntimeWarning {
-                                    node_id: id.clone(),
-                                    code: WarningCode::CheckboxFailed,
-                                    message: format!(
-                                        "checkbox \"{id}\" is bound to {path:?} but the data has no value there; renders unchecked"
-                                    ),
-                                });
+                                self.diagnostics.push(missing_value_diagnostic(
+                                    &id,
+                                    path,
+                                    self.required,
+                                ));
                                 false
                             }
                         }
                     }
                     _ => {
-                        self.warnings.push(RuntimeWarning {
-                            node_id: id.clone(),
-                            code: WarningCode::CheckboxFailed,
-                            message: format!(
-                                "checkbox \"{id}\" has no bindings entry (no fieldPath); renders unchecked"
-                            ),
-                        });
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::CHECKBOX_FAILED,
+                                format!(
+                                    "checkbox \"{id}\" has no binding (no fieldPath, no expression)"
+                                ),
+                            )
+                            .at_node(id.clone()),
+                        );
                         false
                     }
                 };
@@ -1153,39 +1607,46 @@ impl rpt_export_core::tables::CellEmit for PositionedHtmlCells<'_> {
                     *symbology,
                     path.as_deref(),
                     expr.as_deref(),
-                    self.data,
-                    self.scopes,
-                    self.rows,
-                    self.row_index,
-                    Some(self.page + 1),
-                    Some(self.total_pages),
-                    self.engine,
-                    self.exprs,
-                    self.warnings,
+                    BarcodeState {
+                        data: self.data,
+                        scopes: self.scopes,
+                        rows: self.rows,
+                        row_index: self.row_index,
+                        page: Some(self.page + 1),
+                        total_pages: Some(self.total_pages),
+                        engine: self.engine,
+                        exprs: &mut *self.exprs,
+                        diagnostics: &mut *self.diagnostics,
+                    },
                 );
-                match matrix {
-                    Some(m) => out.push(crate::barcode::barcode_svg_natural(
+                if let Some(m) = matrix {
+                    out.push(crate::barcode::barcode_svg_natural(
                         &id,
                         "rs-barcode",
                         "",
                         &m,
-                    )),
-                    None => out.push(format!(
-                        "<span class=\"rs-barcode\" data-node-id=\"{id}\"></span>"
-                    )),
+                    ))
                 }
             }
             ResolvedNode::Section { children, .. }
             | ResolvedNode::Repeat { children, .. }
             | ResolvedNode::Conditional { children, .. } => {
-                let kind = match node {
-                    ResolvedNode::Section { .. } => "section",
-                    ResolvedNode::Repeat { .. } => "repeat",
-                    _ => "conditional",
-                };
-                out.push(format!(
-                    "<!-- rpt-studio: a {kind} inside a table cell renders once, flat (cells carry leaf content) -->"
-                ));
+                // Cells carry leaf content (docs/FORMAT.md §Tables): a
+                // container inside a cell is an unsupported construct.
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::TABLE_CELL,
+                        format!(
+                            "a {} node sits inside a table cell; cells carry leaf content",
+                            match node {
+                                ResolvedNode::Section { .. } => "section",
+                                ResolvedNode::Repeat { .. } => "repeat",
+                                _ => "conditional",
+                            }
+                        ),
+                    )
+                    .at_node(id.clone()),
+                );
                 for child in children {
                     self.cell_child(child, out);
                 }
@@ -1203,390 +1664,298 @@ pub(crate) fn report_name(ir: &ProjectIr, data: &Value) -> String {
     }
 }
 
-pub(crate) fn value_to_string(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => js_num(n),
-        // Non-scalar data is serialized verbatim (deterministic JSON), never
-        // `"[object Object]"` — honest about the shape it received.
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
+// Value formatting (WP6, docs/FORMAT.md §Formatting; PR4): one shared
+// implementation in `rpt_core::format` — the runtime, the expression engine
+// (`format_value`) and the exporters execute the same closed grammar.
+pub(crate) use rpt_core::format::{format_or_raw, value_to_string};
+
+/// The frame one visual kind renders into: the node id, the resolved style
+/// attribute and the box extents in millimetres.
+struct VisualBox<'a> {
+    id: &'a str,
+    style: &'a str,
+    width: f64,
+    height: f64,
 }
 
-// ---------------------------------------------------------------------------
-// Value formatting (WP6, docs/FORMAT.md §Formatting): the closed token grammar
-// of `rpt_core::check_format_pattern`, rendered deterministically. A value of
-// a different kind than the format renders raw — formatting never invents
-// data it cannot interpret.
-// ---------------------------------------------------------------------------
-
-/// The display string of a value with the field's optional declared format:
-/// formatted when the field declares one, raw otherwise.
-pub(crate) fn format_or_raw(format: Option<&FieldFormat>, value: &Value) -> String {
-    match format {
-        Some(format) => apply_format(format, value),
-        None => value_to_string(value),
+/// The gauge leaf's SVG (D018 / CE3, docs/FORMAT.md §Gauge): the value resolves
+/// from the placement scopes; no numeric value warns `gaugeFailed` and the
+/// scale renders without a needle.
+fn visual_gauge_svg(
+    _ir: &rpt_core::ProjectIr,
+    def: &rpt_core::v2::GaugeDef,
+    value: Option<&Value>,
+    frame: VisualBox<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    let VisualBox {
+        id,
+        style,
+        width,
+        height,
+    } = frame;
+    let value = crate::gauge::gauge_value(def, value);
+    if value.is_none() {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::GAUGE_FAILED,
+                format!(
+                    "gauge \"{id}\" has no numeric value at {:?}",
+                    def.value_path
+                ),
+            )
+            .at_node(id)
+            .at_field(def.value_path.as_str()),
+        );
     }
+    crate::gauge::gauge_svg(id, style, def, value, width, height)
 }
 
-/// Format a bound value with the field's declared display format.
-pub(crate) fn apply_format(format: &FieldFormat, value: &Value) -> String {
-    match format.kind {
-        FormatKind::Number => format_number(&format.pattern, value),
-        FormatKind::Date => format_date(&format.pattern, value),
-        FormatKind::Boolean => format_boolean(&format.pattern, value),
-    }
-}
-
-/// Number pattern: optional `'literal'` prefix/suffix, grouping via `,`,
-/// decimals = the count of `0` after `.`, optional `%`. The value formats from
-/// the number's literal text (serde_json arbitrary precision keeps it — no
-/// binary64 hop), rounded half-up by string arithmetic. Non-Number values
-/// render raw.
-fn format_number(pattern: &str, value: &Value) -> String {
-    let Value::Number(n) = value else {
-        return value_to_string(value);
-    };
-    let literal = n.to_string();
-    if literal.contains(['e', 'E']) {
-        // Scientific literals are outside the simple decimal grammar: raw.
-        return value_to_string(value);
-    }
-    let (prefix, core, suffix) = number_pattern_parts(pattern);
-    if core.is_empty() || core.contains('\'') {
-        return value_to_string(value);
-    }
-    let (core, percent) = match core.strip_suffix('%') {
-        Some(c) => (c, true),
-        None => (core, false),
-    };
-    let (int_part, decimals) = match core.split_once('.') {
-        Some((i, d)) => (i, d),
-        None => (core, ""),
-    };
-    let groups = int_part.contains(',');
-    let dec_count = decimals.len();
-    let (neg, int, frac) = split_decimal_literal(&literal);
-    // `%` multiplies by 100: shift the decimal point two digits right.
-    let (mut int, mut frac) = (int, frac);
-    if percent {
-        for _ in 0..2 {
-            let next = if frac.is_empty() { '0' } else { frac.remove(0) };
-            int.push(next);
+/// The sparkline leaf's SVG (D018 / CE3, docs/FORMAT.md §Sparkline): the points
+/// aggregate over the row source through the shared chart walk.
+fn visual_sparkline_svg(
+    ir: &rpt_core::ProjectIr,
+    data: &Value,
+    def: &rpt_core::v2::SparklineDef,
+    frame: VisualBox<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    let VisualBox {
+        id,
+        style,
+        width,
+        height,
+    } = frame;
+    let head = def
+        .category_path
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let source = crate::crosstab::def_row_source(ir, &head);
+    let missing = match &source {
+        None => true,
+        Some(source) => {
+            !matches!(data.get(&source.collection_path), Some(Value::Array(rows)) if !rows.is_empty())
         }
+    };
+    if missing {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::SPARKLINE_FAILED,
+                format!(
+                    "sparkline \"{id}\" has no row source at {:?}",
+                    def.category_path
+                ),
+            )
+            .at_node(id),
+        );
+        return crate::sparkline::sparkline_svg(
+            id,
+            style,
+            def,
+            &crate::chart::ChartPoints {
+                kind: rpt_core::ChartKind::Line,
+                categories: Vec::new(),
+                series: Vec::new(),
+            },
+            width,
+            height,
+        );
     }
-    // Round half-up to the pattern's decimal count on the digit string.
-    let kept_len = dec_count.min(frac.len());
-    let mut combined: Vec<u8> = int.as_bytes().to_vec();
-    combined.extend_from_slice(&frac.as_bytes()[..kept_len]);
-    for _ in kept_len..dec_count {
-        combined.push(b'0');
-    }
-    let round_digit = if frac.len() > dec_count {
-        frac.as_bytes()[dec_count]
-    } else {
-        b'0'
-    };
-    if round_digit >= b'5' {
-        increment_digits(&mut combined);
-    }
-    // Split back: the last `dec_count` digits are decimals.
-    let split = combined.len().saturating_sub(dec_count);
-    let raw_int = String::from_utf8_lossy(&combined[..split]).to_string();
-    let trimmed = raw_int.trim_start_matches('0');
-    let int_digits = if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    };
-    let frac_digits = String::from_utf8_lossy(&combined[split..]).to_string();
-    let grouped = if groups {
-        group_thousands(&int_digits)
-    } else {
-        int_digits
-    };
-    let body = if dec_count > 0 {
-        format!("{grouped}.{frac_digits}")
-    } else {
-        grouped
-    };
-    // The sign survives only when the rounded magnitude is not zero.
-    let signed = if neg && combined.iter().any(|&b| b != b'0') {
-        format!("-{body}")
-    } else {
-        body
-    };
-    // The consumed `%` token stays in the output after the number.
-    let signed = if percent {
-        format!("{signed}%")
-    } else {
-        signed
-    };
-    format!("{prefix}{signed}{suffix}")
+    let chart = crate::sparkline::chart_def_for(def);
+    let points = crate::chart::chart_points(ir, data, &chart, id, diagnostics);
+    crate::sparkline::sparkline_svg(id, style, def, &points, width, height)
 }
 
-/// (prefix literal, numeric core, suffix literal) of a number pattern — the
-/// same quoted-literal grammar `rpt_core::check_format_pattern` accepts.
-fn number_pattern_parts(pattern: &str) -> (&str, &str, &str) {
-    let (prefix, rest) = match pattern
-        .strip_prefix('\'')
-        .and_then(|r| r.find('\'').map(|end| (&r[..end], &r[end + 1..])))
-    {
-        Some((p, r)) => (p, r),
-        None => ("", pattern),
-    };
-    let (core, suffix) = match rest
-        .strip_suffix('\'')
-        .and_then(|r| r.rfind('\'').map(|start| (&r[..start], &r[start + 1..])))
-    {
-        Some((c, s)) => (c, s),
-        None => (rest, ""),
-    };
-    (prefix, core, suffix)
+/// The map leaf's SVG (D018 / CE3, docs/FORMAT.md §Map): the features and their
+/// GeoJSON geometry are host data; the walk warns `mapFailed` per bad feature.
+fn visual_map_svg(
+    ir: &rpt_core::ProjectIr,
+    data: &Value,
+    def: &rpt_core::v2::MapDef,
+    frame: VisualBox<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> String {
+    let VisualBox {
+        id,
+        style,
+        width,
+        height,
+    } = frame;
+    let regions = crate::map::map_regions(ir, data, def, id, diagnostics);
+    crate::map::map_svg(id, style, def, &regions, width, height)
 }
 
-/// (sign, integer digits, fraction digits) of a JSON number literal.
-fn split_decimal_literal(literal: &str) -> (bool, String, String) {
-    let (neg, rest) = match literal.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, literal),
-    };
-    let (int, frac) = match rest.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (rest, ""),
-    };
-    let int = if int.is_empty() {
-        "0".to_string()
-    } else {
-        int.to_string()
-    };
-    (neg, int, frac.to_string())
-}
-
-/// Add one to a digit string in place (half-up rounding carry).
-fn increment_digits(digits: &mut Vec<u8>) {
-    let mut carry = true;
-    for b in digits.iter_mut().rev() {
-        if !carry {
-            break;
-        }
-        if *b == b'9' {
-            *b = b'0';
-        } else {
-            *b += 1;
-            carry = false;
-        }
+/// The `src` of an image leaf (D014 / WP9 + D018 / CE3): a static asset id
+/// resolves through the asset map; a data-bound image (the legacy-adapter
+/// sentinel) resolves its path against the placement scopes and data.
+pub(crate) fn image_uri(
+    node: &ResolvedNode,
+    data: &Value,
+    scopes: &[Scope<'_>],
+    assets: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let asset = rpt_export_core::resolve::node_asset_id(node)?;
+    if let Some(path) = asset.strip_prefix(rpt_core::v2::IMAGE_DATA_PATH_PREFIX) {
+        let value = crate::eval::resolve_path(path, scopes, data)?;
+        return crate::images::image_src_from_value(value);
     }
-    if carry {
-        digits.insert(0, b'1');
-    }
+    assets.get(asset).cloned()
 }
 
-/// Thousands separators every three digits of the integer part.
-fn group_thousands(int_digits: &str) -> String {
-    let bytes = int_digits.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
+/// The CE3 visual kinds (D018): the frozen v1 node model has no gauge/
+/// sparkline/map payload slot, so the template carries the v2 nodes and the
+/// resolved tree substitutes them by id (frame/style/role/visibility stay the
+/// adapted node's).
+pub(crate) fn apply_special_kinds(
+    node: &mut ResolvedNode,
+    special: &std::collections::HashMap<String, rpt_core::v2::Node>,
+) {
+    if let Some(v2node) = special.get(rpt_export_core::resolve::node_id(node)) {
+        let frame = rpt_export_core::resolve::node_frame(node).cloned();
+        let style_hints = rpt_export_core::resolve::node_style_hints(node).cloned();
+        let visibility = rpt_export_core::resolve::node_visibility(node).cloned();
+        let role = match node {
+            ResolvedNode::Section { role, .. } => *role,
+            _ => None,
+        };
+        let id = rpt_export_core::resolve::node_id(node).to_string();
+        *node = match v2node.kind {
+            rpt_core::NodeKind::Gauge => ResolvedNode::Gauge {
+                def: v2node.gauge.clone().unwrap_or(rpt_core::v2::GaugeDef {
+                    kind: rpt_core::v2::GaugeKind::Arc,
+                    value_path: String::new(),
+                    min: 0.0,
+                    max: 100.0,
+                    bands: Vec::new(),
+                    label: None,
+                }),
+                id,
+                style_hints,
+                frame,
+                role,
+                visibility,
+                style_when: Vec::new(),
+            },
+            rpt_core::NodeKind::Sparkline => ResolvedNode::Sparkline {
+                def: v2node
+                    .sparkline
+                    .clone()
+                    .unwrap_or(rpt_core::v2::SparklineDef {
+                        kind: rpt_core::v2::SparklineKind::Line,
+                        category_path: String::new(),
+                        value_path: String::new(),
+                        agg: rpt_core::TotalKind::Sum,
+                        markers: None,
+                    }),
+                id,
+                style_hints,
+                frame,
+                role,
+                visibility,
+                style_when: Vec::new(),
+            },
+            rpt_core::NodeKind::Map => ResolvedNode::Map {
+                def: v2node.map.clone().unwrap_or(rpt_core::v2::MapDef {
+                    regions_path: String::new(),
+                    name_path: String::new(),
+                    value_path: String::new(),
+                    geometry_path: String::new(),
+                    palette: Vec::new(),
+                    legend: None,
+                }),
+                id,
+                style_hints,
+                frame,
+                role,
+                visibility,
+                style_when: Vec::new(),
+            },
+            _ => return,
+        };
     }
-    out
-}
-
-/// Date pattern tokens `yyyy yy MMMM MMM MM M dd d HH hh mm m ss s a` with
-/// literal separators (same element list as `check_format_pattern`, longest
-/// match first). Input: ISO `YYYY-MM-DD` or `YYYY-MM-DD(T| )HH:MM(:SS)?`.
-/// Unparseable input renders raw.
-fn format_date(pattern: &str, value: &Value) -> String {
-    let Value::String(s) = value else {
-        return value_to_string(value);
-    };
-    let Some(d) = parse_iso_datetime(s) else {
-        return value_to_string(value);
-    };
-    const ELEMENTS: [&str; 15] = [
-        "yyyy", "yy", "MMMM", "MMM", "MM", "M", "dd", "d", "HH", "hh", "mm", "m", "ss", "s", "a",
-    ];
-    let mut out = String::new();
-    let mut rest = pattern;
-    'outer: while !rest.is_empty() {
-        for element in ELEMENTS {
-            if rest.starts_with(element) {
-                out.push_str(&date_element(element, &d));
-                rest = &rest[element.len()..];
-                continue 'outer;
+    match node {
+        ResolvedNode::Section { children, .. }
+        | ResolvedNode::Repeat { children, .. }
+        | ResolvedNode::Conditional { children, .. } => {
+            for child in children {
+                apply_special_kinds(child, special);
             }
         }
-        // Separator/literal character: passes through.
-        let ch = rest.chars().next().unwrap_or('?');
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-struct DateParts {
-    year: u32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-}
-
-const MONTHS_FULL: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
-const MONTHS_ABBR: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-fn date_element(element: &str, d: &DateParts) -> String {
-    match element {
-        "yyyy" => format!("{:04}", d.year),
-        "yy" => format!("{:02}", d.year % 100),
-        "MMMM" => MONTHS_FULL[(d.month - 1) as usize].to_string(),
-        "MMM" => MONTHS_ABBR[(d.month - 1) as usize].to_string(),
-        "MM" => format!("{:02}", d.month),
-        "M" => d.month.to_string(),
-        "dd" => format!("{:02}", d.day),
-        "d" => d.day.to_string(),
-        "HH" => format!("{:02}", d.hour),
-        // 12-hour clock with a leading zero: 0 → 12, 13 → 01.
-        "hh" => format!("{:02}", hour12(d.hour)),
-        "mm" => format!("{:02}", d.minute),
-        "m" => d.minute.to_string(),
-        "ss" => format!("{:02}", d.second),
-        "s" => d.second.to_string(),
-        "a" => if d.hour >= 12 { "PM" } else { "AM" }.to_string(),
-        _ => String::new(),
+        ResolvedNode::Table { table, .. } => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    for child in &mut cell.children {
+                        apply_special_kinds(child, special);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-/// 12-hour clock value: 0 → 12, 13 → 1 (used by the `hh` element).
-fn hour12(hour: u32) -> u32 {
-    match hour % 12 {
-        0 => 12,
-        h => h,
+/// The conditional-style registry of a v2 document (`node.styleWhen[]`, PR5):
+/// the runtime executes the adapted v1 model, so the rules ride a side map
+/// keyed by node id (like `special`) and are attached to the resolved tree
+/// before rendering.
+pub(crate) fn apply_style_when(
+    node: &mut ResolvedNode,
+    map: &std::collections::HashMap<String, Vec<rpt_core::v2::StyleWhenRule>>,
+) {
+    if let Some(rules) = map.get(node_id(node)) {
+        set_style_when(node, rules.clone());
+    }
+    match node {
+        ResolvedNode::Section { children, .. }
+        | ResolvedNode::Repeat { children, .. }
+        | ResolvedNode::Conditional { children, .. } => {
+            for child in children {
+                apply_style_when(child, map);
+            }
+        }
+        ResolvedNode::Table { table, .. } => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    for child in &mut cell.children {
+                        apply_style_when(child, map);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let ResolvedNode::Repeat { groups, .. } = node {
+        for group in groups {
+            if let Some(band) = &mut group.header {
+                apply_style_when(band, map);
+            }
+            if let Some(band) = &mut group.footer {
+                apply_style_when(band, map);
+            }
+        }
     }
 }
 
-/// ISO date/datetime parse: `YYYY-MM-DD` or `YYYY-MM-DD(T| )HH:MM(:SS)?`.
-/// Strict component counts and ranges (month 1–12, day 1–31); anything else is
-/// unparseable and renders raw.
-fn parse_iso_datetime(s: &str) -> Option<DateParts> {
-    let s = s.trim();
-    let (date, time) = match s.split_once(|c: char| c == 'T' || c == ' ') {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
-    };
-    let mut date_parts = date.split('-');
-    let year: u32 = date_parts.next()?.parse().ok()?;
-    let month: u32 = date_parts.next()?.parse().ok()?;
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() {
-        return None;
+fn set_style_when(node: &mut ResolvedNode, rules: Vec<rpt_core::v2::StyleWhenRule>) {
+    match node {
+        ResolvedNode::Section { style_when, .. }
+        | ResolvedNode::Text { style_when, .. }
+        | ResolvedNode::Field { style_when, .. }
+        | ResolvedNode::Repeat { style_when, .. }
+        | ResolvedNode::Conditional { style_when, .. }
+        | ResolvedNode::Image { style_when, .. }
+        | ResolvedNode::Table { style_when, .. }
+        | ResolvedNode::Checkbox { style_when, .. }
+        | ResolvedNode::Barcode { style_when, .. }
+        | ResolvedNode::Crosstab { style_when, .. }
+        | ResolvedNode::Chart { style_when, .. }
+        | ResolvedNode::Gauge { style_when, .. }
+        | ResolvedNode::Sparkline { style_when, .. }
+        | ResolvedNode::Map { style_when, .. } => *style_when = rules,
     }
-    let (hour, minute, second) = match time {
-        Some(t) => {
-            let mut parts = t.split(':');
-            let hour: u32 = parts.next()?.parse().ok()?;
-            let minute: u32 = parts.next().unwrap_or("0").parse().ok()?;
-            let second: u32 = parts.next().unwrap_or("0").parse().ok()?;
-            if parts.next().is_some() {
-                return None;
-            }
-            (hour, minute, second)
-        }
-        None => (0, 0, 0),
-    };
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    Some(DateParts {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-    })
-}
-
-/// Boolean pattern tokens: `trueFalse | yesNo | onOff | oneZero | tF | yN`.
-/// Non-Bool values render raw.
-fn format_boolean(pattern: &str, value: &Value) -> String {
-    let Value::Bool(b) = value else {
-        return value_to_string(value);
-    };
-    let b = *b;
-    match pattern {
-        "trueFalse" => {
-            if b {
-                "true"
-            } else {
-                "false"
-            }
-        }
-        "yesNo" => {
-            if b {
-                "Yes"
-            } else {
-                "No"
-            }
-        }
-        "onOff" => {
-            if b {
-                "On"
-            } else {
-                "Off"
-            }
-        }
-        "oneZero" => {
-            if b {
-                "1"
-            } else {
-                "0"
-            }
-        }
-        "tF" => {
-            if b {
-                "T"
-            } else {
-                "F"
-            }
-        }
-        "yN" => {
-            if b {
-                "Y"
-            } else {
-                "N"
-            }
-        }
-        _ => return value_to_string(value),
-    }
-    .to_string()
 }
 
 /// Body page tokens (docs/FORMAT.md): `{page}`/`{pages}` in positioned text
@@ -1612,7 +1981,9 @@ struct Renderer<'a> {
     row_index: Option<usize>,
     /// `assets[]` → data URIs (D014 / WP9, docs/FORMAT.md §Images).
     assets: &'a std::collections::HashMap<String, String>,
-    warnings: Vec<RuntimeWarning>,
+    /// Binding paths the data model declares required (D019).
+    required: &'a std::collections::HashSet<String>,
+    diagnostics: Vec<Diagnostic>,
     lines: Vec<String>,
 }
 
@@ -1621,22 +1992,84 @@ impl<'a> Renderer<'a> {
         resolve_path(path, &self.scopes, self.data)
     }
 
-    fn warn(&mut self, node_id: &str, code: WarningCode, message: String) {
-        self.warnings.push(RuntimeWarning {
-            node_id: node_id.to_string(),
-            code,
-            message,
-        });
+    /// The flow renderer's runs with inline dynamic runs resolved (PR2,
+    /// docs/FORMAT.md §Runs): the field/expr binding rules are the node-level
+    /// ones, evaluated on the same engine with the same row scopes.
+    fn resolved_runs(
+        &mut self,
+        node_id: &str,
+        runs: &[rpt_core::TextRun],
+    ) -> Vec<rpt_core::TextRun> {
+        let fields = self.fields;
+        let data = self.data;
+        let scopes = &self.scopes;
+        let rows = self.rows;
+        let row_index = self.row_index;
+        let engine = self.engine;
+        let exprs = &mut self.exprs;
+        let required = self.required;
+        let diagnostics = &mut self.diagnostics;
+        resolve_runs(runs, None, |run| {
+            let path_value = run
+                .field_path
+                .as_deref()
+                .and_then(|path| resolve_path(path, scopes, data));
+            let expr_value = run.expr.as_ref().map(|expr| {
+                let input = ExprInput {
+                    scopes,
+                    rows,
+                    row_index,
+                    page: None,
+                    total_pages: None,
+                    groups: &[],
+                    row: None,
+                };
+                exprs.eval(&expr.source, engine, input)
+            });
+            run_value(
+                fields,
+                run,
+                node_id,
+                path_value,
+                expr_value,
+                required,
+                diagnostics,
+            )
+        })
+    }
+
+    fn error(&mut self, node_id: &str, code: &str, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message).at_node(node_id));
     }
 
     fn render(&mut self, node: &ResolvedNode, depth: usize) {
         let pad = "  ".repeat(depth);
         let id = node_id(node);
-        let style = style_attr(node_style_hints(node));
-        // Visibility guard (D014 / WP7, docs/FORMAT.md §Visibility): the node
-        // renders where the guard script is falsy — evaluated on the same
-        // engine at the node's placement (row scopes active). A degraded
-        // guard (unresolved or failed) hides behind the honest comment.
+        let effective = {
+            let input = ExprInput {
+                scopes: &self.scopes,
+                rows: self.rows,
+                row_index: self.row_index,
+                page: None,
+                total_pages: None,
+                groups: &[],
+                row: None,
+            };
+            crate::exprs::effective_style_hints(
+                node,
+                self.exprs,
+                self.engine,
+                input,
+                &mut self.diagnostics,
+            )
+        };
+        let style = style_attr(effective.as_ref());
+        // Visibility guard (D014 / WP7 + D018 / CE5, docs/FORMAT.md
+        // §Visibility): the node renders where the guard script is falsy —
+        // evaluated on the same engine at the node's placement (row scopes
+        // active). A failed guard is a structured error; the render fails as a
+        // whole, so nothing is emitted for the node.
         if let Some(visibility) = node_visibility(node) {
             let input = ExprInput {
                 scopes: &self.scopes,
@@ -1644,24 +2077,21 @@ impl<'a> Renderer<'a> {
                 row_index: self.row_index,
                 page: None,
                 total_pages: None,
+                groups: &[],
+                row: None,
             };
             let outcome = crate::exprs::visibility_outcome(
                 id,
                 Some(visibility),
-                &mut self.exprs,
+                self.exprs,
                 self.engine,
                 input,
-                &mut self.warnings,
+                &mut self.diagnostics,
             );
             match outcome {
                 crate::exprs::GuardOutcome::Render => {}
                 crate::exprs::GuardOutcome::Hidden => return,
-                crate::exprs::GuardOutcome::HiddenDegraded => {
-                    self.lines.push(format!(
-                        "{pad}<!-- rpt-studio: visibility \"{id}\" could not be evaluated; the object stays hidden -->"
-                    ));
-                    return;
-                }
+                crate::exprs::GuardOutcome::HiddenDegraded => return,
             }
         }
         match node {
@@ -1677,10 +2107,13 @@ impl<'a> Renderer<'a> {
             }
             ResolvedNode::Text { text, runs, .. } => {
                 let body = match runs {
-                    // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the shared
-                    // generator — spans carry the run's declarations, `"\n"`
-                    // runs break the line.
-                    Some(runs) => rpt_export_core::css::runs_to_html(runs),
+                    // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the
+                    // shared generator — spans carry the run's declarations,
+                    // inline dynamic runs resolve here and render in flow.
+                    Some(runs) => {
+                        let resolved = self.resolved_runs(id, runs);
+                        rpt_export_core::css::runs_to_html(&resolved)
+                    }
                     None => escape_html(text.as_str()),
                 };
                 self.lines.push(format!(
@@ -1688,31 +2121,48 @@ impl<'a> Renderer<'a> {
                     escape_html(id)
                 ));
             }
-            ResolvedNode::Image { asset_id, .. } => {
-                // D014 / WP9 (docs/FORMAT.md §Images): the data URI embeds the
-                // media; a placement without data (or an unresolvable asset)
-                // renders the honest empty box and warns.
-                let uri = asset_id.as_deref().and_then(|a| self.assets.get(a));
+            ResolvedNode::Image { .. } => {
+                // D014 / WP9 + D018 / CE5 (docs/FORMAT.md §Images): the data
+                // URI embeds the media; an unresolvable image is an error.
+                let uri = image_uri(node, self.data, &self.scopes, self.assets);
                 if uri.is_none() {
-                    self.warn(
-                        id,
-                        WarningCode::MissingAsset,
-                        format!("image \"{id}\" carries no resolvable asset data; the box renders empty"),
-                    );
+                    let asset_ref = rpt_export_core::resolve::node_asset_id(node);
+                    match asset_ref {
+                        None => self.diagnostics.push(
+                            Diagnostic::warning(
+                                codes::VALUE_MISSING,
+                                format!("image \"{id}\" carries no image source; the empty value renders"),
+                            )
+                            .at_node(id),
+                        ),
+                        Some(asset) => {
+                            let data_bound =
+                                asset.starts_with(rpt_core::v2::IMAGE_DATA_PATH_PREFIX);
+                            self.error(
+                                id,
+                                if data_bound {
+                                    codes::IMAGE_DATA
+                                } else {
+                                    codes::IMAGE_ASSET
+                                },
+                                format!("image \"{id}\" carries no resolvable image data"),
+                            );
+                        }
+                    }
                 }
                 self.lines.push(format!(
                     "{pad}{}",
                     rpt_export_core::tables::image_html(
                         id,
-                        uri.map(String::as_str),
-                        &rpt_export_core::css::style_hints_to_css(node_style_hints(node))
+                        uri.as_deref(),
+                        &rpt_export_core::css::style_hints_to_css(effective.as_ref())
                     )
                 ));
             }
             ResolvedNode::Table { table, .. } => {
                 // D014 / WP9 (docs/FORMAT.md §Tables): the grid renders through
                 // the shared builder; cell leaves evaluate like body leaves.
-                let style_css = rpt_export_core::css::style_hints_to_css(node_style_hints(node));
+                let style_css = rpt_export_core::css::style_hints_to_css(effective.as_ref());
                 let mut cells = RendererCells {
                     renderer: &mut *self,
                 };
@@ -1743,8 +2193,8 @@ impl<'a> Renderer<'a> {
                             escape_html(&format_or_raw(format.as_ref(), &value))
                         )),
                         Err(message) => {
-                            self.warn(id, WarningCode::UnresolvedTotal, message);
-                            self.unbound_field_placeholder(id, depth);
+                            self.diagnostics
+                                .push(Diagnostic::error(codes::TOTAL_FAILED, message).at_node(id));
                         }
                     }
                     return;
@@ -1760,70 +2210,74 @@ impl<'a> Renderer<'a> {
                         row_index: self.row_index,
                         page: None,
                         total_pages: None,
+                        groups: &[],
+                        row: None,
                     };
                     match self.exprs.eval(source, self.engine, input) {
-                        Ok(value) => self.lines.push(format!(
-                            "{pad}<span class=\"rs-field\" data-node-id=\"{}\"{style}>{}</span>",
-                            escape_html(id),
-                            escape_html(&value_to_string(&value))
-                        )),
-                        Err(message) => {
-                            self.warn(
-                                id,
-                                WarningCode::ExprFailed,
-                                format!("expression of field \"{id}\" failed: {message}"),
-                            );
-                            self.unbound_field_placeholder(id, depth);
+                        Ok(value) => {
+                            if value.is_null() {
+                                self.diagnostics.push(missing_expr_diagnostic(id));
+                            }
+                            self.lines.push(format!(
+                                "{pad}<span class=\"rs-field\" data-node-id=\"{}\"{style}>{}</span>",
+                                escape_html(id),
+                                escape_html(&value_to_string(&value))
+                            ));
                         }
+                        Err(message) => self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::EXPR_FAILED,
+                                format!("expression of field \"{id}\" failed: {message}"),
+                            )
+                            .at_node(id),
+                        ),
                     }
                     return;
                 }
                 match path {
-                    Some(path) => match self.resolve(path) {
-                        Some(value) => {
-                            // Flow body `{page}`/`{pages}` tokens stay literal:
-                            // the margin boxes are the supported page-token
-                            // surface in flow documents (docs/FORMAT.md).
-                            let text = format_or_raw(format.as_ref(), value);
-                            self.lines.push(format!(
-                                "{pad}<span class=\"rs-field\" data-node-id=\"{}\"{style}>{}</span>",
-                                escape_html(id),
-                                escape_html(&text)
+                    Some(path) => {
+                        let value = self.resolve(path).filter(|value| !value.is_null());
+                        if value.is_none() {
+                            self.diagnostics.push(missing_value_diagnostic(
+                                id,
+                                path,
+                                self.required,
                             ));
                         }
-                        // Present binding, absent data: the unbound rule (FORMAT.md),
-                        // reported — never a guessed value, never silent blanking.
-                        None => {
-                            self.warn(
-                                id,
-                                WarningCode::UnboundField,
-                                format!("field \"{id}\" is bound to {path:?} but the data has no value there"),
-                            );
-                            self.unbound_field_placeholder(id, depth);
-                        }
-                    },
-                    None => {
-                        self.warn(
-                            id,
-                            WarningCode::UnboundField,
-                            format!("field \"{id}\" has no bindings entry (no fieldPath)"),
-                        );
-                        self.unbound_field_placeholder(id, depth);
+                        // Flow body `{page}`/`{pages}` tokens stay literal: the
+                        // margin boxes are the supported page-token surface in
+                        // flow documents (docs/FORMAT.md). An absent optional
+                        // value renders the explicit empty value.
+                        let text = value
+                            .map(|value| format_or_raw(format.as_ref(), value))
+                            .unwrap_or_default();
+                        self.lines.push(format!(
+                            "{pad}<span class=\"rs-field\" data-node-id=\"{}\"{style}>{}</span>",
+                            escape_html(id),
+                            escape_html(&text)
+                        ));
                     }
+                    None => self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::FIELD_UNBOUND,
+                            format!("field \"{id}\" has no binding (no fieldPath, no expression)"),
+                        )
+                        .at_node(id),
+                    ),
                 }
             }
             ResolvedNode::Checkbox { path, expr, .. } => {
                 // D014 / WP10 (docs/FORMAT.md §Checkbox): the native input;
                 // the value resolves like a field's (expr → engine, path →
                 // data) and must be a JSON boolean — anything else renders
-                // unchecked behind the honest warning.
+                // unchecked behind the warning.
                 let checked = self.checkbox_value(id, path.as_deref(), expr.as_deref());
                 let slot = if checked { " checked" } else { "" };
                 self.lines.push(format!(
                     "{pad}{}",
                     rpt_export_core::checkbox::checkbox_html(
                         id,
-                        &rpt_export_core::css::style_hints_to_css(node_style_hints(node)),
+                        &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
                         slot
                     )
                 ));
@@ -1842,28 +2296,25 @@ impl<'a> Renderer<'a> {
                     *symbology,
                     path.as_deref(),
                     expr.as_deref(),
-                    self.data,
-                    &self.scopes,
-                    self.rows,
-                    self.row_index,
-                    None,
-                    None,
-                    self.engine,
-                    &mut *self.exprs,
-                    &mut self.warnings,
+                    BarcodeState {
+                        data: self.data,
+                        scopes: &self.scopes,
+                        rows: self.rows,
+                        row_index: self.row_index,
+                        page: None,
+                        total_pages: None,
+                        engine: self.engine,
+                        exprs: &mut *self.exprs,
+                        diagnostics: &mut self.diagnostics,
+                    },
                 );
-                let style_css = rpt_export_core::css::style_hints_to_css(node_style_hints(node));
-                let svg = match matrix {
-                    Some(m) => {
+                let style_css = rpt_export_core::css::style_hints_to_css(effective.as_ref());
+                if let Some(m) = matrix {
+                    self.lines.push(format!(
+                        "{pad}{}",
                         crate::barcode::barcode_svg_natural(id, "rs-barcode", &style_css, &m)
-                    }
-                    None => format!(
-                        "<span class=\"rs-barcode\" data-node-id=\"{}\"{style}></span>",
-                        escape_html(id),
-                        style = style_attr(node_style_hints(node))
-                    ),
-                };
-                self.lines.push(format!("{pad}{svg}"));
+                    ));
+                }
             }
             ResolvedNode::Crosstab { def, .. } => {
                 // D014 / WP10 (docs/FORMAT.md §Crosstab): the matrix
@@ -1875,7 +2326,7 @@ impl<'a> Renderer<'a> {
                     self.data,
                     def,
                     id,
-                    &mut self.warnings,
+                    &mut self.diagnostics,
                 );
                 let render = crate::crosstab::crosstab_render(
                     &matrix,
@@ -1883,7 +2334,7 @@ impl<'a> Renderer<'a> {
                 );
                 let html = crate::crosstab::crosstab_table_html(
                     id,
-                    &rpt_export_core::css::style_hints_to_css(node_style_hints(node)),
+                    &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
                     &render,
                     Some(content_width_mm(self.ir)),
                     def.grid,
@@ -1896,7 +2347,7 @@ impl<'a> Renderer<'a> {
                 // over the flow content box (the same geometry the PDF
                 // draws).
                 let points =
-                    crate::chart::chart_points(self.ir, self.data, def, id, &mut self.warnings);
+                    crate::chart::chart_points(self.ir, self.data, def, id, &mut self.diagnostics);
                 let shapes = crate::chart::chart_shapes(
                     &points,
                     content_width_mm(self.ir),
@@ -1904,9 +2355,55 @@ impl<'a> Renderer<'a> {
                 );
                 let svg = crate::chart::chart_svg(
                     id,
-                    &rpt_export_core::css::style_hints_to_css(node_style_hints(node)),
+                    &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
                     &shapes,
                     Some(content_width_mm(self.ir)),
+                );
+                self.lines.push(format!("{pad}{svg}"));
+            }
+            ResolvedNode::Gauge { def, .. } => {
+                let value = crate::eval::resolve_path(&def.value_path, &self.scopes, self.data);
+                let svg = visual_gauge_svg(
+                    self.ir,
+                    def,
+                    value,
+                    VisualBox {
+                        id,
+                        style: &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
+                        width: content_width_mm(self.ir),
+                        height: crate::gauge::GAUGE_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
+                );
+                self.lines.push(format!("{pad}{svg}"));
+            }
+            ResolvedNode::Sparkline { def, .. } => {
+                let svg = visual_sparkline_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id,
+                        style: &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
+                        width: content_width_mm(self.ir),
+                        height: crate::sparkline::SPARKLINE_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
+                );
+                self.lines.push(format!("{pad}{svg}"));
+            }
+            ResolvedNode::Map { def, .. } => {
+                let svg = visual_map_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id,
+                        style: &rpt_export_core::css::style_hints_to_css(effective.as_ref()),
+                        width: content_width_mm(self.ir),
+                        height: crate::map::MAP_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
                 );
                 self.lines.push(format!("{pad}{svg}"));
             }
@@ -1919,14 +2416,11 @@ impl<'a> Renderer<'a> {
                 ..
             } => {
                 if collection_path.is_empty() {
-                    self.warn(
+                    self.error(
                         raw_id,
-                        WarningCode::RepeatWithoutCollection,
-                        format!(
-                            "repeat \"{raw_id}\" has no collectionPath; rendering children once"
-                        ),
+                        codes::REPEAT_COLLECTION,
+                        format!("repeat \"{raw_id}\" has no collectionPath"),
                     );
-                    self.render_repeat_placeholder(raw_id, children, depth, &style);
                     return;
                 }
                 match self.resolve(collection_path) {
@@ -1948,7 +2442,7 @@ impl<'a> Renderer<'a> {
                                 script,
                                 &alias,
                                 rows,
-                                &mut self.warnings,
+                                &mut self.diagnostics,
                             ),
                             None => (0..rows.len()).collect(),
                         };
@@ -1972,17 +2466,16 @@ impl<'a> Renderer<'a> {
                         self.rows = saved_rows;
                         self.row_index = saved_index;
                     }
-                    // Missing or non-array collection: honest placeholder instead
-                    // of a silently empty report section.
+                    // Missing or non-array collection: the repeat's source is
+                    // required — a structured error, never a placeholder.
                     _ => {
-                        self.warn(
+                        self.error(
                             raw_id,
-                            WarningCode::RepeatWithoutCollection,
+                            codes::REPEAT_SOURCE,
                             format!(
-                                "repeat \"{raw_id}\" collection {collection_path:?} is not an array in the data; rendering children once"
+                                "repeat \"{raw_id}\" collection {collection_path:?} is missing or not an array in the data"
                             ),
                         );
-                        self.render_repeat_placeholder(raw_id, children, depth, &style);
                     }
                 }
             }
@@ -1994,16 +2487,14 @@ impl<'a> Renderer<'a> {
             } => {
                 let known = known_condition(condition.as_ref());
                 let Some((path, operator, expected)) = known else {
-                    let message = unbound_condition_message(raw_id, condition.as_ref());
-                    self.warn(
+                    self.error(
                         raw_id,
                         match condition {
-                            None => WarningCode::UnboundConditional,
-                            Some(_) => WarningCode::UnknownOperator,
+                            None => codes::CONDITION_UNBOUND,
+                            Some(_) => codes::CONDITION_OPERATOR,
                         },
-                        message.clone(),
+                        unbound_condition_message(raw_id, condition.as_ref()),
                     );
-                    self.render_conditional_placeholder(raw_id, &message, children, depth, &style);
                     return;
                 };
                 let field = self.resolve(path);
@@ -2016,15 +2507,13 @@ impl<'a> Renderer<'a> {
                     (ConditionOperator::NotEquals, Some(expected)) => {
                         !(field.is_some() && compare(field, expected))
                     }
-                    // validate() rejects comparisons without a scalar value; an
-                    // invalid producer degrades honestly, it never panics.
+                    // validate() rejects comparisons without a scalar value;
+                    // an invalid producer is a structured error, never a panic.
                     (ConditionOperator::Equals | ConditionOperator::NotEquals, None) => {
-                        let message = format!(
-                            "condition \"{raw_id}\" compares without a scalar value; rendering children once"
-                        );
-                        self.warn(raw_id, WarningCode::UnboundConditional, message.clone());
-                        self.render_conditional_placeholder(
-                            raw_id, &message, children, depth, &style,
+                        self.error(
+                            raw_id,
+                            codes::CONDITION_OPERATOR,
+                            format!("condition \"{raw_id}\" compares without a scalar value"),
                         );
                         return;
                     }
@@ -2045,18 +2534,10 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn unbound_field_placeholder(&mut self, id: &str, depth: usize) {
-        self.lines.push(format!(
-            "{pad}<!-- rpt-studio: field \"{id}\" is not bound to a data field -->",
-            pad = "  ".repeat(depth)
-        ));
-    }
-
-    /// The boolean verdict of a checkbox node's value (D014 / WP10,
-    /// docs/FORMAT.md §Checkbox): expr → engine with the active scopes, path
-    /// → data lookup. Every unresolvable or non-boolean case warns
-    /// (`CheckboxFailed` / `ExprFailed`) and renders unchecked — the truth
-    /// state is never guessed.
+    /// The boolean verdict of a checkbox node's value (D014 / WP10 + D018 /
+    /// CE5, docs/FORMAT.md §Checkbox): expr → engine with the active scopes,
+    /// path → data lookup. Every unresolvable or non-boolean case is a
+    /// structured error — the truth state is never guessed.
     fn checkbox_value(&mut self, id: &str, path: Option<&str>, expr: Option<&str>) -> bool {
         if let Some(source) = expr {
             let input = ExprInput {
@@ -2065,23 +2546,25 @@ impl<'a> Renderer<'a> {
                 row_index: self.row_index,
                 page: None,
                 total_pages: None,
+                groups: &[],
+                row: None,
             };
             return match self.exprs.eval(source, self.engine, input) {
                 Ok(value) => match checkbox_bool(&value) {
                     Some(b) => b,
                     None => {
-                        self.warn(
+                        self.error(
                             id,
-                            WarningCode::CheckboxFailed,
-                            format!("checkbox \"{id}\" resolved to a non-boolean value; renders unchecked"),
+                            codes::CHECKBOX_FAILED,
+                            format!("checkbox \"{id}\" resolved to a non-boolean value"),
                         );
                         false
                     }
                 },
                 Err(message) => {
-                    self.warn(
+                    self.error(
                         id,
-                        WarningCode::ExprFailed,
+                        codes::EXPR_FAILED,
                         format!("expression of checkbox \"{id}\" failed: {message}"),
                     );
                     false
@@ -2089,34 +2572,29 @@ impl<'a> Renderer<'a> {
             };
         }
         match path {
-            Some(path) => match self.resolve(path) {
+            Some(path) => match self.resolve(path).filter(|value| !value.is_null()) {
                 Some(value) => match checkbox_bool(value) {
                     Some(b) => b,
                     None => {
-                        self.warn(
+                        self.error(
                             id,
-                            WarningCode::CheckboxFailed,
-                            format!("checkbox \"{id}\" is bound to a non-boolean value; renders unchecked"),
+                            codes::CHECKBOX_FAILED,
+                            format!("checkbox \"{id}\" is bound to a non-boolean value"),
                         );
                         false
                     }
                 },
                 None => {
-                    self.warn(
-                        id,
-                        WarningCode::CheckboxFailed,
-                        format!("checkbox \"{id}\" is bound to {path:?} but the data has no value there; renders unchecked"),
-                    );
+                    self.diagnostics
+                        .push(missing_value_diagnostic(id, path, self.required));
                     false
                 }
             },
             None => {
-                self.warn(
+                self.error(
                     id,
-                    WarningCode::CheckboxFailed,
-                    format!(
-                        "checkbox \"{id}\" has no bindings entry (no fieldPath); renders unchecked"
-                    ),
+                    codes::CHECKBOX_FAILED,
+                    format!("checkbox \"{id}\" has no binding (no fieldPath, no expression)"),
                 );
                 false
             }
@@ -2139,45 +2617,59 @@ impl<'a> Renderer<'a> {
                 row_index: self.row_index,
                 page: None,
                 total_pages: None,
+                groups: &[],
+                row: None,
             };
             let outcome = crate::exprs::visibility_outcome(
                 &id,
                 Some(visibility),
-                &mut self.exprs,
+                self.exprs,
                 self.engine,
                 input,
-                &mut self.warnings,
+                &mut self.diagnostics,
             );
             match outcome {
                 crate::exprs::GuardOutcome::Render => {}
                 crate::exprs::GuardOutcome::Hidden => return,
-                crate::exprs::GuardOutcome::HiddenDegraded => {
-                    out.push(format!(
-                        "<!-- rpt-studio: visibility \"{id}\" could not be evaluated; the object stays hidden -->"
-                    ));
-                    return;
-                }
+                // The guard failure is already a structured error.
+                crate::exprs::GuardOutcome::HiddenDegraded => return,
             }
         }
         match node {
             ResolvedNode::Text { text, runs, .. } => out.push(match runs {
-                Some(runs) => rpt_export_core::css::runs_to_html(runs),
+                Some(runs) => {
+                    let resolved = self.resolved_runs(&id, runs);
+                    rpt_export_core::css::runs_to_html(&resolved)
+                }
                 None => escape_html(text.as_str()),
             }),
-            ResolvedNode::Image { asset_id, .. } => {
-                let uri = asset_id.as_deref().and_then(|a| self.assets.get(a));
+            ResolvedNode::Image { .. } => {
+                let uri = image_uri(node, self.data, &self.scopes, self.assets);
                 if uri.is_none() {
-                    self.warn(
-                        &id,
-                        WarningCode::MissingAsset,
-                        format!("image \"{id}\" carries no resolvable asset data; the box renders empty"),
-                    );
+                    match rpt_export_core::resolve::node_asset_id(node) {
+                        None => self.diagnostics.push(
+                            Diagnostic::warning(
+                                codes::VALUE_MISSING,
+                                format!("image \"{id}\" carries no image source; the empty value renders"),
+                            )
+                            .at_node(id.clone()),
+                        ),
+                        Some(asset) => {
+                            let data_bound =
+                                asset.starts_with(rpt_core::v2::IMAGE_DATA_PATH_PREFIX);
+                            self.error(
+                                &id,
+                                if data_bound {
+                                    codes::IMAGE_DATA
+                                } else {
+                                    codes::IMAGE_ASSET
+                                },
+                                format!("image \"{id}\" carries no resolvable image data"),
+                            );
+                        }
+                    }
                 }
-                out.push(rpt_export_core::tables::image_html(
-                    &id,
-                    uri.map(String::as_str),
-                    "",
-                ));
+                out.push(rpt_export_core::tables::image_html(&id, uri.as_deref(), ""));
             }
             ResolvedNode::Table { table, .. } => {
                 let mut cells = RendererCells {
@@ -2197,7 +2689,7 @@ impl<'a> Renderer<'a> {
                     self.data,
                     def,
                     &id,
-                    &mut self.warnings,
+                    &mut self.diagnostics,
                 );
                 let render = crate::crosstab::crosstab_render(
                     &matrix,
@@ -2213,13 +2705,56 @@ impl<'a> Renderer<'a> {
                 // pinned — the SVG scales horizontally over 100% (the
                 // documented degradation of the cell case).
                 let points =
-                    crate::chart::chart_points(self.ir, self.data, def, &id, &mut self.warnings);
+                    crate::chart::chart_points(self.ir, self.data, def, &id, &mut self.diagnostics);
                 let shapes = crate::chart::chart_shapes(
                     &points,
                     content_width_mm(self.ir),
                     crate::chart::CHART_FLOW_HEIGHT_MM,
                 );
                 out.push(crate::chart::chart_svg(&id, "", &shapes, None));
+            }
+            ResolvedNode::Gauge { def, .. } => {
+                let value = crate::eval::resolve_path(&def.value_path, &self.scopes, self.data);
+                out.push(visual_gauge_svg(
+                    self.ir,
+                    def,
+                    value,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::gauge::GAUGE_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
+                ));
+            }
+            ResolvedNode::Sparkline { def, .. } => {
+                out.push(visual_sparkline_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::sparkline::SPARKLINE_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
+                ));
+            }
+            ResolvedNode::Map { def, .. } => {
+                out.push(visual_map_svg(
+                    self.ir,
+                    self.data,
+                    def,
+                    VisualBox {
+                        id: &id,
+                        style: "",
+                        width: content_width_mm(self.ir),
+                        height: crate::map::MAP_FLOW_HEIGHT_MM,
+                    },
+                    &mut self.diagnostics,
+                ));
             }
             ResolvedNode::Field {
                 path, expr, format, ..
@@ -2233,7 +2768,8 @@ impl<'a> Renderer<'a> {
                     match self.engine.display_value(&id, &self.scopes, None) {
                         Ok(value) => out.push(escape_html(&format_or_raw(format.as_ref(), &value))),
                         Err(message) => {
-                            self.warn(&id, WarningCode::UnresolvedTotal, message);
+                            self.diagnostics
+                                .push(Diagnostic::error(codes::TOTAL_FAILED, message).at_node(&id));
                         }
                     }
                     return;
@@ -2245,39 +2781,53 @@ impl<'a> Renderer<'a> {
                         row_index: self.row_index,
                         page: None,
                         total_pages: None,
+                        groups: &[],
+                        row: None,
                     };
                     match self.exprs.eval(source, self.engine, input) {
-                        Ok(value) => out.push(escape_html(&value_to_string(&value))),
+                        Ok(value) => {
+                            if value.is_null() {
+                                self.diagnostics.push(missing_expr_diagnostic(&id));
+                            }
+                            out.push(escape_html(&value_to_string(&value)));
+                        }
                         Err(message) => {
-                            self.warn(
-                                &id,
-                                WarningCode::ExprFailed,
-                                format!("expression of field \"{id}\" failed: {message}"),
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    codes::EXPR_FAILED,
+                                    format!("expression of field \"{id}\" failed: {message}"),
+                                )
+                                .at_node(&id),
                             );
                         }
                     }
                     return;
                 }
                 match path {
-                    Some(path) => match self.resolve(path) {
-                        Some(value) => {
-                            out.push(escape_html(&format_or_raw(format.as_ref(), value)))
-                        }
-                        None => {
-                            self.warn(
+                    Some(path) => {
+                        let value = self.resolve(path).filter(|value| !value.is_null());
+                        if value.is_none() {
+                            self.diagnostics.push(missing_value_diagnostic(
                                 &id,
-                                WarningCode::UnboundField,
-                                format!(
-                                    "field \"{id}\" is bound to {path:?} but the data has no value there"
-                                ),
-                            );
+                                path,
+                                self.required,
+                            ));
                         }
-                    },
+                        out.push(escape_html(
+                            &value
+                                .map(|value| format_or_raw(format.as_ref(), value))
+                                .unwrap_or_default(),
+                        ));
+                    }
                     None => {
-                        self.warn(
-                            &id,
-                            WarningCode::UnboundField,
-                            format!("field \"{id}\" has no bindings entry (no fieldPath)"),
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::FIELD_UNBOUND,
+                                format!(
+                                    "field \"{id}\" has no binding (no fieldPath, no expression)"
+                                ),
+                            )
+                            .at_node(&id),
                         );
                     }
                 }
@@ -2302,87 +2852,49 @@ impl<'a> Renderer<'a> {
                     *symbology,
                     path.as_deref(),
                     expr.as_deref(),
-                    self.data,
-                    &self.scopes,
-                    self.rows,
-                    self.row_index,
-                    None,
-                    None,
-                    self.engine,
-                    &mut *self.exprs,
-                    &mut self.warnings,
+                    BarcodeState {
+                        data: self.data,
+                        scopes: &self.scopes,
+                        rows: self.rows,
+                        row_index: self.row_index,
+                        page: None,
+                        total_pages: None,
+                        engine: self.engine,
+                        exprs: &mut *self.exprs,
+                        diagnostics: &mut self.diagnostics,
+                    },
                 );
-                match matrix {
-                    Some(m) => out.push(crate::barcode::barcode_svg_natural(
+                if let Some(m) = matrix {
+                    out.push(crate::barcode::barcode_svg_natural(
                         &id,
                         "rs-barcode",
                         "",
                         &m,
-                    )),
-                    None => out.push(format!(
-                        "<span class=\"rs-barcode\" data-node-id=\"{id}\"></span>"
-                    )),
+                    ))
                 }
             }
             ResolvedNode::Section { children, .. }
             | ResolvedNode::Repeat { children, .. }
             | ResolvedNode::Conditional { children, .. } => {
-                // Containers inside a cell render once, flat (the WP9 cell
-                // capability is leaf content) — the honest comment explains.
-                let kind = match node {
-                    ResolvedNode::Section { .. } => "section",
-                    ResolvedNode::Repeat { .. } => "repeat",
-                    _ => "conditional",
-                };
-                out.push(format!(
-                    "<!-- rpt-studio: a {kind} inside a table cell renders once, flat (cells carry leaf content) -->"
-                ));
+                // Cells carry leaf content (docs/FORMAT.md §Tables): a
+                // container inside a cell is an unsupported construct.
+                self.error(
+                    &id,
+                    codes::TABLE_CELL,
+                    format!(
+                        "a {} node sits inside a table cell; cells carry leaf content",
+                        match node {
+                            ResolvedNode::Section { .. } => "section",
+                            ResolvedNode::Repeat { .. } => "repeat",
+                            _ => "conditional",
+                        }
+                    ),
+                );
                 for child in children {
                     self.cell_child(child, out);
                 }
             }
         }
-    }
-
-    fn render_repeat_placeholder(
-        &mut self,
-        raw_id: &str,
-        children: &[ResolvedNode],
-        depth: usize,
-        style: &str,
-    ) {
-        let pad = "  ".repeat(depth);
-        self.lines.push(format!(
-            "{pad}<div class=\"rs-repeat\" data-node-id=\"{}\"{style}>",
-            escape_html(raw_id)
-        ));
-        for child in children {
-            self.render(child, depth + 1);
-        }
-        self.lines.push(format!("{pad}</div>"));
-    }
-
-    fn render_conditional_placeholder(
-        &mut self,
-        raw_id: &str,
-        message: &str,
-        children: &[ResolvedNode],
-        depth: usize,
-        style: &str,
-    ) {
-        let pad = "  ".repeat(depth);
-        self.lines.push(format!(
-            "{pad}<!-- rpt-studio: {} -->",
-            escape_html_comment(message)
-        ));
-        self.lines.push(format!(
-            "{pad}<div class=\"rs-conditional\" data-node-id=\"{}\"{style}>",
-            escape_html(raw_id)
-        ));
-        for child in children {
-            self.render(child, depth + 1);
-        }
-        self.lines.push(format!("{pad}</div>"));
     }
 }
 
@@ -2406,21 +2918,12 @@ impl rpt_export_core::tables::CellEmit for RendererCells<'_, '_> {
 
 fn unbound_condition_message(id: &str, condition: Option<&Condition>) -> String {
     match condition {
-        None => {
-            format!("condition \"{id}\" is unbound (no conditions entry); rendering children once")
-        }
+        None => format!("condition \"{id}\" is unbound (no conditions entry)"),
         Some(c) => format!(
-            "condition \"{id}\" uses operator {:?} which is not supported here; rendering children once",
+            "condition \"{id}\" uses operator {:?} which this runtime cannot execute",
             c.operator.as_str()
         ),
     }
-}
-
-// HTML comments must not terminate early: `--` collapses to `-`; `<` would also
-// break out of the <style> context in the @page replacement below, so CSS
-// strings get proper CSS escapes instead.
-fn escape_html_comment(text: &str) -> String {
-    text.replace("--", "-")
 }
 
 fn css_string_escape(text: &str) -> String {

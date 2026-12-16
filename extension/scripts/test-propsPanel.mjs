@@ -232,6 +232,118 @@ check(
   win.document.getElementById("rs-props-datalist-fieldPath") === null
 );
 
+// ── DM3: rich model picker ──────────────────────────────────────────────────
+const modelFieldSelection = {
+  type: "selection",
+  locale: "en",
+  id: "modelField",
+  componentType: "Field",
+  fields: {
+    fieldPath: { type: "text", label: "Data field", section: "data", help: "Path of the value." },
+  },
+  values: { fieldPath: "" },
+  fieldPaths: ["data.customer.name"],
+  collectionPaths: [],
+  modelFields: [
+    {
+      path: "data.customer.name",
+      modelPath: "data.customer.name",
+      sourceId: "orders",
+      type: "string",
+      label: "Customer name",
+    },
+    {
+      path: "data.id",
+      modelPath: "data.id",
+      sourceId: "orders",
+      type: "number",
+    },
+  ],
+  modelCollections: [],
+  focusFirst: false,
+  editorUnit: "mm",
+};
+select(modelFieldSelection);
+await tick();
+const combo = win.document.querySelector('[role="combobox"]');
+check("rich picker renders a combobox", !!combo);
+check("the combobox replaces the datalist fallback", combo?.getAttribute("list") === null);
+combo?.focus();
+await tick();
+const listbox = win.document.querySelector('[role="listbox"]');
+check("focus opens the model listbox", !!listbox);
+check(
+  "options carry the path and the type/label",
+  (listbox?.textContent ?? "").includes("data.customer.name") &&
+    (listbox?.textContent ?? "").includes("string")
+);
+combo?.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+await tick();
+combo?.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+await tick();
+const picked = sent.filter((m) => m.type === "applyProps").at(-1);
+check(
+  "Enter selects the active option and posts it",
+  picked?.props?.fieldPath === "data.id",
+  JSON.stringify(picked?.props)
+);
+check("selecting closes the listbox", win.document.querySelector('[role="listbox"]') === null);
+
+typeInto(win.document.querySelector('[role="combobox"]'), "customer");
+await tick();
+const filteredOptions = [...win.document.querySelectorAll('[role="option"]')].map(
+  (option) => option.textContent ?? ""
+);
+check(
+  "typing filters the model options",
+  filteredOptions.length === 1 && filteredOptions[0].includes("data.customer.name"),
+  JSON.stringify(filteredOptions)
+);
+
+select({
+  type: "selection",
+  locale: "en",
+  id: "modelRepeat",
+  componentType: "Repeat",
+  fields: {
+    collectionPath: { type: "text", label: "Repeating data", section: "data", help: "The list." },
+    alias: { type: "text", label: "Item name", section: "data", help: "One row." },
+  },
+  values: { collectionPath: "", alias: "" },
+  fieldPaths: [],
+  collectionPaths: [],
+  modelFields: [],
+  modelCollections: [
+    {
+      path: "data.lines",
+      modelPath: "data.lines",
+      sourceId: "orders",
+      type: "array",
+      alias: "line",
+    },
+  ],
+  focusFirst: false,
+  editorUnit: "mm",
+});
+await tick();
+const collectionCombo = propInput("Repeating data");
+check("the collection row uses the rich picker", collectionCombo?.getAttribute("role") === "combobox");
+collectionCombo?.focus();
+await tick();
+collectionCombo?.dispatchEvent(
+  new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })
+);
+await tick();
+collectionCombo?.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+await tick();
+const collectionPost = sent.filter((m) => m.type === "applyProps").at(-1);
+check(
+  "picking a collection posts the deterministic default alias too",
+  collectionPost?.props?.collectionPath === "data.lines" &&
+    collectionPost?.props?.alias === "line",
+  JSON.stringify(collectionPost?.props)
+);
+
 // ── Italian section chrome (WP31 content pass) ──────────────────────────────
 select({
   type: "selection",

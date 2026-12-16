@@ -1,5 +1,5 @@
 // Client runtime checks against the wasm core (rpt-runtime-wasm, nodejs build).
-// Mirrors the honesty rules of scripts/test-exporters.cjs: the runtime never
+// Mirrors the strict rules of scripts/test-exporters.cjs: the runtime never
 // invents data, degrades visibly, and shares the exporter HTML conventions.
 const fs = require("fs");
 const path = require("path");
@@ -36,6 +36,7 @@ const data = {
   ],
 };
 const out = render(fixture, data);
+check("ok on full data", out.ok === true);
 check("no warnings on full data", out.warnings.length === 0);
 check("document shell", out.html.startsWith("<!doctype html>") && out.html.includes("</html>"));
 check("literal text rendered", out.html.includes(">Invoice</p>"));
@@ -45,18 +46,33 @@ check("rs-* classes shared with exporters", out.html.includes('class="rs-text"')
 check("@page css + page counter", out.html.includes("@page") && out.html.includes("counter(page)"));
 check("{{reportName}} resolved to meta.name", out.html.includes("content: \"Blank report\"") && !out.html.includes("{{reportName}}"));
 check("title from convention", out.html.includes("<title>Blank report</title>"));
-check("data reportName wins", render(fixture, { reportName: "Custom" }).html.includes("<title>Custom</title>"));
+check(
+  "data reportName wins",
+  render(fixture, { reportName: "Custom", items: [] }).html.includes("<title>Custom</title>")
+);
 
-// --- Honesty: unbound nodes --------------------------------------------------
+// --- Optional values: explicit empty value + warning -------------------------
 const partial = render(fixture, { items: [{ sku: "x", qty: 1 }] });
-check("unbound fields warn", partial.warnings.length === 2 && partial.warnings.every((w) => w.code === "unboundField"));
-check("unbound placeholder comment", partial.html.includes('<!-- rpt-studio: field "customerName" is not bound to a data field -->'));
+check("ok with optional values absent", partial.ok === true);
+check(
+  "absent optional fields warn value.missing",
+  partial.warnings.length === 2 && partial.warnings.every((w) => w.code === "value.missing")
+);
+check(
+  "the explicit empty value renders",
+  partial.html.includes('data-node-id="customerName"></span>') &&
+    !partial.html.includes("rpt-studio:")
+);
 check("no invented data", !partial.html.includes("Customer name"));
-check("warnings carry nodeId", partial.warnings.every((w) => typeof w.nodeId === "string" && w.message.length > 0));
+check("warnings carry nodeId + severity", partial.warnings.every((w) => typeof w.nodeId === "string" && w.severity === "warning" && w.message.length > 0));
 
+// D018 / CE5: a missing required collection is a structured error.
 const noData = render(fixture, {});
-check("missing repeat collection warns", noData.warnings.some((w) => w.code === "repeatWithoutCollection" && w.nodeId === "itemsBlock"));
-check("repeat renders children once, not blank", noData.html.includes(">Invoice</p>") && noData.html.includes('class="rs-repeat"'));
+check("missing repeat collection fails", noData.ok === false && noData.html === "");
+check(
+  "repeat.source error carries the node",
+  noData.errors.some((w) => w.code === "repeat.source" && w.nodeId === "itemsBlock")
+);
 
 // --- Conditional evaluation --------------------------------------------------
 const condIr = JSON.parse(irJson);
@@ -66,8 +82,7 @@ condIr.fields.push(
 );
 condIr.document.children.push(
   { id: "ifVip", kind: "conditional", children: [{ id: "vipNote", kind: "text", text: "VIP" }] },
-  { id: "ifPaid", kind: "conditional", children: [{ id: "paidNote", kind: "text", text: "paid" }] },
-  { id: "looseCond", kind: "conditional", children: [{ id: "looseNote", kind: "text", text: "fallback" }] }
+  { id: "ifPaid", kind: "conditional", children: [{ id: "paidNote", kind: "text", text: "paid" }] }
 );
 condIr.conditions = [
   { nodeId: "ifVip", fieldPath: "customer.isVip", operator: "truthy" },
@@ -77,8 +92,20 @@ condIr.conditions = [
 const condData = { customer: { name: "Ada", country: "UK", isVip: true, status: "paid" }, items: [] };
 const condOut = render(condIr, condData);
 check("truthy + equals hold", condOut.html.includes(">VIP</p>") && condOut.html.includes(">paid</p>"));
-check("unbound conditional renders once + warns", condOut.html.includes(">fallback</p>") &&
-  condOut.warnings.some((w) => w.code === "unboundConditional" && w.nodeId === "looseCond"));
+
+// D018 / CE5: an unbound conditional is a structured error.
+const looseIr = JSON.parse(irJson);
+looseIr.document.children.push({
+  id: "looseCond",
+  kind: "conditional",
+  children: [{ id: "looseNote", kind: "text", text: "fallback" }],
+});
+const looseOut = render(looseIr, condData);
+check("unbound conditional fails", looseOut.ok === false && looseOut.html === "");
+check(
+  "condition.unbound error carries the node",
+  looseOut.errors.some((w) => w.code === "condition.unbound" && w.nodeId === "looseCond")
+);
 
 const condFalse = render(condIr, { ...condData, customer: { ...condData.customer, isVip: false, status: "open" } });
 check("falsy comparison hides children", !condFalse.html.includes(">VIP</p>") && !condFalse.html.includes(">paid</p>"));
@@ -94,13 +121,16 @@ qtyIr.conditions = [{ nodeId: "ifBulk", fieldPath: "item.qty", operator: "equals
 const bulkOut = render(qtyIr, { items: [{ sku: "a", qty: 10 }, { sku: "b", qty: "10" }] });
 check("numeric equality inside repeat: only the typed row matches", bulkOut.html.split(">bulk</p>").length === 2);
 
-// Unknown operator (additive enum, same schemaVersion): honest degradation.
+// Unknown operator (additive enum, same schemaVersion): structured error.
 const gtIr = JSON.parse(irJson);
 gtIr.document.children.push({ id: "gtBlock", kind: "conditional", children: [{ id: "gtNote", kind: "text", text: "big" }] });
 gtIr.conditions = [{ nodeId: "gtBlock", fieldPath: "customer.name", operator: "gt", value: "a" }];
 const gtOut = render(gtIr, { customer: { name: "Ada", country: "UK" }, items: [] });
-check("unknown operator warns", gtOut.warnings.some((w) => w.code === "unknownOperator" && w.nodeId === "gtBlock"));
-check("unknown operator renders children once", gtOut.html.includes(">big</p>"));
+check("unknown operator fails", gtOut.ok === false && gtOut.html === "");
+check(
+  "condition.operator error carries the node",
+  gtOut.errors.some((w) => w.code === "condition.operator" && w.nodeId === "gtBlock")
+);
 
 // --- Format + hygiene --------------------------------------------------------
 const badVersion = JSON.parse(irJson);
@@ -122,16 +152,26 @@ check("sample_data matches exporter contract", sample.reportName === "Blank repo
 // --- v2: byte-direct PDF writer ----------------------------------------------
 const toLatin1 = (result) => Buffer.from(result.bytes).toString("latin1");
 const pdf = wasm.render_to_pdf(irJson, JSON.stringify(data), "{}");
+check("render_to_pdf ok", pdf.ok === true);
 const pdfLatin1 = toLatin1(pdf);
 check("render_to_pdf emits a PDF file", pdfLatin1.startsWith("%PDF-1.4") && pdfLatin1.trimEnd().endsWith("%%EOF"));
 check("render_to_pdf A4 mediabox", pdfLatin1.includes("/MediaBox [ 0 0 595.28 841.89 ]"));
 check("render_to_pdf carries text", pdfLatin1.includes("(Invoice)") && pdfLatin1.includes("(Ada)"));
 check("render_to_pdf page counter", pdfLatin1.includes("(1 / "));
 const pdfPartial = wasm.render_to_pdf(irJson, JSON.stringify({ items: [{ sku: "x", qty: 1 }] }), "{}");
+check("render_to_pdf ok with optional values absent", pdfPartial.ok === true);
 const partialWarnings = JSON.parse(pdfPartial.warnings);
-check("render_to_pdf honest degradation",
-  partialWarnings.length === 2 && partialWarnings.every((w) => w.code === "unboundField"));
+check(
+  "render_to_pdf reports value.missing",
+  partialWarnings.length === 2 && partialWarnings.every((w) => w.code === "value.missing")
+);
 check("render_to_pdf never invents data", !toLatin1(pdfPartial).includes("(Customer name)"));
+const pdfFailed = wasm.render_to_pdf(irJson, "{}", "{}");
+check("render_to_pdf fails on a required collection", pdfFailed.ok === false && pdfFailed.bytes.length === 0);
+check(
+  "render_to_pdf errors carry repeat.source",
+  JSON.parse(pdfFailed.errors).some((w) => w.code === "repeat.source")
+);
 const again = wasm.render_to_pdf(irJson, JSON.stringify(data), "{}");
 check("render_to_pdf deterministic", Buffer.compare(Buffer.from(pdf.bytes), Buffer.from(again.bytes)) === 0);
 let rejectedPdf = false;

@@ -81,7 +81,7 @@ const base = () => {
   check("insert Conditional: no condition until fieldPath exists", conditionalNode?.condition === undefined && eq(conditionalNode?.children, []));
 
   const image = applyOp(conditional.ir, { op: "insert", block: "Image", parentId: null, index: null });
-  check("insert Image: no image data (honest placement)", findNode(image.ir, image.createdId)?.image === undefined);
+  check("insert Image: no image data (empty placement)", findNode(image.ir, image.createdId)?.image === undefined);
 
   const barcode = applyOp(image.ir, { op: "insert", block: "Barcode", parentId: null, index: null });
   const barcodeNode = findNode(barcode.ir, barcode.createdId);
@@ -150,6 +150,107 @@ const base = () => {
 
   const textPath = applyOp(ir, { op: "insert", block: "Text", parentId: null, index: null, fieldPath: "customer.name" });
   check("insert: fieldPath only binds field nodes", findNode(textPath.ir, textPath.createdId)?.data === undefined);
+}
+
+// --- DM3: insert a Repeat with its collection in one op -------------------
+{
+  const ir = base();
+  const r = applyOp(ir, {
+    op: "insert",
+    block: "Repeat",
+    parentId: null,
+    index: null,
+    collectionPath: "data.lines",
+    alias: "line",
+  });
+  const node = findNode(r.ir, r.createdId);
+  check(
+    "insert Repeat: collection + alias land in one op",
+    r.ok && node?.repeat?.collectionPath === "data.lines" && node?.repeat?.alias === "line"
+  );
+  const half = applyOp(ir, {
+    op: "insert",
+    block: "Repeat",
+    parentId: null,
+    index: null,
+    collectionPath: "data.lines",
+  });
+  check("insert Repeat: a collection without an alias is refused", !half.ok && half.ir === ir);
+  const aliasOnly = applyOp(ir, {
+    op: "insert",
+    block: "Repeat",
+    parentId: null,
+    index: null,
+    alias: "line",
+  });
+  check("insert Repeat: an alias without a collection is refused", !aliasOnly.ok);
+  const textCollection = applyOp(ir, {
+    op: "insert",
+    block: "Text",
+    parentId: null,
+    index: null,
+    collectionPath: "data.lines",
+    alias: "line",
+  });
+  check(
+    "insert Text: collection props are ignored",
+    textCollection.ok &&
+      findNode(textCollection.ir, textCollection.createdId)?.repeat === undefined
+  );
+  const framed = applyOp(ir, {
+    op: "insert",
+    block: "Repeat",
+    parentId: null,
+    index: null,
+    frame: { x: 5, y: 6, width: 70, height: 20 },
+    collectionPath: "data.lines",
+    alias: "line",
+  });
+  check(
+    "insert Repeat: the positioned frame rides the same op",
+    eq(findNode(framed.ir, framed.createdId)?.frame, { x: 5, y: 6, width: 70, height: 20 })
+  );
+  check(
+    "insert Repeat: the source IR is untouched",
+    ir.document.children.length === 1 && ir.document.children[0].children.length === 2
+  );
+}
+
+// --- DM3: setDataSource upsert --------------------------------------------
+{
+  const ir = base();
+  const model = {
+    version: 1,
+    root: { name: "data", kind: "object", children: [{ name: "id", kind: "number" }] },
+  };
+  const added = applyOp(ir, { op: "setDataSource", id: "orders", kind: "json", model });
+  check(
+    "setDataSource: adds a source",
+    added.ok &&
+      added.ir.dataSources.length === 1 &&
+      added.ir.dataSources[0].model?.root.name === "data"
+  );
+  const updated = applyOp(added.ir, {
+    op: "setDataSource",
+    id: "orders",
+    kind: "csv",
+    description: "Rows",
+  });
+  check(
+    "setDataSource: updates kind/description and keeps the model",
+    updated.ok &&
+      updated.ir.dataSources[0].kind === "csv" &&
+      updated.ir.dataSources[0].description === "Rows" &&
+      !!updated.ir.dataSources[0].model
+  );
+  const cleared = applyOp(updated.ir, { op: "setDataSource", id: "orders", model: null });
+  check(
+    "setDataSource: null removes the model",
+    cleared.ok && cleared.ir.dataSources[0].model === undefined
+  );
+  const blankId = applyOp(ir, { op: "setDataSource", id: "   " });
+  check("setDataSource: an empty id is refused", !blankId.ok && blankId.ir === ir);
+  check("setDataSource: the source IR is untouched", ir.dataSources.length === 0);
 }
 
 // --- locateNode ----------------------------------------------------------
@@ -489,7 +590,7 @@ const base = () => {
   ir.document.children[0].children.push(totalNode);
   ir.totals = [{ id: "t1", kind: "sum", fieldPath: "order.total", scope: "report" }];
   const totalEdit = applyOp(ir, { op: "setProps", id: "total-1", values: { fieldPath: "order.total" } });
-  check("total display: data edits are refused honestly", !totalEdit.ok && /total display/.test(totalEdit.reason));
+  check("total display: data edits are refused", !totalEdit.ok && /total display/.test(totalEdit.reason));
 }
 
 // --- grid authoring (exact micrometre derivation) --------------------------

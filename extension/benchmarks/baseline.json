@@ -1,0 +1,225 @@
+{
+  "$comment": "PR9 performance baseline. Regenerate with `npm run test:perf -- --update` after a justified change and commit the refreshed file in the same change; the CI job runs `--ci` (portable ceilings + invariants) because this machine is not the runner. Method: docs/PERFORMANCE.md.",
+  "schema": 1,
+  "recordedAt": "2026-11-20T04:31:13.813Z",
+  "commit": "fc6ec97",
+  "toolchain": {
+    "node": "v26.13.1",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "wasmPack": "wasm-pack 0.15.0",
+    "esbuild": "0.23.1",
+    "chrome": "Chrome/156.0.8078.47"
+  },
+  "hardware": {
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "logicalCores": 32,
+    "ramGb": 63.6,
+    "platform": "win32",
+    "release": "10.0.26300",
+    "version": "Windows 11 Pro"
+  },
+  "fixtures": {
+    "large": {
+      "generator": "extension/benchmarks/fixtures.mjs",
+      "seed": 6221086,
+      "staticBlocks": 400,
+      "orders": 250,
+      "linesPerOrder": 40,
+      "rows": 10000,
+      "manifestBytes": 63469,
+      "sampleDataBytes": 1020990,
+      "htmlBytes": 2749619,
+      "pdfBytes": 2379474,
+      "pdfPages": 220,
+      "htmlSha256": "2cddde9fae5c859cbb6b05441f4027e75653acc0c60997dc3fd9ca15971fa195",
+      "pdfSha256": "875512e4a299ca54390fcad9c3e0eed76c614c248fd97ac5504b9728b524071b"
+    },
+    "canvas": "samples/blank/report.rpts migrated to v2 by the core wasm"
+  },
+  "method": {
+    "estimator": "min of the batch p95 values (best-of-three); a real regression raises every batch, scheduler noise only inflates one",
+    "batches": 3,
+    "samples": {
+      "hostColdStartMs": 7,
+      "canvasFirstRenderMs": 4,
+      "canvasRechunkP95Ms": 15,
+      "coreIterations": 3
+    },
+    "warmups": {
+      "hostColdStartMs": 1,
+      "canvasFirstRenderMs": 1,
+      "canvasRechunkP95Ms": 3
+    },
+    "rechunkDebounceMs": 150,
+    "notes": [
+      "hostColdStartMs = Node require(dist/extension.js) + activate() with the activation stub; editor process startup is the editor's cost and out of scope",
+      "canvas metrics run the production webview bundle in headless Chromium via Puppeteer, served over localhost (no network)",
+      "runtimePeakRssMb = process.resourceUsage().maxRSS of the dedicated core child (KB on Windows/Linux, bytes on macOS; normalized to MB)"
+    ]
+  },
+  "policy": {
+    "timings": "measured gate p95 <= budget.p95 = round(recorded gate p95 x 1.15) + noiseFloorMs",
+    "memory": "measured peak <= budget.max = ceil(recorded peak x 1.10)"
+  },
+  "metrics": {
+    "hostColdStartMs": {
+      "unit": "ms",
+      "noiseFloorMs": 10,
+      "recorded": {
+        "n": 21,
+        "min": 15.43,
+        "p50": 16.21,
+        "p95": 24.44,
+        "mean": 17.26,
+        "max": 30.34,
+        "gateP95": 17.11
+      },
+      "budget": {
+        "p95": 30
+      }
+    },
+    "canvasFirstRenderMs": {
+      "unit": "ms",
+      "noiseFloorMs": 20,
+      "recorded": {
+        "n": 12,
+        "min": 35.6,
+        "p50": 48.6,
+        "p95": 51.88,
+        "mean": 46.28,
+        "max": 53.2,
+        "gateP95": 50.06
+      },
+      "budget": {
+        "p95": 78
+      }
+    },
+    "canvasRechunkP95Ms": {
+      "unit": "ms",
+      "noiseFloorMs": 20,
+      "recorded": {
+        "n": 45,
+        "min": 193.4,
+        "p50": 198,
+        "p95": 200.28,
+        "mean": 198.74,
+        "max": 217.9,
+        "gateP95": 199.46
+      },
+      "budget": {
+        "p95": 250
+      }
+    },
+    "reportsetOpenMs": {
+      "unit": "ms",
+      "noiseFloorMs": 5,
+      "recorded": {
+        "n": 9,
+        "min": 4.28,
+        "p50": 6,
+        "p95": 110.42,
+        "mean": 24.89,
+        "max": 179.56,
+        "gateP95": 5.86
+      },
+      "budget": {
+        "p95": 12
+      }
+    },
+    "reportsetSaveMs": {
+      "unit": "ms",
+      "noiseFloorMs": 5,
+      "recorded": {
+        "n": 9,
+        "min": 8.46,
+        "p50": 9.57,
+        "p95": 10.47,
+        "mean": 9.51,
+        "max": 10.56,
+        "gateP95": 9.81
+      },
+      "budget": {
+        "p95": 17
+      }
+    },
+    "htmlRenderMs": {
+      "unit": "ms",
+      "noiseFloorMs": 5,
+      "recorded": {
+        "n": 3,
+        "min": 33.42,
+        "p50": 34.21,
+        "p95": 34.86,
+        "mean": 34.19,
+        "max": 34.93,
+        "gateP95": 33.42
+      },
+      "budget": {
+        "p95": 44
+      }
+    },
+    "pdfRenderMs": {
+      "unit": "ms",
+      "noiseFloorMs": 5,
+      "recorded": {
+        "n": 3,
+        "min": 68.06,
+        "p50": 68.91,
+        "p95": 71.54,
+        "mean": 69.6,
+        "max": 71.83,
+        "gateP95": 68.06
+      },
+      "budget": {
+        "p95": 84
+      }
+    },
+    "runtimePeakRssMb": {
+      "unit": "MB",
+      "recorded": {
+        "peak": 118.1,
+        "samples": [
+          117.4,
+          118.1,
+          117.9
+        ]
+      },
+      "budget": {
+        "max": 130
+      }
+    }
+  },
+  "ci": {
+    "runner": "ubuntu-latest (GitHub Actions)",
+    "plan": {
+      "batches": 2,
+      "hostColdStartMs": 5,
+      "canvasFirstRenderMs": 2,
+      "canvasRechunkP95Ms": 8,
+      "coreIterations": 2
+    },
+    "timingMultiplier": 8,
+    "memoryMultiplier": 3,
+    "absoluteCeilings": {
+      "hostColdStartMs": 5000,
+      "canvasFirstRenderMs": 15000,
+      "canvasRechunkP95Ms": 3000,
+      "reportsetOpenMs": 5000,
+      "reportsetSaveMs": 5000,
+      "htmlRenderMs": 10000,
+      "pdfRenderMs": 10000,
+      "runtimePeakRssMb": 2048
+    },
+    "enforces": [
+      "every timing/peak <= max(absolute ceiling, recorded gate x multiplier)",
+      "render_to_html and render_to_pdf are byte-deterministic within the run",
+      "the large fixture renders the recorded PDF page count",
+      "the large fixture still produces a non-empty HTML document"
+    ],
+    "notEnforced": [
+      "the local 1.15 ratchet (the runner is not this machine)",
+      "exact HTML/PDF byte hashes (no cross-platform byte-identity test exists)"
+    ]
+  }
+}

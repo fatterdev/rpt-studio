@@ -12,10 +12,12 @@ import * as vscode from "vscode";
 import { ProjectIR } from "./ir";
 import { CoreFinding } from "./coreWasm";
 import {
+  AddedAsset,
   NormalizeEmbeddedResult,
   NormalizeFilesResult,
   ReportsetFs,
   SAMPLE_DATA_FILENAME,
+  addAssetToReportsetCore,
   canonicalConflictCore,
   embedIrCore,
   externalizeIrCore,
@@ -26,10 +28,13 @@ import {
   promoteFileToContainerCore,
   readSampleDataFile,
   referencedAssetPaths,
+  removeAssetFromReportsetCore,
   saveReportsetCore,
   unpackReportsetCore,
   writeSampleDataFile,
 } from "./reportsetCore";
+import { writeStarterReportsetCore } from "./starterReportset";
+import { BuildAllConfig, findReportsets } from "./buildAll";
 import {
   classifyReportsetPaths,
   PathReportsetCandidate,
@@ -375,4 +380,61 @@ export function embedIr(
   unsupported: string[];
 } {
   return embedIrCore(ir, assets);
+}
+
+/**
+ * Adds an image asset (D020 / WP33): validates, dedupes by content hash and
+ * writes the container companion. The file form must be promoted first; the
+ * sealed form keeps the bytes in memory and repacks on save.
+ */
+export async function addReportsetAsset(
+  ref: ReportsetRef,
+  assets: Record<string, string>,
+  bytes: Uint8Array,
+  originalName: string
+): Promise<AddedAsset> {
+  return addAssetToReportsetCore(vscodeFs, pathRef(ref), assets, bytes, originalName);
+}
+
+/** Removes one image asset from the reportset map (and the container file). */
+export async function removeReportsetAsset(
+  ref: ReportsetRef,
+  assets: Record<string, string>,
+  path: string
+): Promise<Record<string, string>> {
+  return removeAssetFromReportsetCore(vscodeFs, pathRef(ref), assets, path);
+}
+
+/**
+ * The reportsets under the build root (D020 / WP38): the core scanner plus the
+ * `[build] root`/`skip` filters, mapped to the vscode candidate shape.
+ */
+export async function findReportsetCandidates(
+  root: vscode.Uri,
+  config?: BuildAllConfig
+): Promise<ReportsetCandidate[]> {
+  return (await findReportsets(vscodeFs, root.fsPath, config)).map(
+    toReportsetCandidate
+  );
+}
+
+/**
+ * Writes a starter reportset (D020 / WP35): a file form without sample data,
+ * a container form with `sample-data.json` otherwise. The core validates the
+ * IR through the canonical writer before anything is written.
+ */
+export async function writeStarterReportset(
+  root: vscode.Uri,
+  id: string,
+  ir: ProjectIR,
+  sampleData?: unknown
+): Promise<{ ref: ReportsetRef; manifest: vscode.Uri }> {
+  const written = await writeStarterReportsetCore(
+    vscodeFs,
+    root.fsPath,
+    id,
+    ir,
+    sampleData
+  );
+  return { ref: uriRef(written.ref), manifest: uriOf(written.manifestPath) };
 }

@@ -74,18 +74,26 @@ export interface CoreRecomputeGridResult {
   changed: number;
 }
 
-/** One runtime degradation warning (docs/RUNTIME.md). */
-export interface CoreRuntimeWarning {
+/** One structured runtime diagnostic (D018 / CE5, docs/RUNTIME.md). */
+export interface CoreRuntimeDiagnostic {
   code: string;
+  severity: "error" | "warning";
   message: string;
   nodeId?: string;
+  path?: string;
+  fieldPath?: string;
   [key: string]: unknown;
 }
 
+/** Compatibility alias: the warning list uses the same shape. */
+export type CoreRuntimeWarning = CoreRuntimeDiagnostic;
+
 /** The `render_to_html` result (docs/RUNTIME.md). */
 export interface CoreHtmlRender {
+  ok: boolean;
   html: string;
-  warnings: CoreRuntimeWarning[];
+  warnings: CoreRuntimeDiagnostic[];
+  errors: CoreRuntimeDiagnostic[];
 }
 
 interface RptCoreWasm {
@@ -103,8 +111,10 @@ interface RptCoreWasm {
   embed_images(irJson: string, filesJson: string): string;
   render_to_html(irJson: string, dataJson: string, optionsJson: string): string;
   render_to_pdf(irJson: string, dataJson: string, optionsJson: string): {
+    ok: boolean;
     bytes: Uint8Array;
     warnings: string;
+    errors: string;
   };
   sample_data(irJson: string): string;
 }
@@ -189,7 +199,12 @@ export function renderToHtml(
   const parsed = JSON.parse(
     core().render_to_html(irJson, dataJson, optionsJson)
   ) as Partial<CoreHtmlRender>;
-  return { html: parsed.html ?? "", warnings: parsed.warnings ?? [] };
+  return {
+    ok: parsed.ok ?? true,
+    html: parsed.html ?? "",
+    warnings: parsed.warnings ?? [],
+    errors: parsed.errors ?? [],
+  };
 }
 
 /** Renders a document to PDF bytes (the byte-direct v2 writer). */
@@ -197,10 +212,11 @@ export function renderToPdf(
   irJson: string,
   dataJson: string,
   optionsJson: string
-): { bytes: Uint8Array; warnings: CoreRuntimeWarning[] } {
+): { ok: boolean; bytes: Uint8Array; warnings: CoreRuntimeWarning[]; errors: CoreRuntimeWarning[] } {
   const render = core().render_to_pdf(irJson, dataJson, optionsJson);
   const warnings = JSON.parse(render.warnings) as CoreRuntimeWarning[];
-  return { bytes: render.bytes, warnings };
+  const errors = JSON.parse(render.errors) as CoreRuntimeWarning[];
+  return { ok: render.ok, bytes: render.bytes, warnings, errors };
 }
 
 /** The deterministic sample data shared with the exporters (docs/RUNTIME.md). */

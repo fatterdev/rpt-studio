@@ -1,0 +1,92 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "positioned",
+  "meta": {
+    "name": "Periods and conditional styles",
+    "description": "Neutral PR5 fixture: month/quarter group bucketing and a first-match conditional color rule."
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 }
+  },
+  "dataSources": [],
+  "fields": [
+    { "path": "item.date", "type": "date", "label": "Date" },
+    { "path": "item.amount", "type": "number", "label": "Amount" }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "frame": { "x": 0, "y": 0, "width": 190, "height": 277 },
+    "children": [
+      {
+        "id": "rows",
+        "kind": "repeat",
+        "frame": { "x": 0, "y": 0, "width": 190, "height": 8 },
+        "repeat": {
+          "collectionPath": "items",
+          "alias": "item",
+          "groups": [
+            {
+              "id": "byQuarter",
+              "keyPath": "item.date",
+              "period": "quarter",
+              "sortDir": "asc",
+              "header": {
+                "id": "quarterHead",
+                "kind": "section",
+                "frame": { "x": 0, "y": 0, "width": 190, "height": 6 },
+                "children": [
+                  {
+                    "id": "quarterLabel",
+                    "kind": "text",
+                    "text": "Quarter",
+                    "frame": { "x": 0, "y": 0, "width": 190, "height": 5 }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "byMonth",
+              "keyPath": "item.date",
+              "period": "month",
+              "sortDir": "asc",
+              "header": {
+                "id": "monthHead",
+                "kind": "section",
+                "frame": { "x": 0, "y": 0, "width": 190, "height": 6 },
+                "children": [
+                  {
+                    "id": "monthLabel",
+                    "kind": "text",
+                    "text": "Month",
+                    "frame": { "x": 0, "y": 0, "width": 190, "height": 5 }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "children": [
+          {
+            "id": "amount",
+            "kind": "field",
+            "frame": { "x": 0, "y": 0, "width": 40, "height": 6 },
+            "data": { "fieldPath": "item.amount" },
+            "styleWhen": [
+              {
+                "condition": { "lang": "rhai", "source": "field(\"item.amount\") > 10" },
+                "style": { "background": "#ff0000" }
+              },
+              {
+                "condition": { "lang": "rhai", "source": "true" },
+                "style": { "background": "#00ff00" }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

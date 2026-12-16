@@ -1,7 +1,7 @@
 //! rpt-studio Project IR — serde types mirroring `docs/ir-schema.json`.
 //!
 //! `schemaVersion "0"` = flow layout; `"1"` = positioned layout (`document.layout
-//! = "positioned"`, a `frame` on every node — docs/FORMAT.md).
+//! = "positioned"`, a `frame` on every node — docs/FORMAT.md, EXECUTIVE-PLAN §3.1).
 //!
 //! The v2 core model (`schemaVersion "2"`, D015) lives in [`v2`]: the semantic
 //! node model, the in-memory v0/v1 migration, structured validation, the
@@ -12,8 +12,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 pub mod container;
+pub mod diagnostic;
+pub mod format;
+pub mod redact;
 pub mod units;
 pub mod v2;
+pub mod xml;
+
+pub use diagnostic::{Diagnostic, DiagnosticSeverity, codes as diagnostic_codes};
 
 /// Base64 (RFC 4648, standard alphabet with padding) for the `assets[]`
 /// registry (D014 / WP9, docs/FORMAT.md §Images): importers encode, consumers
@@ -123,7 +129,7 @@ impl Layout {
 }
 
 // ---------------------------------------------------------------------------
-// Node style: a closed struct, not a free map.
+// Node style (WP6, EXECUTIVE-PLAN §3.5): a closed struct, not a free map.
 // A source attribute with no field here is an `Open` ledger row at import
 // time; an unknown key in a file is a hard read error — nothing ever looks
 // saved while being ignored (`loss.style.map` is closed). Frames never
@@ -257,6 +263,23 @@ pub struct NodeStyle {
     pub break_after: Option<BreakMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_with_next: Option<bool>,
+    /// Grow-to-fit height (PR3, docs/FORMAT.md §Layout behavior tokens): the
+    /// positioned runtime measures the node's content and grows the frame
+    /// downward; the following body siblings/rows shift. Positioned-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_grow: Option<bool>,
+    /// Rotated text in degrees counter-clockwise: the closed set
+    /// `0 | 90 | 180 | 270`. Positioned-only; text/field leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_rotation: Option<u16>,
+    /// Drop-shadow preset behind the node box (positioned-only, PR3): offset
+    /// 1.5 mm right/down, no blur, 35% black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_shadow: Option<bool>,
+    /// Corner radius in mm (positioned-only, PR3): a square radius, clamped by
+    /// the box half-extents at paint time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radius: Option<f64>,
 }
 
 impl NodeStyle {
@@ -268,10 +291,103 @@ impl NodeStyle {
 
     /// `None` when empty — the canonical attach shape for importers/designers.
     pub fn into_option(self) -> Option<Self> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self)
+        if self.is_empty() { None } else { Some(self) }
+    }
+
+    /// The grow-to-fit intent (PR3): `true` only when explicitly set.
+    pub fn can_grow(&self) -> bool {
+        self.can_grow == Some(true)
+    }
+
+    /// The effective text rotation (PR3): the closed set, 0 when absent.
+    pub fn text_rotation_deg(&self) -> u16 {
+        self.text_rotation.unwrap_or(0)
+    }
+
+    /// The drop-shadow preset (PR3): `true` only when explicitly set.
+    pub fn drop_shadow(&self) -> bool {
+        self.drop_shadow == Some(true)
+    }
+
+    /// The corner radius in mm (PR3): 0 when absent.
+    pub fn corner_radius_mm(&self) -> f64 {
+        self.corner_radius.unwrap_or(0.0)
+    }
+
+    /// Overlays `patch` on top of this style (PR5, docs/FORMAT.md
+    /// §Conditional styles): every property the patch declares wins, every
+    /// absent one keeps the base declaration. Border sides merge field by
+    /// field (a rule that only sets the border color keeps the base width and
+    /// line style).
+    pub fn overlay(&mut self, patch: &NodeStyle) {
+        macro_rules! take {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    if patch.$field.is_some() {
+                        self.$field = patch.$field.clone();
+                    }
+                )*
+            };
+        }
+        take!(
+            font_family,
+            font_size,
+            bold,
+            italic,
+            underline,
+            strike,
+            text_transform,
+            color,
+            background,
+            h_align,
+            v_align,
+            letter_spacing,
+            line_height,
+            break_before,
+            break_after,
+            keep_with_next,
+            can_grow,
+            text_rotation,
+            drop_shadow,
+            corner_radius,
+        );
+        if let Some(padding) = &patch.padding {
+            let base = self.padding.get_or_insert_with(StylePadding::default);
+            if padding.top.is_some() {
+                base.top = padding.top;
+            }
+            if padding.right.is_some() {
+                base.right = padding.right;
+            }
+            if padding.bottom.is_some() {
+                base.bottom = padding.bottom;
+            }
+            if padding.left.is_some() {
+                base.left = padding.left;
+            }
+        }
+        for (base, patch) in [
+            (&mut self.border_top, &patch.border_top),
+            (&mut self.border_right, &patch.border_right),
+            (&mut self.border_bottom, &patch.border_bottom),
+            (&mut self.border_left, &patch.border_left),
+        ] {
+            if let Some(patch) = patch {
+                match base {
+                    Some(side) => {
+                        if patch.style.is_some() {
+                            side.style = patch.style;
+                        }
+                        if patch.color.is_some() {
+                            side.color = patch.color.clone();
+                        }
+                        if patch.width.is_some() {
+                            side.width = patch.width;
+                        }
+                    }
+                    None => *base = Some(patch.clone()),
+                }
+            }
         }
     }
 }
@@ -315,6 +431,12 @@ fn node_style_from_map(
             "lineHeight" => style.line_height = Some(style_ratio(key, value)?),
             "breakBefore" => style.break_before = Some(style_break_mode(key, value)?),
             "breakAfter" => style.break_after = Some(style_break_mode(key, value)?),
+            // PR3 layout behavior tokens (docs/FORMAT.md §Layout behavior
+            // tokens): closed values, never a free angle/radius.
+            "canGrow" => style.can_grow = Some(style_bool(key, value)?),
+            "textRotation" => style.text_rotation = Some(style_rotation(value)?),
+            "dropShadow" => style.drop_shadow = Some(style_bool(key, value)?),
+            "cornerRadius" => style.corner_radius = Some(style_radius(key, value)?),
             // Pre-WP6 map keys written by the old importers (docs/FORMAT.md).
             "fontWeight" => style.bold = legacy_font_weight(value),
             "fontStyle" => style.italic = legacy_font_style(value),
@@ -332,7 +454,7 @@ fn node_style_from_map(
             "margin" | "marginTop" | "marginRight" | "marginBottom" | "marginLeft" | "width"
             | "display" => {
                 return Err(format!(
-                    "styleHints key {key:?} is a retired sink: \
+                    "styleHints key {key:?} is a retired sink (EXECUTIVE-PLAN §4): \
                      placement lives on `frame`, visibility on conditions — it is \
                      not a style attribute"
                 ));
@@ -343,7 +465,8 @@ fn node_style_from_map(
                      fontFamily, fontSize, bold, italic, underline, strike, \
                      textTransform, color, background, borderTop/Right/Bottom/Left, \
                      padding, hAlign, vAlign, letterSpacing, lineHeight, \
-                     breakBefore, breakAfter, keepWithNext"
+                     breakBefore, breakAfter, keepWithNext, canGrow, textRotation, \
+                     dropShadow, cornerRadius"
                 ));
             }
         }
@@ -484,6 +607,42 @@ fn style_break_mode(key: &str, value: &serde_json::Value) -> Result<BreakMode, S
         "avoid" => Ok(BreakMode::Avoid),
         other => Err(format!(
             "styleHints key {key:?}: unknown break mode {other:?} (\"auto\" stays absent)"
+        )),
+    }
+}
+
+/// The closed text-rotation set (PR3): 0/90/180/270 degrees counter-clockwise.
+fn style_rotation(value: &serde_json::Value) -> Result<u16, String> {
+    let angle = match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    match angle {
+        Some(angle @ (0 | 90 | 180 | 270)) => Ok(angle as u16),
+        Some(other) => Err(format!(
+            "styleHints textRotation: {other} is outside the closed set 0|90|180|270"
+        )),
+        None => Err(
+            "styleHints textRotation expects an integer degree value from 0|90|180|270".to_string(),
+        ),
+    }
+}
+
+/// A corner radius in mm: finite and non-negative.
+fn style_radius(key: &str, value: &serde_json::Value) -> Result<f64, String> {
+    let radius = match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match radius {
+        Some(radius) if radius.is_finite() && radius >= 0.0 => Ok(radius),
+        Some(other) => Err(format!(
+            "styleHints key {key:?}: corner radius {other} must be a non-negative length in mm"
+        )),
+        None => Err(format!(
+            "styleHints key {key:?} expects a non-negative length in mm"
         )),
     }
 }
@@ -686,6 +845,7 @@ pub enum IrError {
     RunsOutsideTextNode(String),
     TextRunsMixed(String),
     EmptyRunText(String),
+    InvalidRun(String, String),
     InvalidRunStyle(String),
     AssetRefOutsideImage(String),
     EmptyImageAssetRef(String),
@@ -723,6 +883,7 @@ pub enum IrError {
     ChartEmptySeriesPath(String),
     ChartInvalidAgg(String),
     ChartPieMultipleSeries(String),
+    ChartEmptyWithShape(String),
 }
 
 impl fmt::Display for IrError {
@@ -906,7 +1067,10 @@ impl fmt::Display for IrError {
                 "visibility expression language {lang:?} is not supported (this producer writes \"rhai\" only)"
             ),
             IrError::EmptyVisibilityScript(id) => {
-                write!(f, "visibility for node {id:?} carries an empty script (drop the key or carry the lowered source)")
+                write!(
+                    f,
+                    "visibility for node {id:?} carries an empty script (drop the key or carry the lowered source)"
+                )
             }
             IrError::DuplicateVisibilityNode(id) => {
                 write!(f, "node {id:?} carries more than one visibility entry")
@@ -922,7 +1086,10 @@ impl fmt::Display for IrError {
                 write!(f, "group id {id:?} is used more than once in its repeat")
             }
             IrError::EmptyGroupKeyPath(id) => {
-                write!(f, "group {id:?} has an empty keyPath (drop the group instead)")
+                write!(
+                    f,
+                    "group {id:?} has an empty keyPath (drop the group instead)"
+                )
             }
             IrError::GroupBandNotSection(id) => write!(
                 f,
@@ -934,10 +1101,13 @@ impl fmt::Display for IrError {
             ),
             IrError::InvalidRepeatFilterLang(lang) => write!(
                 f,
-                "repeat filter carries lang {lang:?} (this producer writes \"rhai\" only — readers degrade honestly on other values)"
+                "repeat filter carries lang {lang:?} (this producer writes \"rhai\" only - readers apply the documented fallback for other values)"
             ),
             IrError::EmptyRepeatFilterScript(id) => {
-                write!(f, "repeat {id:?} carries an empty filter script (drop the key or carry the lowered source)")
+                write!(
+                    f,
+                    "repeat {id:?} carries an empty filter script (drop the key or carry the lowered source)"
+                )
             }
             IrError::RunsOutsideTextNode(id) => write!(
                 f,
@@ -951,16 +1121,21 @@ impl fmt::Display for IrError {
                 f,
                 "text node {id:?} carries a run with empty text (drop the run; a line break is the \"\\n\" run)"
             ),
+            IrError::InvalidRun(id, reason) => {
+                write!(f, "text node {id:?} carries an invalid run: {reason}")
+            }
             IrError::InvalidRunStyle(key) => write!(
                 f,
-                "run style key {key:?} is outside the closed run grammar (fontFamily, fontSize, bold, italic, underline, color — docs/FORMAT.md §Runs)"
+                "run style key {key:?} is outside the closed run grammar (fontFamily, fontSize, bold, italic, underline, strike, color, letterSpacing — docs/FORMAT.md §Runs)"
             ),
-            IrError::AssetRefOutsideImage(id) => write!(
-                f,
-                "node {id:?} carries an assetId but is not an image node"
-            ),
+            IrError::AssetRefOutsideImage(id) => {
+                write!(f, "node {id:?} carries an assetId but is not an image node")
+            }
             IrError::EmptyImageAssetRef(id) => {
-                write!(f, "image node {id:?} carries an empty assetId (drop the key)")
+                write!(
+                    f,
+                    "image node {id:?} carries an empty assetId (drop the key)"
+                )
             }
             IrError::UnknownAssetRef(id, asset) => write!(
                 f,
@@ -976,10 +1151,9 @@ impl fmt::Display for IrError {
                 f,
                 "asset media type {media:?} is not an image type (mediaType must start with \"image/\"; anything else stays an Open ledger row)"
             ),
-            IrError::InvalidAssetData(id) => write!(
-                f,
-                "asset {id:?} carries empty or non-decodable base64 data"
-            ),
+            IrError::InvalidAssetData(id) => {
+                write!(f, "asset {id:?} carries empty or non-decodable base64 data")
+            }
             IrError::TableOnNonTableNode(id) => write!(
                 f,
                 "node {id:?} carries a `table` definition but is not a table node"
@@ -1001,10 +1175,9 @@ impl fmt::Display for IrError {
                 f,
                 "table node {id:?} has a row with no cells (drop the row instead)"
             ),
-            IrError::InvalidColSpan(id) => write!(
-                f,
-                "table node {id:?} has a cell with colSpan < 1"
-            ),
+            IrError::InvalidColSpan(id) => {
+                write!(f, "table node {id:?} has a cell with colSpan < 1")
+            }
             IrError::InvalidRowSpan(id) => {
                 write!(f, "table node {id:?} has a cell with rowSpan < 1")
             }
@@ -1054,7 +1227,10 @@ impl fmt::Display for IrError {
                 write!(f, "chart node {id:?} carries an empty categoryPath")
             }
             IrError::ChartWithoutSeries(id) => {
-                write!(f, "chart node {id:?} carries no series (at least one value series is required)")
+                write!(
+                    f,
+                    "chart node {id:?} carries no series (at least one value series is required)"
+                )
             }
             IrError::ChartEmptySeriesPath(id) => {
                 write!(f, "chart node {id:?} carries a series with an empty path")
@@ -1066,6 +1242,10 @@ impl fmt::Display for IrError {
             IrError::ChartPieMultipleSeries(id) => write!(
                 f,
                 "chart node {id:?} is a pie with more than one series (a pie renders one ring; the producer never drops series silently)"
+            ),
+            IrError::ChartEmptyWithShape(id) => write!(
+                f,
+                "chart node {id:?} claims an empty chart but carries a category path or series"
             ),
         }
     }
@@ -1216,10 +1396,10 @@ impl ProjectIr {
             }
             check_no_frames(&self.document)?;
         }
-        if let Some(columns) = self.page_setup.columns {
-            if columns == 0 {
-                return Err(IrError::InvalidColumns(columns));
-            }
+        if let Some(columns) = self.page_setup.columns
+            && columns == 0
+        {
+            return Err(IrError::InvalidColumns(columns));
         }
         self.document.validate()?;
         // Group-band subtrees (WP8) are full node storage: the per-node shape
@@ -1245,10 +1425,10 @@ impl ProjectIr {
             if binding.expr.is_some() && !binding.field_path.trim().is_empty() {
                 return Err(IrError::BindingExprWithPath(binding.node_id.to_string()));
             }
-            if let Some(expr) = &binding.expr {
-                if expr.lang != "rhai" {
-                    return Err(IrError::InvalidExprLang(expr.lang.clone()));
-                }
+            if let Some(expr) = &binding.expr
+                && expr.lang != "rhai"
+            {
+                return Err(IrError::InvalidExprLang(expr.lang.clone()));
             }
             match self.find_node_anywhere(binding.node_id.as_str()) {
                 None => return Err(IrError::UnknownBindingNode(binding.node_id.to_string())),
@@ -1300,17 +1480,15 @@ impl ProjectIr {
                 if group.key_path.trim().is_empty() {
                     return Err(IrError::EmptyGroupKeyPath(group.id.clone()));
                 }
-                for band in [&group.header, &group.footer] {
-                    if let Some(node) = band {
-                        if node.kind != NodeKind::Section {
-                            return Err(IrError::GroupBandNotSection(group.id.clone()));
-                        }
+                for node in [&group.header, &group.footer].into_iter().flatten() {
+                    if node.kind != NodeKind::Section {
+                        return Err(IrError::GroupBandNotSection(group.id.clone()));
                     }
                 }
             }
             // Row filter (WP11, docs/FORMAT.md §Filters): a lowered script is
             // rhai and non-empty; the absent key renders the full collection
-            // (an unlowered selection stays an honest ledger row, never a
+            // (an unlowered selection stays an `Open` ledger row, never a
             // silent marker).
             if let Some(filter) = &repeat.filter {
                 if filter.lang != "rhai" {
@@ -1347,17 +1525,17 @@ impl ProjectIr {
                 }
                 _ => {}
             }
-            if let Some(value) = &condition.value {
-                if !matches!(
+            if let Some(value) = &condition.value
+                && !matches!(
                     value,
                     serde_json::Value::String(_)
                         | serde_json::Value::Number(_)
                         | serde_json::Value::Bool(_)
-                ) {
-                    return Err(IrError::ConditionValueNotScalar(
-                        condition.node_id.to_string(),
-                    ));
-                }
+                )
+            {
+                return Err(IrError::ConditionValueNotScalar(
+                    condition.node_id.to_string(),
+                ));
             }
         }
         // Visibility guards (WP7, docs/FORMAT.md §Visibility): the guard
@@ -1371,13 +1549,13 @@ impl ProjectIr {
                     visibility.node_id.to_string(),
                 ));
             }
-            match self.find_node_anywhere(visibility.node_id.as_str()) {
-                None => {
-                    return Err(IrError::UnknownVisibilityNode(
-                        visibility.node_id.to_string(),
-                    ))
-                }
-                Some(_) => {}
+            if self
+                .find_node_anywhere(visibility.node_id.as_str())
+                .is_none()
+            {
+                return Err(IrError::UnknownVisibilityNode(
+                    visibility.node_id.to_string(),
+                ));
             }
             if let Some(expr) = &visibility.expr {
                 if expr.lang != "rhai" {
@@ -1416,10 +1594,10 @@ impl ProjectIr {
             }
         }
         fn walk_image_refs(node: &Node, out: &mut Vec<(String, String)>) {
-            if node.kind == NodeKind::Image {
-                if let Some(asset) = &node.asset_id {
-                    out.push((node.id.to_string(), asset.clone()));
-                }
+            if node.kind == NodeKind::Image
+                && let Some(asset) = &node.asset_id
+            {
+                out.push((node.id.to_string(), asset.clone()));
             }
             for child in node.child_subtrees() {
                 walk_image_refs(child, out);
@@ -1451,20 +1629,20 @@ impl ProjectIr {
             if let Some(format) = &field.format {
                 check_format_pattern(format.kind, &format.pattern)?;
             }
-            if let Some(prompt) = &field.prompt {
-                if prompt.trim().is_empty() {
-                    return Err(IrError::InvalidFieldPrompt(prompt.clone()));
-                }
+            if let Some(prompt) = &field.prompt
+                && prompt.trim().is_empty()
+            {
+                return Err(IrError::InvalidFieldPrompt(prompt.clone()));
             }
-            if let Some(default) = &field.default {
-                if !matches!(
+            if let Some(default) = &field.default
+                && !matches!(
                     default,
                     serde_json::Value::String(_)
                         | serde_json::Value::Number(_)
                         | serde_json::Value::Bool(_)
-                ) {
-                    return Err(IrError::InvalidFieldDefault(field.path.clone()));
-                }
+                )
+            {
+                return Err(IrError::InvalidFieldDefault(field.path.clone()));
             }
         }
         let mut occurrences = std::collections::HashSet::new();
@@ -1509,7 +1687,7 @@ impl ProjectIr {
                 return Err(IrError::DuplicateTotalId(total.id.clone()));
             }
             // The fixed kind list of WP4: a field-aggregating kind needs a
-            // fieldPath; count/rowNumber (and unknown kinds — honest
+            // fieldPath; count/rowNumber (and unknown kinds - documented fallback
             // degradation) may carry an empty one.
             if total.field_path.trim().is_empty()
                 && matches!(
@@ -1770,7 +1948,7 @@ impl fmt::Display for Mm {
 
 /// Signed millimetres: frame origin offsets (`frame.x`/`frame.y`) may be
 /// negative — overlap and out-of-band art are coordinates, not losses
-/// Extent lengths use [`Mm`] (≥ 0).
+/// (EXECUTIVE-PLAN §3.1). Extent lengths use [`Mm`] (≥ 0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MmSigned(serde_json::Number);
 
@@ -1918,7 +2096,7 @@ pub struct Field {
     pub kind: FieldType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Display format: `{ kind, pattern }` over the
+    /// Display format (WP6, EXECUTIVE-PLAN §3.5): `{ kind, pattern }` over the
     /// closed token grammar (`check_format_pattern`). Importers attach only
     /// patterns they translate exactly; an unknown source token stays `Open`
     /// in the ledger and the raw value renders (docs/FORMAT.md §Formatting).
@@ -1945,7 +2123,7 @@ pub enum FieldType {
     Boolean,
 }
 
-/// The value class a format applies to (number, date,
+/// The value class a format applies to (EXECUTIVE-PLAN §3.5: number, date,
 /// boolean — strings have no formatting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1955,16 +2133,42 @@ pub enum FormatKind {
     Boolean,
 }
 
-/// Display format of a field value: `field.format = { kind, pattern }`.
+/// Display format of a field value: `field.format = { kind, pattern, … }`.
 /// `pattern` is a token string over the closed grammar of
 /// [`check_format_pattern`]; the runtime and the designer render it, the
 /// exporters emit an engine call (`{{rs-format "nodeId"}}` /
 /// `@Model.Formats["nodeId"]` / `{{ formats["nodeId"] }}`).
+///
+/// The two presentation flags are the smallest closed extension for the
+/// Crystal `NumericFieldFormat` display intents (PR4): `suppressIfZero` renders
+/// the empty string for a zero magnitude, `reverseSign` flips the displayed
+/// sign (a positive value renders as negative and vice versa; zero stays
+/// zero). Both default to `false` and are omitted from JSON when off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldFormat {
     pub kind: FormatKind,
     pub pattern: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suppress_if_zero: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse_sign: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl FieldFormat {
+    /// A format without presentation flags (the v1-compatible shape).
+    pub fn new(kind: FormatKind, pattern: impl Into<String>) -> Self {
+        Self {
+            kind,
+            pattern: pattern.into(),
+            suppress_if_zero: false,
+            reverse_sign: false,
+        }
+    }
 }
 
 impl Field {
@@ -1984,11 +2188,18 @@ impl Field {
 
 /// Number token grammar: optional single-quoted literal prefix/suffix, then a
 /// numeric core `[#]*([,][#]{3})*0([.][0]+)?[%]?` — grouping via `,`,
-/// decimals as fixed `0`s, optional percent. Examples: `0`, `#,##0`,
-/// `0.00`, `#,##0.00`, `'$'#,##0.00`, `#,##0.0%`.
-/// Date token grammar: elements `yyyy|yy|MMMM|MMM|MM|M|dd|d|HH|hh|mm|m|ss|s|a`
-/// joined by separator characters (anything outside the element letters), at
-/// least one date element. Examples: `yyyy-MM-dd`, `dd/MM/yyyy HH:mm`.
+/// decimals as fixed `0`s, optional percent. An optional `;`-separated
+/// negative section renders the magnitude; a `(…)` negative section is
+/// bracketed (PR4). Examples: `0`, `#,##0`, `0.00`, `#,##0.00`,
+/// `'$'#,##0.00`, `#,##0.0%`, `#,##0.00;(#,##0.00)`. The separators are
+/// self-describing: the later of `.`/`,` is decimal when both appear, and a
+/// lone separator followed only by `0`s is decimal, so the locale variant
+/// `#.##0,00` carries the same meaning and renders with its own symbols.
+/// Date token grammar: elements
+/// `yyyy|yy|MMMM|MMM|MM|M|dddd|ddd|dd|d|HH|hh|mm|m|ss|s|a` joined by
+/// separator characters (anything outside the element letters), at least one
+/// date/time element. `dddd`/`ddd` are the full/abbreviated English weekday.
+/// Examples: `yyyy-MM-dd`, `dddd dd/MM/yyyy HH:mm`.
 /// Boolean tokens: `trueFalse | yesNo | onOff | oneZero | tF | yN`.
 pub fn check_format_pattern(kind: FormatKind, pattern: &str) -> Result<(), IrError> {
     let err = || IrError::InvalidFieldFormat(pattern.to_string());
@@ -2004,48 +2215,83 @@ pub fn check_format_pattern(kind: FormatKind, pattern: &str) -> Result<(), IrErr
             }
         }
         FormatKind::Number => {
-            let core = quoted_core(pattern).ok_or_else(err)?;
-            let digits = core.strip_suffix('%').unwrap_or(core);
-            let (int_part, decimals) = match digits.split_once('.') {
-                Some((i, d)) => (i, d),
-                None => (digits, ""),
+            // PR4: `positive;negative` sections. The negative section renders
+            // the magnitude; `(…)` around it is the bracketed presentation.
+            let check_section = |section: &str| -> Result<(), IrError> {
+                let core = quoted_core(section).ok_or_else(err)?;
+                let digits = core.strip_suffix('%').unwrap_or(core);
+                let (int_part, decimals, _decimal_sep, grouping_sep) =
+                    split_number_core(digits).ok_or_else(err)?;
+                if !decimals.is_empty() && !decimals.chars().all(|c| c == '0') {
+                    return Err(err());
+                }
+                // Grouping grammar: every group is `[#]`, the last group carries
+                // the mandatory `0` digit (`#,##0`, `#,###,##0`, `0`, `##0`).
+                let groups: Vec<&str> = match grouping_sep {
+                    Some(separator) => int_part.split(separator).collect(),
+                    None => vec![int_part],
+                };
+                let (last, head) = groups.split_last().ok_or_else(err)?;
+                let last_ok =
+                    last.ends_with('0') && last[..last.len() - 1].chars().all(|c| c == '#');
+                let head_ok = head
+                    .iter()
+                    .all(|g| (1..=3).contains(&g.len()) && g.chars().all(|c| c == '#'));
+                if !last_ok || !head_ok {
+                    return Err(err());
+                }
+                Ok(())
             };
-            if decimals.is_empty() && digits.contains('.') {
-                return Err(err());
-            }
-            // Grouping grammar: every group is `[#]`, the last group carries
-            // the mandatory `0` digit (`#,##0`, `#,###,##0`, `0`, `##0`).
-            let groups: Vec<&str> = int_part.split(',').collect();
-            let (last, head) = groups.split_last().ok_or_else(err)?;
-            let last_ok = last.ends_with('0') && last[..last.len() - 1].chars().all(|c| c == '#');
-            let head_ok = head
-                .iter()
-                .all(|g| (1..=3).contains(&g.len()) && g.chars().all(|c| c == '#'));
-            if !last_ok || !head_ok {
-                return Err(err());
-            }
-            if !decimals.is_empty() && !decimals.chars().all(|c| c == '0') {
-                return Err(err());
+            let (positive, negative) = crate::format::split_number_sections(pattern);
+            check_section(&positive)?;
+            if let Some(negative) = negative {
+                if negative.is_empty() {
+                    return Err(err());
+                }
+                let inner = if negative.starts_with('(') && negative.ends_with(')') {
+                    &negative[1..negative.len() - 1]
+                } else {
+                    &negative
+                };
+                if inner.is_empty() {
+                    return Err(err());
+                }
+                check_section(inner)?;
             }
             Ok(())
         }
         FormatKind::Date => {
-            const ELEMENTS: [&str; 15] = [
-                "yyyy", "yy", "MMMM", "MMM", "MM", "M", "dd", "d", "HH", "hh", "mm", "m", "ss",
-                "s", "a",
-            ];
             let bytes: Vec<char> = pattern.chars().collect();
             let mut i = 0usize;
             let mut date_elements = 0usize;
             while i < bytes.len() {
                 let rest: String = bytes[i..].iter().collect();
-                let Some(element) = ELEMENTS.iter().find(|e| rest.starts_with(**e)) else {
+                let Some(element) = crate::format::DATE_ELEMENTS
+                    .iter()
+                    .find(|e| rest.starts_with(**e))
+                else {
                     return Err(err());
                 };
                 let element: &str = element;
                 if matches!(
                     element,
-                    "yyyy" | "yy" | "MMMM" | "MMM" | "MM" | "M" | "dd" | "d"
+                    "yyyy"
+                        | "yy"
+                        | "MMMM"
+                        | "MMM"
+                        | "MM"
+                        | "M"
+                        | "dddd"
+                        | "ddd"
+                        | "dd"
+                        | "d"
+                        | "HH"
+                        | "hh"
+                        | "mm"
+                        | "m"
+                        | "ss"
+                        | "s"
+                        | "a"
                 ) {
                     date_elements += 1;
                 }
@@ -2053,7 +2299,10 @@ pub fn check_format_pattern(kind: FormatKind, pattern: &str) -> Result<(), IrErr
                 // Separator run: any characters that cannot start an element.
                 while i < bytes.len() {
                     let r: String = bytes[i..].iter().collect();
-                    if ELEMENTS.iter().any(|e| r.starts_with(&**e)) {
+                    if crate::format::DATE_ELEMENTS
+                        .iter()
+                        .any(|e| r.starts_with(&**e))
+                    {
                         break;
                     }
                     if bytes[i].is_ascii_alphabetic() {
@@ -2068,6 +2317,41 @@ pub fn check_format_pattern(kind: FormatKind, pattern: &str) -> Result<(), IrErr
             Ok(())
         }
     }
+}
+
+/// Splits a number pattern core (literals and `%` already removed) into its
+/// integer part, decimal part and separators. The later of `.`/`,` is the
+/// decimal separator when both appear; with one separator, an all-`0` tail
+/// marks it as decimal, anything else marks it as grouping. The returned
+/// decimal separator is meaningful only when the decimal part is non-empty.
+pub fn split_number_core(core: &str) -> Option<(&str, &str, char, Option<char>)> {
+    let dot = core.rfind('.');
+    let comma = core.rfind(',');
+    let (index, decimal_sep, grouping_sep) = match (dot, comma) {
+        (Some(dot), Some(comma)) if dot > comma => (dot, '.', Some(',')),
+        (Some(_), Some(comma)) => (comma, ',', Some('.')),
+        (Some(dot), None) => {
+            if !core[dot + 1..].is_empty() && core[dot + 1..].chars().all(|c| c == '0') {
+                (dot, '.', None)
+            } else {
+                return Some((core, "", '.', Some('.')));
+            }
+        }
+        (None, Some(comma)) => {
+            if !core[comma + 1..].is_empty() && core[comma + 1..].chars().all(|c| c == '0') {
+                (comma, ',', None)
+            } else {
+                return Some((core, "", ',', Some(',')));
+            }
+        }
+        (None, None) => return Some((core, "", '.', None)),
+    };
+    Some((
+        &core[..index],
+        &core[index + 1..],
+        decimal_sep,
+        grouping_sep,
+    ))
 }
 
 /// Strips an optional single-quoted literal prefix/suffix from a number
@@ -2125,7 +2409,7 @@ pub struct Node {
     pub runs: Option<Vec<TextRun>>,
     /// Image asset reference (D014 / WP9, docs/FORMAT.md §Images): the
     /// `assets[]` entry this image node renders. Absent = a placement without
-    /// data (honest empty box + runtime warning).
+    /// data (empty box + runtime warning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<String>,
     /// Table definition (D014 / WP9, docs/FORMAT.md §Tables): columns, rows and
@@ -2157,7 +2441,7 @@ pub struct Node {
     pub chart: Option<ChartDef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Node>>,
-    /// Closed style struct. Never a free map:
+    /// Closed style struct (WP6, EXECUTIVE-PLAN §3.5). Never a free map:
     /// unknown keys fail the read, out-of-struct source attributes are `Open`
     /// ledger rows at import time.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2368,6 +2652,8 @@ impl Node {
                 grid: false,
                 suppress_empty_rows: false,
                 suppress_empty_columns: false,
+                row_keys: Vec::new(),
+                col_keys: Vec::new(),
             }),
             chart: None,
             children: None,
@@ -2401,6 +2687,7 @@ impl Node {
                 kind,
                 category_path: category_path.into(),
                 series,
+                empty: false,
             }),
             children: None,
             style_hints: None,
@@ -2537,17 +2824,22 @@ impl Node {
                         return Err(IrError::TextRunsMixed(self.id.to_string()));
                     }
                     for run in runs {
-                        if run.text.is_empty() {
+                        // The historical error keeps its identity: a literal
+                        // run with no text and no binding is the empty-run case.
+                        if !run.is_break() && !run.is_dynamic() && run.text.is_empty() {
                             return Err(IrError::EmptyRunText(self.id.to_string()));
+                        }
+                        if let Err(reason) = run.validate() {
+                            return Err(IrError::InvalidRun(self.id.to_string(), reason));
                         }
                     }
                 }
             }
             NodeKind::Image => {
-                if let Some(asset) = &self.asset_id {
-                    if asset.trim().is_empty() {
-                        return Err(IrError::EmptyImageAssetRef(self.id.to_string()));
-                    }
+                if let Some(asset) = &self.asset_id
+                    && asset.trim().is_empty()
+                {
+                    return Err(IrError::EmptyImageAssetRef(self.id.to_string()));
                 }
             }
             NodeKind::Table => {
@@ -2591,26 +2883,36 @@ impl Node {
                 let Some(def) = &self.chart else {
                     return Err(IrError::ChartNodeWithoutDef(self.id.to_string()));
                 };
-                if def.category_path.trim().is_empty() {
-                    return Err(IrError::ChartEmptyCategoryPath(self.id.to_string()));
-                }
-                if def.series.is_empty() {
-                    return Err(IrError::ChartWithoutSeries(self.id.to_string()));
-                }
-                for series in &def.series {
-                    if series.path.trim().is_empty() {
-                        return Err(IrError::ChartEmptySeriesPath(self.id.to_string()));
+                if def.empty {
+                    // D018 / CE6: the explicit empty chart - the source
+                    // declared a placement with no definition. The renderer
+                    // draws the bare axes and warns `chart.empty`; a def that
+                    // claims `empty` while carrying a shape is a producer lie.
+                    if !def.category_path.trim().is_empty() || !def.series.is_empty() {
+                        return Err(IrError::ChartEmptyWithShape(self.id.to_string()));
                     }
-                    // A point aggregates the series values per category:
-                    // running/row-number kinds never finalize one — rejected.
-                    if !series.agg.is_final() {
-                        return Err(IrError::ChartInvalidAgg(self.id.to_string()));
+                } else {
+                    if def.category_path.trim().is_empty() {
+                        return Err(IrError::ChartEmptyCategoryPath(self.id.to_string()));
                     }
-                }
-                // A pie renders one ring: the closed shape carries exactly one
-                // series, so a multi-series pie never drops a series silently.
-                if def.kind == ChartKind::Pie && def.series.len() != 1 {
-                    return Err(IrError::ChartPieMultipleSeries(self.id.to_string()));
+                    if def.series.is_empty() {
+                        return Err(IrError::ChartWithoutSeries(self.id.to_string()));
+                    }
+                    for series in &def.series {
+                        if series.path.trim().is_empty() {
+                            return Err(IrError::ChartEmptySeriesPath(self.id.to_string()));
+                        }
+                        // A point aggregates the series values per category:
+                        // running/row-number kinds never finalize one - rejected.
+                        if !series.agg.is_final() {
+                            return Err(IrError::ChartInvalidAgg(self.id.to_string()));
+                        }
+                    }
+                    // A pie renders one ring: the closed shape carries exactly one
+                    // series, so a multi-series pie never drops a series silently.
+                    if def.kind == ChartKind::Pie && def.series.len() != 1 {
+                        return Err(IrError::ChartPieMultipleSeries(self.id.to_string()));
+                    }
                 }
             }
             _ => {}
@@ -2633,7 +2935,7 @@ pub enum NodeKind {
     /// Embedded media leaf (D014 / WP9, docs/FORMAT.md §Images): the node
     /// references an `assets[]` entry by `assetId`. `assetId` may be absent
     /// when the source declared the placement without data — the runtime
-    /// renders the honest empty box and warns.
+    /// renders the empty box and warns.
     Image,
     /// Grid leaf (D014 / WP9, docs/FORMAT.md §Tables): `table` carries the
     /// columns, rows and spanned cells; cell subtrees are full nodes.
@@ -2641,20 +2943,20 @@ pub enum NodeKind {
     /// Boolean leaf (D014 / WP10, docs/FORMAT.md §Checkbox): `checkbox` marks
     /// the node kind; the boolean value resolves through the bindings
     /// registry (`fieldPath` or `expr`), like a field. Unbound = unchecked +
-    /// runtime warning (honest, never a guessed true).
+    /// runtime warning (never a guessed true).
     Checkbox,
     /// Symbol leaf (D014 / WP10, docs/FORMAT.md §Barcode): `barcode` carries
     /// the closed symbology; the value resolves through the bindings registry
     /// (`fieldPath` or `expr`), like a field. The runtime encodes the value to
     /// the module matrix and renders it (HTML SVG / PDF rects) — the PDF bars
-    /// ship in the same release as the kind.
+    /// ship in the same WP as the kind (docs/EXECUTIVE-PLAN.md §WP10).
     Barcode,
     /// Pivot leaf (D014 / WP10, docs/FORMAT.md §Crosstab): `crosstab` carries
     /// the closed definition (one row key, one column key, one measure, one
     /// aggregation). The runtime aggregates the row source into the dense
     /// matrix at render time — the matrix is never stored on the node (data
     /// lives with the host), and a missing row×column combination renders the
-    /// honest empty cell.
+    /// empty cell.
     Crosstab,
     /// Chart leaf (D014 / WP10, docs/FORMAT.md §Chart): `chart` carries the
     /// closed definition (one kind, one category path, the value series). The
@@ -2662,6 +2964,19 @@ pub enum NodeKind {
     /// points are never stored on the node — and renders the same geometry in
     /// HTML SVG and PDF vector ops.
     Chart,
+    /// Gauge leaf (D018 / CE3, docs/FORMAT.md §Gauge): `gauge` carries the
+    /// closed definition (kind, value path, min/max, bands). The runtime
+    /// resolves the value per placement and draws the dial/bar in HTML SVG and
+    /// PDF vector ops.
+    Gauge,
+    /// Sparkline leaf (D018 / CE3, docs/FORMAT.md §Sparkline): `sparkline`
+    /// carries the closed compact-series definition; the points aggregate over
+    /// the row source at render time and draw as a line/bar strip.
+    Sparkline,
+    /// Map leaf (D018 / CE3, docs/FORMAT.md §Map): `map` carries the closed
+    /// choropleth definition; the feature geometry is host data (GeoJSON
+    /// polygons) and the runtime projects it into the frame.
+    Map,
 }
 
 /// The checkbox definition (`checkbox` on a `checkbox` node, D014 / WP10,
@@ -2771,6 +3086,14 @@ pub struct CrosstabDef {
     /// `EnableSuppressEmptyColumns` semantics); same drop-after-finalize rule.
     #[serde(default)]
     pub suppress_empty_columns: bool,
+    /// Multi-level row keys (D018 / CE3, docs/FORMAT.md §Crosstab): when
+    /// present this is the **complete** level list and `row_key_path` must
+    /// equal its first entry. Absent = the single `row_key_path` level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_keys: Vec<String>,
+    /// Multi-level column keys, same rule as `row_keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_keys: Vec<String>,
 }
 
 /// The closed chart kind set (D014 / WP10, docs/FORMAT.md §Chart). A source
@@ -2809,8 +3132,11 @@ pub struct ChartSeries {
 
 /// The closed chart def (D014 / WP10, docs/FORMAT.md §Chart): one kind, one
 /// category path, one or more series. The points aggregate at render time
-/// from the row source and are never stored on the node — a category a
-/// series never observed renders without the point (the honest gap).
+/// from the row source and are never stored on the node - a category a
+/// series never observed renders without the point (the gap, never an
+/// invented zero). `empty` (D018 / CE6) is the explicit empty chart: the
+/// source declared a placement with no definition, the runtime draws the
+/// bare axes and warns `chart.empty`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChartDef {
@@ -2820,22 +3146,51 @@ pub struct ChartDef {
     pub category_path: String,
     /// The value series; pie charts render the first series only.
     pub series: Vec<ChartSeries>,
+    /// Explicit empty chart (D018 / CE6): the source carried no definition.
+    /// `categoryPath`/`series` are empty and the kind is the default frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 
-/// One rich run (D014 / WP9, docs/FORMAT.md §Runs): the literal text plus the
-/// run's own style overrides over the node's `styleHints`. The closed style
+/// One rich run (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the literal text plus
+/// the run's own style overrides over the node's `styleHints`. The closed style
 /// grammar is `fontFamily`, `fontSize` (pt), `bold`, `italic`, `underline`,
-/// `color` — a source attribute outside it stays an `Open` ledger row on the
-/// run (importers never widen the struct).
+/// `strike`, `color`, `letterSpacing` (mm) — a source attribute outside it
+/// stays an `Open` ledger row on the run (importers never widen the struct).
+///
+/// A run is **literal xor dynamic**: either `text` carries the content, or the
+/// run carries exactly one of `fieldPath`/`expr` and the value resolves inline
+/// at render time (the text flow keeps the literal runs and the dynamic value
+/// in one paragraph — never an absolute-frame flatten). `paragraph` starts a
+/// paragraph at this run (the first run after a `"\n"` break or the first run
+/// of the list) and carries the paragraph's line spacing and indents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextRun {
     /// The literal content; exactly `"\n"` marks the line/paragraph break
     /// (consumers translate: `<br>` in HTML, a hard line break in the PDF).
+    /// Absent on a dynamic run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// The run's style overrides; `None` inherits the node's style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<RunStyle>,
+    /// Inline field reference (docs/FORMAT.md §Runs): the data path resolved
+    /// with the same loop-alias-first rules a field node uses. The value
+    /// renders in the run's slot; a missing value renders empty (never a
+    /// placeholder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
+    /// Inline expression script (docs/FORMAT.md §Expressions): the lowered
+    /// Rhai binding, evaluated with the same cursor a field node uses. The
+    /// value renders in the run's slot; a missing value renders empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<Expr>,
+    /// Paragraph attributes starting at this run (line spacing and indents).
+    /// Absent = the paragraph keeps the node's style (the natural line height,
+    /// no indent). Never carried by the `"\n"` break marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paragraph: Option<ParagraphStyle>,
 }
 
 impl TextRun {
@@ -2843,6 +3198,9 @@ impl TextRun {
         Self {
             text: text.into(),
             style: None,
+            field_path: None,
+            expr: None,
+            paragraph: None,
         }
     }
 
@@ -2850,7 +3208,217 @@ impl TextRun {
         Self {
             text: text.into(),
             style: Some(style),
+            field_path: None,
+            expr: None,
+            paragraph: None,
         }
+    }
+
+    /// A dynamic run bound to a data path (literal text stays empty).
+    pub fn field(path: impl Into<String>) -> Self {
+        Self {
+            text: String::new(),
+            style: None,
+            field_path: Some(path.into()),
+            expr: None,
+            paragraph: None,
+        }
+    }
+
+    /// A dynamic run bound to a lowered script (literal text stays empty).
+    pub fn script(expr: Expr) -> Self {
+        Self {
+            text: String::new(),
+            style: None,
+            field_path: None,
+            expr: Some(expr),
+            paragraph: None,
+        }
+    }
+
+    pub fn with_style(mut self, style: RunStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    pub fn with_paragraph(mut self, paragraph: ParagraphStyle) -> Self {
+        self.paragraph = Some(paragraph);
+        self
+    }
+
+    /// The `"\n"` break marker.
+    pub fn is_break(&self) -> bool {
+        self.text == "\n"
+    }
+
+    /// A dynamic run carries a field path or a script (exactly one).
+    pub fn is_dynamic(&self) -> bool {
+        self.field_path.is_some() || self.expr.is_some()
+    }
+
+    /// The closed run invariant (docs/FORMAT.md §Runs): literal xor dynamic,
+    /// `fieldPath` xor `expr`, a valid script language, and paragraph
+    /// attributes only on a run that starts a paragraph.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_break() {
+            if self.is_dynamic() {
+                return Err("the \"\\n\" break marker carries no data binding".to_string());
+            }
+            if self.paragraph.is_some() {
+                return Err(
+                    "the \"\\n\" break marker starts no paragraph (put `paragraph` on the first run after the break)"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        match (&self.field_path, &self.expr) {
+            (Some(_), Some(_)) => {
+                return Err("a run carries fieldPath xor expr, never both".to_string());
+            }
+            (Some(path), None) => {
+                if path.trim().is_empty() {
+                    return Err("a run fieldPath must not be empty".to_string());
+                }
+                if !self.text.is_empty() {
+                    return Err(
+                        "a dynamic run carries no literal text (a run is literal xor dynamic)"
+                            .to_string(),
+                    );
+                }
+            }
+            (None, Some(expr)) => {
+                if expr.source.trim().is_empty() {
+                    return Err("a run expression script must not be empty".to_string());
+                }
+                if expr.lang != "rhai" {
+                    return Err(format!(
+                        "run expression language {:?} is not supported (this producer writes \"rhai\" only)",
+                        expr.lang
+                    ));
+                }
+                if !self.text.is_empty() {
+                    return Err(
+                        "a dynamic run carries no literal text (a run is literal xor dynamic)"
+                            .to_string(),
+                    );
+                }
+            }
+            (None, None) => {
+                if self.text.is_empty() {
+                    return Err(
+                        "a run carries literal text or a fieldPath/expr binding (drop the run; a line break is the \"\\n\" run)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(paragraph) = &self.paragraph {
+            paragraph.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Paragraph attributes of one rich-text paragraph (PR2, docs/FORMAT.md §Runs):
+/// the line pitch and the left/right/first-line indents. The paragraph starts
+/// at the run that carries this object (the first run of the list or the first
+/// run after a `"\n"` break). Lengths are mm.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParagraphStyle {
+    /// The paragraph's line pitch (a multiple of the natural line height or a
+    /// fixed mm value); absent = the node's style (`styleHints.lineHeight`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<LineSpacing>,
+    /// The paragraph's indents in mm; absent = no indent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent: Option<ParagraphIndent>,
+}
+
+impl ParagraphStyle {
+    pub fn is_empty(&self) -> bool {
+        self.line_spacing.is_none() && self.indent.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_empty() {
+            return Err(
+                "a paragraph object carries lineSpacing or indent (drop the empty object)"
+                    .to_string(),
+            );
+        }
+        if let Some(spacing) = &self.line_spacing {
+            spacing.validate()?;
+        }
+        if let Some(indent) = &self.indent
+            && indent.is_empty()
+        {
+            return Err(
+                "a paragraph indent carries left/right/firstLine (drop the empty object)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Paragraph line spacing (PR2): exactly one of `multiple` (a positive ratio
+/// of the natural line height) or `exact` (a fixed line pitch in mm). The
+/// Crystal model's `LineSpacing` maps one-to-one (`multiple` / `exact_twips`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LineSpacing {
+    /// A multiple of the natural line height (e.g. `1.5`); must be positive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple: Option<f64>,
+    /// A fixed line pitch in mm; must be positive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<Mm>,
+}
+
+impl LineSpacing {
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.multiple, &self.exact) {
+            (Some(multiple), None) => {
+                if !multiple.is_finite() || multiple <= 0.0 {
+                    return Err("lineSpacing.multiple must be a positive finite number".to_string());
+                }
+                Ok(())
+            }
+            (None, Some(exact)) => {
+                let value = exact.as_f64();
+                if value.is_nan() || value <= 0.0 {
+                    return Err("lineSpacing.exact must be a positive mm value".to_string());
+                }
+                Ok(())
+            }
+            (Some(_), Some(_)) => {
+                Err("lineSpacing carries multiple xor exact, never both".to_string())
+            }
+            (None, None) => {
+                Err("lineSpacing carries multiple or exact (drop the empty object)".to_string())
+            }
+        }
+    }
+}
+
+/// Paragraph indents (PR2), mm: `left`/`right` shift the paragraph's line
+/// box, `firstLine` indents the first line only (negative = hanging indent).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParagraphIndent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Mm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<Mm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<MmSigned>,
+}
+
+impl ParagraphIndent {
+    pub fn is_empty(&self) -> bool {
+        self.left.is_none() && self.right.is_none() && self.first_line.is_none()
     }
 }
 
@@ -2871,9 +3439,16 @@ pub struct RunStyle {
     pub italic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub underline: Option<bool>,
+    /// Strikethrough (PR2: the Crystal run grammar's `Strikethrough`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
     /// CSS color syntax as authored (same rule as `NodeStyle::color`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Extra tracking in mm (PR2: the Crystal run grammar's character
+    /// spacing; negative values are allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<f64>,
 }
 
 impl RunStyle {
@@ -2932,6 +3507,25 @@ impl<'de> Deserialize<'de> for RunStyle {
                             .map_err(serde::de::Error::custom)?,
                     );
                 }
+                "strike" => {
+                    style.strike = Some(
+                        value
+                            .as_bool()
+                            .ok_or_else(|| "run style key strike expects a boolean".to_string())
+                            .map_err(serde::de::Error::custom)?,
+                    );
+                }
+                "letterSpacing" => {
+                    style.letter_spacing = Some(
+                        value
+                            .as_f64()
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| {
+                                "run style key letterSpacing expects a finite mm number".to_string()
+                            })
+                            .map_err(serde::de::Error::custom)?,
+                    );
+                }
                 "color" => {
                     style.color = Some(
                         value
@@ -2944,7 +3538,7 @@ impl<'de> Deserialize<'de> for RunStyle {
                 other => {
                     return Err(serde::de::Error::custom(
                         IrError::InvalidRunStyle(other.to_string()).to_string(),
-                    ))
+                    ));
                 }
             }
         }
@@ -3082,7 +3676,7 @@ pub struct Binding {
 
 /// A lowered expression script (`bindings[].expr`, docs/FORMAT.md §Expressions).
 /// The only language producers write is `"rhai"`; the field stays open for
-/// additive engines of later versions (readers degrade honestly).
+/// additive engines of later versions (readers apply the documented fallback).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Expr {
@@ -3101,7 +3695,7 @@ pub struct Expr {
 pub struct Visibility {
     pub node_id: NodeId,
     /// `Some` = the lowered Rhai script (truthy → hidden); `None` = the guard
-    /// the import could not lower (hidden, honest ledger row).
+    /// the import could not lower (hidden, `Open` ledger row).
     #[serde(default)]
     pub expr: Option<Expr>,
 }
@@ -3125,7 +3719,7 @@ pub struct Repeat {
     /// script of the source record selection — a row stays in the repeat's row
     /// source where the script evaluates truthy (the cursor reads the row and
     /// its source index during selection). `None` = no filter: an import that
-    /// could not lower its record selection keeps the honest ledger row with
+    /// could not lower its record selection keeps the `Open` ledger row with
     /// the payload and the repeat renders the full collection. `default` keeps
     /// reading pre-WP11 files; producers write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3135,9 +3729,10 @@ pub struct Repeat {
 /// Row order the positioned paginator applies per group key
 /// (docs/FORMAT.md §Groups). `Other` preserves values from newer producers —
 /// additive enum values share the same `schemaVersion`; consumers degrade
-/// honestly (no reorder, like `none`), they never fail hard.
-#[derive(Debug, Clone, PartialEq)]
+/// to the documented fallback (no reorder, like `none`), they never fail hard.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum SortDir {
+    #[default]
     Asc,
     Desc,
     /// Keep the data order (Crystal "in original order"): break-on-change only.
@@ -3153,12 +3748,6 @@ impl SortDir {
             Self::None => "none",
             Self::Other(s) => s,
         }
-    }
-}
-
-impl Default for SortDir {
-    fn default() -> Self {
-        Self::Asc
     }
 }
 
@@ -3195,6 +3784,10 @@ pub struct GroupDef {
     /// `OrderLines.Name` resolves to `row["Name"]` when the row source's alias
     /// or collection head is `OrderLines`).
     pub key_path: String,
+    /// Bucket the key value by a calendar period before sorting/breaking
+    /// (PR5, docs/FORMAT.md §Groups): the value must be an ISO date string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<crate::v2::GroupPeriod>,
     /// Row ordering the paginator applies before breaking (default `asc`).
     #[serde(default)]
     pub sort_dir: SortDir,
@@ -3204,6 +3797,20 @@ pub struct GroupDef {
     /// `RepeatGroupHeader`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub repeat_header: bool,
+    /// Group pagination options (D018 / CE3): the runtime adapter carries them
+    /// from the v2 model to the paginator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_together: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_groups_per_page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_new_page: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub union: Option<crate::v2::GroupUnion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height_to_start_new_page: Option<Mm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_page_number: Option<bool>,
     /// Band printed when a group opens (frame relative to the repeat content
     /// box; the first row of the group is the active loop scope). Sections only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3224,7 +3831,7 @@ fn is_true(value: &bool) -> bool {
 
 /// Conditional guard operator. `Other` preserves operators from newer producers
 /// (additive enum values share the same `schemaVersion`): consumers degrade
-/// honestly (placeholder + children), they never fail hard on same-version files.
+/// to the documented fallback (children once), they never fail hard on same-version files.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConditionOperator {
     Truthy,
@@ -3281,7 +3888,7 @@ pub struct Condition {
 /// WP4). The twelve named kinds are the fixed list of the format: an importer
 /// never writes anything else (an aggregate outside the list stays an `Open`
 /// ledger row). `Other` preserves operators from newer producers — additive
-/// enum values share the same `schemaVersion`; consumers degrade honestly
+/// enum values share the same `schemaVersion`; the reader reports `enum.unsupported`
 /// (placeholder + children), they never fail hard on same-version files.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TotalKind {
@@ -3354,7 +3961,7 @@ impl<'de> Deserialize<'de> for TotalKind {
 }
 
 /// Bucket of a total's accumulator (`docs/FORMAT.md` §Totals). `Other`
-/// preserves values from newer producers for honest degradation.
+/// preserves values from newer producers for forward-compatible reading.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TotalScope {
     Report,
@@ -3483,8 +4090,12 @@ impl LossEntry {
         source_ref: impl Into<String>,
     ) -> Self {
         let catalog_id = catalog_id.into();
-        let source_ref = source_ref.into();
+        let source_ref: String = source_ref.into();
+        // The occurrence id is derived from the raw anchor (decision replay
+        // stays stable); the stored anchor is a serialized surface too, so a
+        // secret-looking name is redacted before the ledger row exists.
         let (source_ref, occurrence_id) = namer.resolve(&catalog_id, &source_ref);
+        let source_ref = crate::redact::redact_secrets(&source_ref);
         Self {
             catalog_id,
             status,
@@ -3497,12 +4108,17 @@ impl LossEntry {
     }
 
     pub fn with_message(&mut self, message: impl Into<String>) -> &mut Self {
-        self.message = Some(message.into());
+        let message: String = message.into();
+        self.message = Some(crate::redact::redact_secrets(&message));
         self
     }
 
     pub fn with_payload(&mut self, payload: impl Into<String>) -> &mut Self {
-        self.payload = Some(payload.into());
+        // PR8: a loss payload is a serialized surface. A formula, pattern or
+        // connection fragment that carries a credential is redacted here, once,
+        // before it can reach the `.rpts` file or the ledger.
+        let payload: String = payload.into();
+        self.payload = Some(crate::redact::redact_secrets(&payload));
         self
     }
 
@@ -3571,6 +4187,56 @@ impl OccurrenceNamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_format_grammar_accepts_locale_separators() {
+        for pattern in [
+            "0", "#,##0", "0.00", "#,##0.00", "#.##0,00", "0,00", "#.##0",
+        ] {
+            assert!(
+                check_format_pattern(FormatKind::Number, pattern).is_ok(),
+                "{pattern} must be accepted"
+            );
+        }
+        for pattern in ["#.##0.0", "0.0,00", "#,00", "0.", "#,##0,000"] {
+            assert!(
+                check_format_pattern(FormatKind::Number, pattern).is_err(),
+                "{pattern} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_sections_and_weekday_tokens_validate() {
+        for pattern in [
+            "#,##0.00;(#,##0.00)",
+            "'$'#,##0.00;('$'#,##0.00)",
+            "0.00;0.00",
+        ] {
+            assert!(
+                check_format_pattern(FormatKind::Number, pattern).is_ok(),
+                "{pattern} must be accepted"
+            );
+        }
+        for pattern in ["0;", "0;()", "0;(0);(0)"] {
+            assert!(
+                check_format_pattern(FormatKind::Number, pattern).is_err(),
+                "{pattern} must be rejected"
+            );
+        }
+        for pattern in [
+            "dddd",
+            "ddd dd/MM/yyyy",
+            "dddd, dd MMMM yyyy",
+            "HH:mm",
+            "HH:mm:ss",
+        ] {
+            assert!(
+                check_format_pattern(FormatKind::Date, pattern).is_ok(),
+                "{pattern} must be accepted"
+            );
+        }
+    }
 
     #[test]
     fn custom_page_size_round_trips() {
@@ -3858,9 +4524,11 @@ mod tests {
         let mut ir = positioned_ir();
         let repeat = Node::repeat(
             "itemsBlock",
-            vec![Node::field("itemQty")
-                .unwrap()
-                .framed(frame(0.0, 0.0, 180.0, 8.0))],
+            vec![
+                Node::field("itemQty")
+                    .unwrap()
+                    .framed(frame(0.0, 0.0, 180.0, 8.0)),
+            ],
         )
         .unwrap()
         .framed(frame(0.0, 32.0, 180.0, 8.0));
@@ -3879,8 +4547,15 @@ mod tests {
         GroupDef {
             id: "byRegion".to_string(),
             key_path: "OrderLines.Region".to_string(),
+            period: None,
             sort_dir,
             repeat_header: true,
+            keep_together: None,
+            visible_groups_per_page: None,
+            start_new_page: None,
+            union: None,
+            min_height_to_start_new_page: None,
+            reset_page_number: None,
             header: Some(
                 Node::section(
                     "groupHeader",
@@ -3918,9 +4593,11 @@ mod tests {
         assert!(json["repeats"][0]["groups"].is_array());
         assert_eq!(json["repeats"][0]["groups"][0]["id"], "byRegion");
         // repeatHeader defaults to true and is skipped when true.
-        assert!(json["repeats"][0]["groups"][0]
-            .get("repeatHeader")
-            .is_none());
+        assert!(
+            json["repeats"][0]["groups"][0]
+                .get("repeatHeader")
+                .is_none()
+        );
         let back: ProjectIr = serde_json::from_value(json).unwrap();
         assert_eq!(back, ir);
         // A pre-WP8 file reads with an empty registry and produces write it.
@@ -3996,10 +4673,12 @@ mod tests {
         ir.validate().unwrap();
         let json = serde_json::to_value(&ir).unwrap();
         assert_eq!(json["repeats"][0]["filter"]["lang"], "rhai");
-        assert!(json["repeats"][0]["filter"]["source"]
-            .as_str()
-            .unwrap()
-            .contains("field(\"OrderLines.Amount\")"));
+        assert!(
+            json["repeats"][0]["filter"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("field(\"OrderLines.Amount\")")
+        );
         let back: ProjectIr = serde_json::from_value(json).unwrap();
         assert_eq!(back, ir);
         // A pre-WP11 file reads without the key (no filter).
@@ -4146,7 +4825,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_condition_operator_is_preserved_for_honest_degradation() {
+    fn unknown_condition_operator_is_preserved_for_forward_compatibility() {
         let op: ConditionOperator = serde_json::from_str("\"gt\"").unwrap();
         assert_eq!(op, ConditionOperator::Other("gt".to_string()));
         assert_eq!(serde_json::to_string(&op).unwrap(), "\"gt\"");
@@ -4441,7 +5120,7 @@ mod tests {
             let back: TotalKind = serde_json::from_str(json).unwrap();
             assert_eq!(back, kind);
         }
-        // Additive tolerance: unknown kinds/scopes survive for honest
+        // Additive tolerance: unknown kinds/scopes survive for forward-compatible
         // degradation (placeholder + warning), never a hard failure.
         let kind: TotalKind = serde_json::from_str("\"median\"").unwrap();
         assert_eq!(kind, TotalKind::Other("median".to_string()));
@@ -4760,9 +5439,11 @@ mod tests {
                     runs: None,
                     asset_id: None,
                     table: None,
-                    children: Some(vec![Node::text("headTitle", "Report")
-                        .unwrap()
-                        .framed(frame(0.0, 0.0, 60.0, 6.0))]),
+                    children: Some(vec![
+                        Node::text("headTitle", "Report")
+                            .unwrap()
+                            .framed(frame(0.0, 0.0, 60.0, 6.0)),
+                    ]),
                     style_hints: None,
                     frame: Some(frame(0.0, 0.0, 180.0, 10.0)),
                     role: Some(SectionRole::PageHeader),
@@ -4778,9 +5459,11 @@ mod tests {
                     runs: None,
                     asset_id: None,
                     table: None,
-                    children: Some(vec![Node::field("nameField")
-                        .unwrap()
-                        .framed(frame(0.0, 0.0, 60.0, 6.0))]),
+                    children: Some(vec![
+                        Node::field("nameField")
+                            .unwrap()
+                            .framed(frame(0.0, 0.0, 60.0, 6.0)),
+                    ]),
                     style_hints: None,
                     frame: Some(frame(0.0, 12.0, 180.0, 20.0)),
                     role: None,
@@ -4986,22 +5669,24 @@ mod tests {
     #[test]
     fn rich_runs_round_trip_and_validate() {
         let mut ir = wp9_ir();
-        ir.document.children = Some(vec![Node::rich(
-            "richTitle",
-            vec![
-                TextRun::styled(
-                    "Invoice",
-                    RunStyle {
-                        bold: Some(true),
-                        ..RunStyle::default()
-                    },
-                ),
-                TextRun::plain(" "),
-                TextRun::plain("\n"),
-                TextRun::plain("2026"),
-            ],
-        )
-        .unwrap()]);
+        ir.document.children = Some(vec![
+            Node::rich(
+                "richTitle",
+                vec![
+                    TextRun::styled(
+                        "Invoice",
+                        RunStyle {
+                            bold: Some(true),
+                            ..RunStyle::default()
+                        },
+                    ),
+                    TextRun::plain(" "),
+                    TextRun::plain("\n"),
+                    TextRun::plain("2026"),
+                ],
+            )
+            .unwrap(),
+        ]);
         ir.validate().unwrap();
         let back: ProjectIr = serde_json::from_value(serde_json::to_value(&ir).unwrap()).unwrap();
         assert_eq!(back, ir);
@@ -5060,6 +5745,145 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // PR2 — rich-text paragraphs and inline field references
+    // ------------------------------------------------------------------
+
+    fn paragraph_fixture() -> ParagraphStyle {
+        ParagraphStyle {
+            line_spacing: Some(LineSpacing {
+                multiple: Some(1.5),
+                exact: None,
+            }),
+            indent: Some(ParagraphIndent {
+                left: Some(Mm::from_i64(4).unwrap()),
+                right: None,
+                first_line: Some(MmSigned::from_i64(-2)),
+            }),
+        }
+    }
+
+    #[test]
+    fn rich_runs_round_trip_paragraphs_and_inline_bindings() {
+        let mut ir = wp9_ir();
+        ir.document.children = Some(vec![
+            Node::rich(
+                "rich",
+                vec![
+                    TextRun::plain("Total: ")
+                        .with_paragraph(paragraph_fixture())
+                        .with_style(RunStyle {
+                            bold: Some(true),
+                            ..RunStyle::default()
+                        }),
+                    TextRun::field("order.total"),
+                    TextRun::plain("\n"),
+                    TextRun::script(Expr {
+                        lang: "rhai".to_string(),
+                        source: "field(\"order.qty\") * 2.0".to_string(),
+                    }),
+                ],
+            )
+            .unwrap(),
+        ]);
+        ir.validate().unwrap();
+        let back: ProjectIr = serde_json::from_value(serde_json::to_value(&ir).unwrap()).unwrap();
+        assert_eq!(back, ir);
+        let json = serde_json::to_value(&back).unwrap();
+        let runs = &json["document"]["children"][0]["runs"];
+        assert_eq!(runs[0]["paragraph"]["lineSpacing"]["multiple"], 1.5);
+        assert_eq!(runs[0]["paragraph"]["indent"]["left"], 4);
+        assert_eq!(runs[0]["paragraph"]["indent"]["firstLine"], -2);
+        assert_eq!(runs[1]["fieldPath"], "order.total");
+        assert_eq!(runs[1]["text"], serde_json::Value::Null);
+        assert_eq!(runs[3]["expr"]["lang"], "rhai");
+    }
+
+    #[test]
+    fn dynamic_runs_are_literal_xor_binding() {
+        let mut ir = wp9_ir();
+        let mut node = Node::rich("t", vec![TextRun::plain("x")]).unwrap();
+        let mut run = TextRun::field("order.total");
+        run.text = "fallback".to_string();
+        node.runs = Some(vec![run]);
+        ir.document.children = Some(vec![node]);
+        assert!(matches!(ir.validate(), Err(IrError::InvalidRun(_, _))));
+
+        let mut ir = wp9_ir();
+        let mut run = TextRun::field("order.total");
+        run.expr = Some(Expr {
+            lang: "rhai".to_string(),
+            source: "1".to_string(),
+        });
+        ir.document.children = Some(vec![Node::rich("t", vec![run]).unwrap()]);
+        assert!(matches!(ir.validate(), Err(IrError::InvalidRun(_, _))));
+    }
+
+    #[test]
+    fn run_paragraph_invariants_are_closed() {
+        let invalid = |paragraph: ParagraphStyle| {
+            let mut ir = wp9_ir();
+            let run = TextRun::plain("x").with_paragraph(paragraph);
+            ir.document.children = Some(vec![Node::rich("t", vec![run]).unwrap()]);
+            matches!(ir.validate(), Err(IrError::InvalidRun(_, _)))
+        };
+        // Empty paragraph object.
+        assert!(invalid(ParagraphStyle::default()));
+        // Empty indent object.
+        assert!(invalid(ParagraphStyle {
+            line_spacing: None,
+            indent: Some(ParagraphIndent::default()),
+        }));
+        // Both spacing kinds / neither / non-positive.
+        assert!(invalid(ParagraphStyle {
+            line_spacing: Some(LineSpacing {
+                multiple: Some(1.2),
+                exact: Some(Mm::from_i64(5).unwrap()),
+            }),
+            indent: None,
+        }));
+        assert!(invalid(ParagraphStyle {
+            line_spacing: Some(LineSpacing {
+                multiple: None,
+                exact: None,
+            }),
+            indent: None,
+        }));
+        assert!(invalid(ParagraphStyle {
+            line_spacing: Some(LineSpacing {
+                multiple: Some(0.0),
+                exact: None,
+            }),
+            indent: None,
+        }));
+        // A break marker never starts a paragraph.
+        let mut ir = wp9_ir();
+        let run = TextRun::plain("\n").with_paragraph(ParagraphStyle {
+            line_spacing: Some(LineSpacing {
+                multiple: Some(1.5),
+                exact: None,
+            }),
+            indent: None,
+        });
+        ir.document.children = Some(vec![Node::rich("t", vec![run]).unwrap()]);
+        assert!(matches!(ir.validate(), Err(IrError::InvalidRun(_, _))));
+    }
+
+    #[test]
+    fn run_style_accepts_strike_and_letter_spacing() {
+        let style: RunStyle = serde_json::from_value(serde_json::json!({
+            "strike": true,
+            "letterSpacing": -0.4
+        }))
+        .expect("the closed grammar carries strike and letterSpacing");
+        assert_eq!(style.strike, Some(true));
+        assert_eq!(style.letter_spacing, Some(-0.4));
+        let err = serde_json::from_value::<RunStyle>(serde_json::json!({
+            "letterSpacing": "wide"
+        }));
+        assert!(err.is_err());
+    }
+
+    // ------------------------------------------------------------------
     // WP9 — images and the assets registry (docs/FORMAT.md §Images, 17)
     // ------------------------------------------------------------------
 
@@ -5086,7 +5910,7 @@ mod tests {
     fn image_asset_refs_must_resolve() {
         let mut ir = wp9_ir();
         ir.document.children = Some(vec![
-            Node::image("logoBox", Some("missing".to_string())).unwrap()
+            Node::image("logoBox", Some("missing".to_string())).unwrap(),
         ]);
         assert!(matches!(ir.validate(), Err(IrError::UnknownAssetRef(_, _))));
     }
@@ -5224,11 +6048,13 @@ mod tests {
         ));
 
         let mut ir = wp9_ir();
-        ir.document.children = Some(vec![Node::table(
-            "grid",
-            wp9_table(1, vec![vec![wp9_cell(vec![], Some(0), None)]]),
-        )
-        .unwrap()]);
+        ir.document.children = Some(vec![
+            Node::table(
+                "grid",
+                wp9_table(1, vec![vec![wp9_cell(vec![], Some(0), None)]]),
+            )
+            .unwrap(),
+        ]);
         assert!(matches!(ir.validate(), Err(IrError::InvalidColSpan(_))));
     }
 
@@ -5297,16 +6123,20 @@ mod tests {
         let table = wp9_table(
             1,
             vec![vec![wp9_cell(
-                vec![Node::text("cellText", "x")
-                    .unwrap()
-                    .framed(frame(0.0, 0.0, 10.0, 5.0))],
+                vec![
+                    Node::text("cellText", "x")
+                        .unwrap()
+                        .framed(frame(0.0, 0.0, 10.0, 5.0)),
+                ],
                 None,
                 None,
             )]],
         );
-        ir.document.children = Some(vec![Node::table("grid", table)
-            .unwrap()
-            .framed(frame(0.0, 0.0, 30.0, 10.0))]);
+        ir.document.children = Some(vec![
+            Node::table("grid", table)
+                .unwrap()
+                .framed(frame(0.0, 0.0, 30.0, 10.0)),
+        ]);
         ir.validate().unwrap();
         // A frameless cell subtree fails the positioned invariant like any node.
         let table = wp9_table(
@@ -5317,9 +6147,11 @@ mod tests {
                 None,
             )]],
         );
-        ir.document.children = Some(vec![Node::table("grid", table)
-            .unwrap()
-            .framed(frame(0.0, 0.0, 30.0, 10.0))]);
+        ir.document.children = Some(vec![
+            Node::table("grid", table)
+                .unwrap()
+                .framed(frame(0.0, 0.0, 30.0, 10.0)),
+        ]);
         assert!(matches!(ir.validate(), Err(IrError::MissingFrame(_))));
     }
 
@@ -5461,7 +6293,7 @@ mod tests {
             expr: None,
         });
         ir.document.children = Some(vec![
-            Node::barcode("codeBar", BarcodeSymbology::Code128).unwrap()
+            Node::barcode("codeBar", BarcodeSymbology::Code128).unwrap(),
         ]);
         ir.validate().unwrap();
         let back: ProjectIr = serde_json::from_value(serde_json::to_value(&ir).unwrap()).unwrap();
@@ -5480,15 +6312,19 @@ mod tests {
         // Every closed symbology reads back; an out-of-set value fails the
         // read (the set never widens silently — docs/FORMAT.md §Barcode).
         for symbology in ["code128", "code39", "ean13", "qr"] {
-            assert!(serde_json::from_value::<BarcodeDef>(serde_json::json!({
-                "symbology": symbology
-            }))
-            .is_ok());
+            assert!(
+                serde_json::from_value::<BarcodeDef>(serde_json::json!({
+                    "symbology": symbology
+                }))
+                .is_ok()
+            );
         }
-        assert!(serde_json::from_value::<BarcodeDef>(serde_json::json!({
-            "symbology": "upca"
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<BarcodeDef>(serde_json::json!({
+                "symbology": "upca"
+            }))
+            .is_err()
+        );
         assert!(serde_json::from_value::<BarcodeDef>(serde_json::json!({})).is_err());
     }
 
@@ -5504,7 +6340,7 @@ mod tests {
             }),
         });
         ir.document.children = Some(vec![
-            Node::barcode("codeBar", BarcodeSymbology::Ean13).unwrap()
+            Node::barcode("codeBar", BarcodeSymbology::Ean13).unwrap(),
         ]);
         ir.validate().unwrap();
     }
@@ -5550,6 +6386,8 @@ mod tests {
             grid: false,
             suppress_empty_rows: false,
             suppress_empty_columns: false,
+            row_keys: Vec::new(),
+            col_keys: Vec::new(),
         }
     }
 
@@ -5638,11 +6476,13 @@ mod tests {
         // A row-counting aggregation needs no measure path (the cells count
         // rows); an unknown key fails the read (deny_unknown_fields).
         assert!(def.measure_path.is_empty());
-        assert!(serde_json::from_value::<CrosstabDef>(serde_json::json!({
-            "rowKeyPath": "r", "colKeyPath": "c", "measurePath": "m", "agg": "sum",
-            "unknown": true
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<CrosstabDef>(serde_json::json!({
+                "rowKeyPath": "r", "colKeyPath": "c", "measurePath": "m", "agg": "sum",
+                "unknown": true
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -5753,6 +6593,7 @@ mod tests {
                 path: "Sales.Amount".to_string(),
                 agg: TotalKind::Sum,
             }],
+            empty: false,
         }
     }
 
@@ -5810,11 +6651,13 @@ mod tests {
             .unwrap();
             assert_eq!(def.kind.as_str(), kind);
         }
-        assert!(serde_json::from_value::<ChartDef>(serde_json::json!({
-            "kind": "radar", "categoryPath": "c",
-            "series": [{ "path": "v", "agg": "sum" }]
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<ChartDef>(serde_json::json!({
+                "kind": "radar", "categoryPath": "c",
+                "series": [{ "path": "v", "agg": "sum" }]
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -5847,6 +6690,46 @@ mod tests {
         assert!(matches!(
             ir.validate(),
             Err(IrError::ChartNodeWithoutDef(_))
+        ));
+    }
+
+    #[test]
+    fn chart_empty_def_is_the_explicit_empty_chart() {
+        // D018 / CE6: `empty: true` with no shape validates and serializes the
+        // marker; a def that claims empty while carrying a shape is rejected.
+        let mut ir = wp9_ir();
+        let mut node = Node::chart("revenue", ChartKind::Bar, "", vec![]).unwrap();
+        node.chart = Some(ChartDef {
+            kind: ChartKind::Bar,
+            category_path: String::new(),
+            series: Vec::new(),
+            empty: true,
+        });
+        ir.document.children = Some(vec![node]);
+        ir.validate().unwrap();
+        let json = serde_json::to_value(&ir).unwrap();
+        assert_eq!(
+            json["document"]["children"].as_array().unwrap()[0]["chart"],
+            serde_json::json!({ "kind": "bar", "categoryPath": "", "series": [], "empty": true })
+        );
+
+        // `empty` with a shape is a producer lie.
+        let mut ir = wp9_ir();
+        let mut node = Node::chart(
+            "revenue",
+            ChartKind::Bar,
+            "Sales.Region",
+            vec![ChartSeries {
+                path: "Sales.Amount".to_string(),
+                agg: TotalKind::Sum,
+            }],
+        )
+        .unwrap();
+        node.chart.as_mut().expect("def").empty = true;
+        ir.document.children = Some(vec![node]);
+        assert!(matches!(
+            ir.validate(),
+            Err(IrError::ChartEmptyWithShape(_))
         ));
     }
 

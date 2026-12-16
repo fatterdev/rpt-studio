@@ -49,7 +49,7 @@ if (process.argv.includes("--screenshots")) {
   const distDir = path.join(extRoot, "webview", "dist");
   const shotsDir = path.join(assetsDir, "screenshots");
   fs.mkdirSync(shotsDir, { recursive: true });
-  // The neutral blank fixture is the honest product shot: clean page, real
+  // The neutral blank fixture is the product shot: clean page, real
   // page sheets, sample data in the fields.
   const sampleIr = JSON.parse(
     runtimeWasm.migrate_report(
@@ -83,8 +83,9 @@ if (process.argv.includes("--screenshots")) {
       return;
     }
     if (req.url === "/runtime-wasm.wasm") {
+      // One web wasm copy ships: runtime/dist (the webview no longer emits one).
       res.setHeader("Content-Type", "application/wasm");
-      res.end(fs.readFileSync(path.join(distDir, "runtime-wasm.wasm")));
+      res.end(fs.readFileSync(path.join(extRoot, "runtime", "dist", "rpt-runtime.wasm")));
       return;
     }
     const match = req.url?.match(/^\/(designer|preview|props|losses)\.(js|css)$/);

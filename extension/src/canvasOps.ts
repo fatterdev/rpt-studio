@@ -1,4 +1,4 @@
-// Canvas op layer: every canvas gesture becomes one of these
+// Canvas op layer (REWRITE-PLAN §6, d2): every canvas gesture becomes one of these
 // ops applied by the extension host — the single mutator of the IR. Pure and
 // unit-testable: bytes in (ProjectIR), new IR out, no vscode imports.
 //
@@ -13,6 +13,8 @@ import { BlockType } from "./blocks";
 import {
   IrBehavior,
   IrConditionSpec,
+  IrDataModel,
+  IrDataSource,
   IrExpr,
   IrFrame,
   IrNode,
@@ -32,6 +34,8 @@ import { LossPatch, resolveLossEntry } from "./lossLedger";
 export type CanvasOp =
   // WP25 (D017): a gap insert can carry its placement (positioned documents)
   // and a field binding — the whole gesture stays one op / one undo step.
+  // DM3 (D019): a Repeat lands with its collection and loop alias in the same
+  // op; both are required together (the host computes the default alias).
   | {
       op: "insert";
       block: BlockType;
@@ -39,10 +43,22 @@ export type CanvasOp =
       index: number | null;
       frame?: IrFrame;
       fieldPath?: string;
+      collectionPath?: string;
+      alias?: string;
     }
   | { op: "move"; id: string; parentId: string | null; index: number | null }
   | { op: "remove"; id: string }
   | { op: "duplicate"; id: string }
+  // DM3 (D019): upsert one declarative data source, typically its model. The
+  // model is inert data (D019): the op never opens a connection or runs a query.
+  | {
+      op: "setDataSource";
+      id: string;
+      kind?: string;
+      description?: string;
+      /** Absent = keep the existing model; null = remove it. */
+      model?: IrDataModel | null;
+    }
   // WP30 (Outline): wrap one block in a new container at the same slot. The
   // wrapped block keeps its frame (positioned documents): the wrapper takes the
   // old frame and the child is re-origined at (0,0), so the page does not move.
@@ -254,7 +270,7 @@ export function insertFrameFor(
   }
   const width = Math.min(40, Math.max(0, parentFrame.width));
   const height = Math.min(10, Math.max(0, parentFrame.height));
-  // Child frames are relative to the parent content box,
+  // Child frames are relative to the parent content box (EXECUTIVE-PLAN §3.1),
   // so the clamp bounds are 0..parent size — never the parent's own x/y.
   return {
     x: round3(clamp(origin.x, 0, parentFrame.width - width)),
@@ -275,7 +291,7 @@ export function newBlockNode(ir: ProjectIR, block: BlockType): { node: IrNode; i
       return { node: withFrame({ id, kind: "text", text: "" }), id };
     case "Field":
       // v2 §5.1: an unbound field carries no `data` (an empty fieldPath is
-      // rejected by validation — absence is the honest unbound state).
+      // rejected by validation - absence is the explicit unbound state).
       return { node: withFrame({ id, kind: "field" }), id };
     case "Repeat":
       // v2 §5.5: no `repeat` until both collectionPath and alias exist.
@@ -285,7 +301,7 @@ export function newBlockNode(ir: ProjectIR, block: BlockType): { node: IrNode; i
       return { node: withFrame({ id, kind: "conditional", children: [] }), id };
     case "Image":
       // v2 §5.6: a placement without data is legal — the box starts without
-      // an `image` (honest empty box until a source is typed).
+      // an `image` (empty box until a source is typed).
       return { node: withFrame({ id, kind: "image" }), id };
     case "Table":
       // D014 / WP9 (docs/FORMAT.md §Tables): a 2×2 starting grid in mm;
@@ -316,7 +332,7 @@ export function newBlockNode(ir: ProjectIR, block: BlockType): { node: IrNode; i
       }
     case "Checkbox":
       // D014 / WP10 (docs/FORMAT.md §Checkbox): the boolean value resolves
-      // through `data`; the box starts unbound (honest unchecked + warning).
+      // through `data`; the box starts unbound (unchecked + warning).
       return { node: withFrame({ id, kind: "checkbox", checkbox: {} }), id };
     case "Barcode":
       // D014 / WP10 (docs/FORMAT.md §Barcode): the closed symbology is part
@@ -393,6 +409,22 @@ export function applyOp(source: ProjectIR, op: CanvasOp): ApplyResult {
       }
       if (op.fieldPath && op.fieldPath.trim() !== "" && node.kind === "field") {
         node.data = { fieldPath: op.fieldPath };
+      }
+      // DM3: a Repeat binds its collection and alias in the same op. Both are
+      // required together — a half-written repeat is refused, never guessed.
+      if (node.kind === "repeat") {
+        const collectionPath = op.collectionPath?.trim() ?? "";
+        const alias = op.alias?.trim() ?? "";
+        if (collectionPath !== "" || alias !== "") {
+          if (collectionPath === "" || alias === "") {
+            return {
+              ir: source,
+              ok: false,
+              reason: "a repeat needs both a collection path and an alias",
+            };
+          }
+          node.repeat = { collectionPath, alias };
+        }
       }
       const list = op.parentId === null ? (doc.children = doc.children ?? []) : containerChildren(parent);
       insertAt(list, node, op.index);
@@ -484,6 +516,42 @@ export function applyOp(source: ProjectIR, op: CanvasOp): ApplyResult {
       pair(clone);
       insertAt(loc.list, clone, loc.index + 1);
       return { ir, ok: true, createdId: clone.id };
+    }
+
+    case "setDataSource": {
+      const id = op.id.trim();
+      if (!id) {
+        return { ir: source, ok: false, reason: "a data source needs a non-empty id" };
+      }
+      const sources = ir.dataSources ?? (ir.dataSources = []);
+      const existing = sources.find((entry) => entry.id === id);
+      if (existing) {
+        if (op.kind !== undefined) {
+          existing.kind = op.kind;
+        }
+        if (op.description !== undefined) {
+          if (op.description.trim() === "") {
+            delete existing.description;
+          } else {
+            existing.description = op.description;
+          }
+        }
+        if (op.model === null) {
+          delete existing.model;
+        } else if (op.model !== undefined) {
+          existing.model = structuredClone(op.model) as IrDataSource["model"];
+        }
+        return { ir, ok: true };
+      }
+      const created: IrDataSource = { id, kind: op.kind ?? "json" };
+      if (op.description !== undefined && op.description.trim() !== "") {
+        created.description = op.description;
+      }
+      if (op.model !== undefined && op.model !== null) {
+        created.model = structuredClone(op.model);
+      }
+      sources.push(created);
+      return { ir, ok: true };
     }
 
     case "wrap": {
@@ -707,7 +775,7 @@ function applyNodeProps(
       }
       break;
     case "image":
-      // v2 §5.6: an empty source clears the placement (honest empty box);
+      // v2 §5.6: an empty source clears the placement (empty box);
       // `fit` is the CSS object-fit vocabulary.
       if (typeof values["image.source"] === "string") {
         const source = values["image.source"];
@@ -956,7 +1024,7 @@ export function applyRootProps(ir: ProjectIR, values: Record<string, unknown>): 
       setup.columns = Math.floor(values.columns);
     }
     // v2 §7: the grid is positioned-only. An empty value removes it; any
-    // remaining gridRef then fails validation (honest — the author must
+    // remaining gridRef then fails validation (the author must
     // re-place those nodes or restore the grid).
     const gridColumns = values["grid.columns"];
     if (typeof gridColumns === "number" && Number.isFinite(gridColumns)) {
@@ -1076,7 +1144,7 @@ export function nodePropsFromIr(ir: ProjectIR, id: string): Record<string, unkno
   return props;
 }
 
-// Host history: one snapshot per applied op, capped.
+// Host history: one snapshot per applied op, capped (REWRITE-PLAN §4).
 export class History {
   private stack: ProjectIR[] = [];
   private cursor = -1;

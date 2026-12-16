@@ -18,12 +18,21 @@ const runtime = await createRuntime();
 console.log(runtime.supportedFormatVersions); // ["0","1","2"]
 
 const result = runtime.renderToHtml(template, data);
-document.body.innerHTML = result.html;
-// result.warnings — honest degradation notes (unbound fields, …)
+if (!result.ok) {
+  // D018 / CE5: an unsupported construct stops the render; `html` is empty and
+  // `errors` carries { code, nodeId, path, message } entries.
+  console.error(result.errors);
+} else {
+  document.body.innerHTML = result.html;
+  // result.warnings — optional values that were absent (`value.missing`), …
+}
 
 // Byte-direct PDF (v2): deterministic, no print pipeline.
 const pdf = runtime.renderToPdf(template, data);
-// pdf.bytes: Uint8Array (PDF 1.4, base-14 fonts) · pdf.warnings: same honesty contract
+if (pdf.ok) {
+  // pdf.bytes: Uint8Array (PDF 1.4, base-14 fonts)
+}
+// pdf.warnings / pdf.errors: the same structured contract as the HTML path
 ```
 
 Hosts without file-URL `fetch` (Node, SSR) pass the engine bytes directly:
@@ -59,26 +68,37 @@ const pdf = loaded.renderToPdf(data, { assets: { "assets/logo.png": customBytes 
 | Piece | Shape |
 |-------|-------|
 | `supportedFormatVersions` | `string[]` — gate `.rpts` files per the format compatibility policy |
-| `renderToHtml(template, data, options?)` | `{ html, warnings }` - paginated-ready HTML (`@page` conventions identical to the Paged.js preview) |
-| `RenderOptions.assets` | `Record<string, Uint8Array \| string>` - v2 external image assets (`image.source` path → bytes); embedded `data:` URIs need no entry, a missing path degrades to placeholder + `missingAsset` |
-| `renderToPdf(template, data, options?)` | `{ bytes, warnings }` — byte-direct PDF 1.4 (v2): base-14 fonts, deterministic, Latin/WinAnsi text |
+| `renderToHtml(template, data, options?)` | `{ ok, html, warnings, errors }` — paginated-ready HTML (`@page` conventions identical to the Paged.js preview); `ok: false` ⇒ `html` is empty |
+| `RenderOptions.assets` | `Record<string, Uint8Array \| string>` - v2 external image assets (`image.source` path → bytes); embedded `data:` URIs need no entry, a declared source that does not resolve is an `image.asset` error |
+| `renderToPdf(template, data, options?)` | `{ ok, bytes, warnings, errors }` — byte-direct PDF 1.4 (v2): base-14 fonts, deterministic, Latin/WinAnsi text |
 | `sampleData(template)` | deterministic sample data derived from the template fields (mirrors the exporters) |
 | `loadBytes(bytes)` | `.rptz` → `LoadedReportset` (`template`, `assets`, `sampleData`, bound `renderToHtml`/`renderToPdf`); decode inside the WASM module, no JS compression |
 | `computeTotals(template, data)` | report-scope totals keyed by total id (`docs/FORMAT.md` §Totals) — the map the exported templates' engine calls resolve against; page-scope buckets are computed by the positioned renderer, group scope needs repeat groups |
 
 - `template` is a parsed `.rpts` document (JSON); `data` is your payload — plain
   JSON, engine-agnostic.
-- Warnings keep evaluation honest: the runtime never invents data.
+- **Structured diagnostics (D018 / CE5)**: every signal is
+  `{ code, severity, nodeId?, path?, fieldPath?, message }`. An unsupported
+  construct is an `error` and `ok` is false; an absent **optional** value is the
+  explicit empty value with a `value.missing` warning; an absent **required**
+  value (declared by the data model, D019) is a `value.required` error. The code
+  table lives in [docs/RUNTIME.md](../../docs/RUNTIME.md#diagnostic-codes-d018--ce5).
 - PDF: two paths, one evaluation contract — `renderToHtml` + Paged.js + browser
   print for browser-class fidelity, `renderToPdf` for byte-direct output with
-  base-14 fonts (non-WinAnsi characters render as `?` with an
-  `unsupportedGlyphs` warning). See [RUNTIME.md](../../docs/RUNTIME.md).
+  base-14 fonts (non-WinAnsi characters render as `?` with a `pdf.glyphs`
+  warning). See [RUNTIME.md](../../docs/RUNTIME.md).
 
 ## Guarantees
 
 - **Pure**: no network calls, no telemetry, no persistence.
 - **Format-aware**: refuses `schemaVersion` values outside `supportedFormatVersions`.
-- **Honest**: degradation is reported via `warnings`, matching exporter conventions.
+- **Strict**: an unsupported construct is an `errors` entry and `ok: false` —
+  never a placeholder; optional absent values render explicitly empty with a
+  `value.missing` warning.
 
 The deployable single-page bundle (`rpt-studio: Bundle Runtime` in the extension)
 emits the same engine plus a runnable `index.html` sample.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

@@ -8,8 +8,8 @@ use rpt_core::{
     Meta, Mm, MmSigned, Node, NodeId, NodeKind, PageSetup, PageSize, ProjectIr, Repeat,
     SectionRole, Visibility,
 };
-use rpt_runtime_core::{render_to_html, render_to_pdf, RenderOptions, WarningCode};
-use serde_json::{json, Value};
+use rpt_runtime_core::{RenderOptions, render_to_html, render_to_pdf};
+use serde_json::{Value, json};
 
 fn frame(x: f64, y: f64, w: f64, h: f64) -> Frame {
     Frame::new(
@@ -165,15 +165,18 @@ fn positioned_html_pages_and_frames() {
     // nested boxes keep their own parent-relative frame offsets — the CSS box
     // tree adds the ancestor origins. body content (0, 8) → page (5, 13);
     // boxA's frame (10, 10) is relative to the body box, boxB's (30, 12) too.
-    assert!(out
-        .html
-        .contains("left:5mm;top:13mm;width:90mm;height:32mm"));
-    assert!(out
-        .html
-        .contains("left:10mm;top:10mm;width:40mm;height:10mm"));
-    assert!(out
-        .html
-        .contains("left:30mm;top:12mm;width:40mm;height:10mm"));
+    assert!(
+        out.html
+            .contains("left:5mm;top:13mm;width:90mm;height:32mm")
+    );
+    assert!(
+        out.html
+            .contains("left:10mm;top:10mm;width:40mm;height:10mm")
+    );
+    assert!(
+        out.html
+            .contains("left:30mm;top:12mm;width:40mm;height:10mm")
+    );
     // The negative child frame of `shifted` stays parent-relative.
     assert!(out.html.contains("left:-1.5mm;top:0mm;"));
     // Field value resolved inside its frame.
@@ -221,14 +224,16 @@ fn nested_section_ir() -> ProjectIr {
     ir.fields.clear();
     ir.bindings.clear();
     ir.document.frame = Some(frame(0.0, 0.0, 170.0, 257.0));
-    ir.document.children = Some(vec![framed(
-        node("posBody", NodeKind::Section),
-        frame(20.0, 80.0, 100.0, 20.0),
-    )
-    .with_children(vec![framed(
-        node("posNote", NodeKind::Text).with_text("Nested"),
-        frame(0.0, 0.0, 80.0, 6.0),
-    )])]);
+    ir.document.children = Some(vec![
+        framed(
+            node("posBody", NodeKind::Section),
+            frame(20.0, 80.0, 100.0, 20.0),
+        )
+        .with_children(vec![framed(
+            node("posNote", NodeKind::Text).with_text("Nested"),
+            frame(0.0, 0.0, 80.0, 6.0),
+        )]),
+    ]);
     ir.validate().expect("nested positioned fixture validates");
     ir
 }
@@ -249,9 +254,8 @@ fn nested_section_child_is_parent_relative_in_html_and_absolute_in_pdf() {
     // The child frame is (0, 0): it sits at the parent content-box origin and
     // must never be offset by the parent's page position again.
     assert!(
-        out.html.contains(
-            "data-node-id=\"posNote\" style=\"left:0mm;top:0mm;width:80mm;height:6mm;\""
-        ),
+        out.html
+            .contains("data-node-id=\"posNote\" style=\"left:0mm;top:0mm;width:80mm;height:6mm;\""),
         "{}",
         out.html
     );
@@ -351,9 +355,10 @@ fn positioned_repeat_breaks_whole_rows_and_stamps_roles() {
     );
     assert_eq!(out.html.matches("data-node-id=\"pageFoot\"").count(), 3);
     // Row 1 sits at the body top: content (0, 8) maps to page (5, 13) mm.
-    assert!(out
-        .html
-        .contains("left:5mm;top:13mm;width:90mm;height:12mm"));
+    assert!(
+        out.html
+            .contains("left:5mm;top:13mm;width:90mm;height:12mm")
+    );
     // Column math: single column → x always 5 mm page offset.
     assert!(out.html.contains(">a<"));
     assert!(out.html.contains(">f<"));
@@ -389,9 +394,10 @@ fn columns_fill_down_then_across() {
     let out = render_to_html(&ir, &data, &RenderOptions::default()).unwrap();
     println!("DEBUGHTML {}", out.html);
     // Body width 90 → columns 45 mm; column 2 x = 5 + 45 = 50 mm.
-    assert!(out
-        .html
-        .contains("left:50mm;top:13mm;width:90mm;height:12mm"));
+    assert!(
+        out.html
+            .contains("left:50mm;top:13mm;width:90mm;height:12mm")
+    );
     // All four rows fit in two columns on one page.
     assert!(out.html.contains("data-page=\"1\""));
     assert!(!out.html.contains("data-page=\"2\""));
@@ -429,7 +435,7 @@ fn overflow_of_nested_repeat_is_reported_not_clipped() {
     assert!(
         out.warnings
             .iter()
-            .any(|w| matches!(w.code, rpt_runtime_core::WarningCode::PositionedOverflow)),
+            .any(|w| w.code == rpt_runtime_core::codes::LAYOUT_OVERFLOW),
         "nested overflow must be reported: {:?}",
         out.warnings
     );
@@ -438,14 +444,16 @@ fn overflow_of_nested_repeat_is_reported_not_clipped() {
 }
 
 #[test]
-fn unbound_field_keeps_the_honest_placeholder() {
+fn absent_optional_field_renders_the_empty_value() {
     let ir = overlapping_ir();
     let out = render_to_html(&ir, &DATA, &RenderOptions::default()).unwrap();
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == rpt_runtime_core::WarningCode::UnboundField));
-    assert!(out.html.contains("not bound to a data field"));
+    assert!(out.ok);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::VALUE_MISSING)
+    );
+    assert!(out.html.contains("data-node-id=\"nameField\""));
 }
 
 #[test]
@@ -494,10 +502,7 @@ fn formatted_ir() -> ProjectIr {
             path: "amount".to_string(),
             kind: FieldType::Number,
             label: None,
-            format: Some(FieldFormat {
-                kind: FormatKind::Number,
-                pattern: "#,##0.00".to_string(),
-            }),
+            format: Some(FieldFormat::new(FormatKind::Number, "#,##0.00")),
             prompt: None,
             default: None,
             multi: None,
@@ -506,10 +511,7 @@ fn formatted_ir() -> ProjectIr {
             path: "when".to_string(),
             kind: FieldType::Date,
             label: None,
-            format: Some(FieldFormat {
-                kind: FormatKind::Date,
-                pattern: "dd/MM/yyyy".to_string(),
-            }),
+            format: Some(FieldFormat::new(FormatKind::Date, "dd/MM/yyyy")),
             prompt: None,
             default: None,
             multi: None,
@@ -518,25 +520,20 @@ fn formatted_ir() -> ProjectIr {
             path: "active".to_string(),
             kind: FieldType::Boolean,
             label: None,
-            format: Some(FieldFormat {
-                kind: FormatKind::Boolean,
-                pattern: "yesNo".to_string(),
-            }),
+            format: Some(FieldFormat::new(FormatKind::Boolean, "yesNo")),
             prompt: None,
             default: None,
             multi: None,
         },
     ];
     let leaf = |id: &str, y: f64| framed(node(id, NodeKind::Field), frame(0.0, y, 40.0, 6.0));
-    ir.document.children = Some(vec![framed(
-        node("body", NodeKind::Section),
-        frame(0.0, 0.0, 90.0, 40.0),
-    )
-    .with_children(vec![
-        leaf("amountField", 0.0),
-        leaf("whenField", 7.0),
-        leaf("activeField", 14.0),
-    ])]);
+    ir.document.children = Some(vec![
+        framed(node("body", NodeKind::Section), frame(0.0, 0.0, 90.0, 40.0)).with_children(vec![
+            leaf("amountField", 0.0),
+            leaf("whenField", 7.0),
+            leaf("activeField", 14.0),
+        ]),
+    ]);
     ir.bindings = vec![
         Binding {
             node_id: NodeId::new("amountField").unwrap(),
@@ -717,9 +714,13 @@ fn positioned_unresolved_guard_hides_with_warning() {
     });
     ir.validate().unwrap();
     let out = render_to_html(&ir, &json!({ "name": "Ada" }), &RenderOptions::default()).unwrap();
-    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
-    assert_eq!(out.warnings[0].code, WarningCode::VisibilityFailed);
-    assert!(!out.html.contains("unresolved-guarded"), "{}", out.html);
+    assert!(!out.ok);
+    assert!(out.html.is_empty());
+    assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+    assert_eq!(
+        out.errors[0].code,
+        rpt_runtime_core::codes::VISIBILITY_FAILED
+    );
 }
 
 // --- Images and tables (WP9, docs/FORMAT.md §Images/§Tables) -----------------
@@ -730,7 +731,7 @@ fn positioned_image_boxes_render_data_uris_and_warn_without() {
     ir.assets.push(rpt_core::Asset {
         id: "img-001122334455".to_string(),
         media_type: "image/png".to_string(),
-        data_base64: "aGVsbG8=".to_string(),
+        data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string(),
     });
     ir.document
         .children
@@ -758,33 +759,31 @@ fn positioned_image_boxes_render_data_uris_and_warn_without() {
         );
     ir.validate().unwrap();
     let out = render_to_html(&ir, &DATA, &RenderOptions::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
     assert!(
         out.html.contains(
-            "<img class=\"rs-image\" data-node-id=\"logo\" src=\"data:image/png;base64,aGVsbG8=\""
+            "<img class=\"rs-image\" data-node-id=\"logo\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\""
         ),
         "{}",
         out.html
     );
-    assert!(
-        out.html.contains(
-            "<!-- rpt-studio: image \"emptyPic\" carries no asset data; the box renders empty -->"
-        ),
-        "{}",
-        out.html
-    );
+    assert!(out.html.contains("data-node-id=\"emptyPic\""));
+    assert!(out.html.contains("rs-image--empty"));
     let missing = out
         .warnings
         .iter()
         .find(|w| w.node_id == "emptyPic")
-        .expect("the placement without data warns");
-    assert_eq!(missing.code, WarningCode::MissingAsset);
+        .expect("the placement without a source warns");
+    assert_eq!(missing.code, rpt_runtime_core::codes::VALUE_MISSING);
 
-    // PDF: the placement without data draws nothing (no invented bytes).
+    // PDF: the placement without a source draws nothing (no invented bytes).
     let pdf = render_to_pdf(&ir, &DATA, &RenderOptions::default()).unwrap();
-    assert!(pdf
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::MissingAsset));
+    assert!(pdf.ok, "{:?}", pdf.errors);
+    assert!(
+        pdf.warnings
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::VALUE_MISSING)
+    );
 }
 
 #[test]
@@ -804,9 +803,11 @@ fn positioned_tables_render_grids_with_cell_values() {
                     columns: vec![Mm::from_f64(20.0).unwrap(), Mm::from_f64(20.0).unwrap()],
                     rows: vec![rpt_core::TableRow {
                         cells: vec![rpt_core::TableCell {
-                            children: vec![Node::text("headCell", "Sku")
-                                .unwrap()
-                                .framed(frame(0.0, 0.0, 10.0, 5.0))],
+                            children: vec![
+                                Node::text("headCell", "Sku")
+                                    .unwrap()
+                                    .framed(frame(0.0, 0.0, 10.0, 5.0)),
+                            ],
                             col_span: Some(2),
                             row_span: None,
                             style_hints: Some(

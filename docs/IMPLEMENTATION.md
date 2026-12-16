@@ -24,10 +24,12 @@ DevExpress .repx┘                            │
                                              └─► Client runtime (@rpt-studio/runtime)
 ```
 
-The IR is the only shared contract. Importers lower legacy constructs into it
-(or record an honest ledger entry); exporters and the runtime consume it. The
-designer never depends on an ERP schema, a database connection or a typed
-DataSet.
+The IR is the only shared contract. Importers lower legacy constructs into it;
+a construct that cannot be lowered is a structured error, never a placeholder
+(D018), and the ledger records what the source contained as an audit. Exporters
+and the runtime consume it. The core never opens connections or executes
+queries; a neutral data model (D019) is part of the reportset and is the binding
+source. No ERP-specific schema or vendor runtime is coupled.
 
 ## 2. Workspace layout
 
@@ -87,12 +89,13 @@ All seven importers are implemented in `rpt-import-core` and exposed through
 | DevExpress `.repx` | `rpt-studio.importRepx` | Detail bands, expressions, groups, page info. |
 
 Every import writes `import-report.json` beside the reportset and an
-`ir.losses[]` ledger. The coverage contract is D014: every catalogued construct
-either executes end to end in the designer, exporters and runtime, or carries an
-`Open` entry with its source payload, or an `OutOfScope` entry for one of the
-four closed reasons (host data, font license, foreign runtime, native library).
-The corpus gate is `crates/rpt-import-core/tests/fidelity.rs`; the per-row
-review is [LOSS-MAP.md](LOSS-MAP.md).
+`ir.losses[]` ledger. The coverage contract is D018 (superseding D014's
+acceptance language): every catalogued construct either executes end to end in
+the designer, exporters and runtime, or is `OutOfScope` for one of the four
+external boundaries (host data, font license, foreign runtime, native library).
+`Open` is a defect, not a state: the gate (`crates/rpt-import-core/tests/fidelity.rs`)
+requires zero `Open` rows on the pinned corpus (D018 / CE6); the per-row review is
+[LOSS-MAP.md](LOSS-MAP.md).
 
 ## 5. Designer (custom editor)
 
@@ -166,7 +169,7 @@ Losses, Problems, Actions**.
   through a native save dialog and offers Open file / Reveal.
 
 The PDF writer is pure WASM, deterministic, base-14 fonts only; non-WinAnsi
-glyphs degrade honestly with an `unsupportedGlyphs` warning (D011).
+glyphs degrade to `?` with an `unsupportedGlyphs` warning (D011).
 
 ## 8. Exporters
 
@@ -304,7 +307,7 @@ The chain for every change:
 The repo is source-first: nothing under `extension/vendor/`,
 `extension/runtime/wasm/`, `extension/runtime/dist/`, `extension/webview/dist/`
 or `extension/dist/` is tracked — the compiled wasm and the bundles are
-generated build artifacts (`.gitignore`). A fresh clone
+generated build artifacts (`.gitignore`, `TODO.md` §0). A fresh clone
 builds them in this order:
 
 ```bash

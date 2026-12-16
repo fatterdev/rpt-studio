@@ -30,6 +30,68 @@ pub enum GroupBandKind {
     Footer,
 }
 
+/// The group pagination options as the exporter declares them (D018 / CE3,
+/// docs/FORMAT.md §Groups): the host group walker applies the data attributes;
+/// `startNewPage` also emits the CSS `break-before: page` equivalent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupOptionsExport {
+    pub keep_together: bool,
+    pub start_new_page: bool,
+    pub visible_groups_per_page: Option<u32>,
+    pub union: rpt_core::v2::GroupUnion,
+    pub min_height_to_start_new_page_mm: Option<u32>,
+    pub reset_page_number: bool,
+    /// Calendar-period bucketing (PR5, docs/FORMAT.md §Groups): the host
+    /// buckets the key value to its period start before sorting/breaking.
+    pub period: Option<rpt_core::v2::GroupPeriod>,
+}
+
+impl GroupOptionsExport {
+    fn is_default(&self) -> bool {
+        !self.keep_together
+            && !self.start_new_page
+            && self.visible_groups_per_page.is_none()
+            && self.union == rpt_core::v2::GroupUnion::None
+            && self.min_height_to_start_new_page_mm.is_none()
+            && !self.reset_page_number
+            && self.period.is_none()
+    }
+
+    fn attrs(&self, group_id: &str) -> String {
+        let mut attrs = format!(
+            "class=\"rs-group-options\" data-group=\"{}\"",
+            crate::css::escape_html(group_id)
+        );
+        if self.keep_together {
+            attrs.push_str(" data-keep-together=\"true\"");
+        }
+        if self.start_new_page {
+            attrs.push_str(" data-start-new-page=\"true\" style=\"break-before: page\"");
+        }
+        if let Some(cap) = self.visible_groups_per_page {
+            attrs.push_str(&format!(" data-visible-groups-per-page=\"{cap}\""));
+        }
+        if self.union != rpt_core::v2::GroupUnion::None {
+            let union = match self.union {
+                rpt_core::v2::GroupUnion::WithFirstDetail => "withFirstDetail",
+                rpt_core::v2::GroupUnion::OnEveryPage => "onEveryPage",
+                rpt_core::v2::GroupUnion::None => "none",
+            };
+            attrs.push_str(&format!(" data-union=\"{union}\""));
+        }
+        if let Some(mm) = self.min_height_to_start_new_page_mm {
+            attrs.push_str(&format!(" data-min-height-to-start-new-page-mm=\"{mm}\""));
+        }
+        if self.reset_page_number {
+            attrs.push_str(" data-reset-page-number=\"true\"");
+        }
+        if let Some(period) = self.period {
+            attrs.push_str(&format!(" data-group-period=\"{}\"", period.as_str()));
+        }
+        attrs
+    }
+}
+
 /// Placement box in millimetres (context-relative: absolute against the page
 /// content box for top-level items, against the nearest positioned ancestor
 /// box otherwise — CSS resolves it).
@@ -59,7 +121,7 @@ pub enum Ev {
     /// Visibility guard wrapper (D014 / WP7, docs/FORMAT.md §Visibility):
     /// opened before the wrapped node's events and closed right after them.
     /// `expr: None` = the unresolved guard (`expr: null` in the registry): the
-    /// exporter emits only the honest comment — the node is not emitted (it
+    /// exporter emits only the comment — the node is not emitted (it
     /// stays hidden, matching the runtime).
     OpenVisibility {
         id: String,
@@ -73,6 +135,10 @@ pub enum Ev {
     OpenGroupBand {
         group_id: String,
         kind: GroupBandKind,
+        /// The group pagination options (D018 / CE3): exported as the host
+        /// walker's declaration (data attributes + the `startNewPage` CSS
+        /// page-break equivalent).
+        options: GroupOptionsExport,
     },
     /// Row filter wrapper (D014 / WP11, docs/FORMAT.md §Filters): opened
     /// before the repeat's row events and closed right after them — the
@@ -89,7 +155,7 @@ pub enum Ev {
         hints: Option<NodeStyle>,
     },
     /// The exporter wraps the box in its conditional syntax; `None` = unbound
-    /// conditional (children once + honest placeholder comment).
+    /// conditional (the strict pass reports `condition.operator`).
     OpenConditional {
         id: String,
         box_: BoxMm,
@@ -111,8 +177,12 @@ pub enum Ev {
         enclosing: Option<String>,
     },
     /// One row of the innermost repeat: `position: relative` box, height =
-    /// stride; children place at their frame offsets inside it.
-    OpenRow,
+    /// the grown row extent (PR3: the stride, or a `canGrow` child container's
+    /// authored content extent when larger); children place at their frame
+    /// offsets inside it.
+    OpenRow {
+        height: f64,
+    },
     Close,
     Text {
         id: String,
@@ -125,7 +195,7 @@ pub enum Ev {
     },
     /// Image leaf (D014 / WP9, docs/FORMAT.md §Images): the resolved data
     /// URI of the referenced asset, `None` = a placement without data (the
-    /// exporter emits the honest placeholder).
+    /// exporter reports it as a strict construct error).
     Image {
         id: String,
         box_: BoxMm,
@@ -147,7 +217,7 @@ pub enum Ev {
         id: String,
         box_: BoxMm,
         hints: Option<NodeStyle>,
-        /// Binding path (`None` = unbound: honest placeholder).
+        /// Binding path (`None` = unbound: strict `field.unbound` error).
         path: Option<String>,
         /// Lowered script source (`Some` = the data source is a Rhai script:
         /// the exporter emits the engine call — D014 / WP5).
@@ -169,7 +239,7 @@ pub enum Ev {
         id: String,
         box_: BoxMm,
         hints: Option<NodeStyle>,
-        /// Binding path (`None` = unbound: honest placeholder).
+        /// Binding path (`None` = unbound: strict `field.unbound` error).
         path: Option<String>,
         /// Lowered script source (`Some` = the data source is a Rhai script:
         /// the exporter emits the engine call — D014 / WP5).
@@ -184,7 +254,7 @@ pub enum Ev {
         id: String,
         box_: BoxMm,
         hints: Option<NodeStyle>,
-        /// Binding path (`None` = unbound: honest placeholder).
+        /// Binding path (`None` = unbound: strict `field.unbound` error).
         path: Option<String>,
         /// Lowered script source (`Some` = the data source is a Rhai script:
         /// the exporter emits the engine call — D014 / WP5).
@@ -206,6 +276,27 @@ pub enum Ev {
     /// def against the host data to the rendered SVG — the template never
     /// aggregates. No binding: the def paths are the data source.
     Chart {
+        id: String,
+        box_: BoxMm,
+        hints: Option<NodeStyle>,
+    },
+    /// Gauge leaf (D018 / CE3, docs/FORMAT.md §Gauge): the wrapper box carries
+    /// the geometry; the engine call resolves the value and draws the dial/bar.
+    Gauge {
+        id: String,
+        box_: BoxMm,
+        hints: Option<NodeStyle>,
+    },
+    /// Sparkline leaf (D018 / CE3, docs/FORMAT.md §Sparkline): the wrapper box
+    /// carries the geometry; the engine call aggregates and draws the strip.
+    Sparkline {
+        id: String,
+        box_: BoxMm,
+        hints: Option<NodeStyle>,
+    },
+    /// Map leaf (D018 / CE3, docs/FORMAT.md §Map): the wrapper box carries the
+    /// geometry; the engine call projects the host GeoJSON features.
+    Map {
         id: String,
         box_: BoxMm,
         hints: Option<NodeStyle>,
@@ -250,7 +341,10 @@ fn frame_of(node: &ResolvedNode) -> Option<&Frame> {
         | ResolvedNode::Checkbox { frame, .. }
         | ResolvedNode::Barcode { frame, .. }
         | ResolvedNode::Crosstab { frame, .. }
-        | ResolvedNode::Chart { frame, .. } => frame.as_ref(),
+        | ResolvedNode::Chart { frame, .. }
+        | ResolvedNode::Gauge { frame, .. }
+        | ResolvedNode::Sparkline { frame, .. }
+        | ResolvedNode::Map { frame, .. } => frame.as_ref(),
     }
 }
 
@@ -353,7 +447,6 @@ pub fn walk(document: &ExportDocument) -> Vec<Ev> {
 /// Emit one node at its placement box; `alias` is the innermost active loop
 /// alias (row children and their conditions carry it). `assets` maps asset
 /// ids to data URIs for image leaves (WP9).
-#[allow(clippy::too_many_arguments)]
 fn emit_node(
     node: &ResolvedNode,
     box_: BoxMm,
@@ -373,7 +466,10 @@ fn emit_node(
         | ResolvedNode::Checkbox { id, .. }
         | ResolvedNode::Barcode { id, .. }
         | ResolvedNode::Crosstab { id, .. }
-        | ResolvedNode::Chart { id, .. } => id.clone(),
+        | ResolvedNode::Chart { id, .. }
+        | ResolvedNode::Gauge { id, .. }
+        | ResolvedNode::Sparkline { id, .. }
+        | ResolvedNode::Map { id, .. } => id.clone(),
     };
     let hints = match node {
         ResolvedNode::Section { style_hints, .. }
@@ -386,11 +482,14 @@ fn emit_node(
         | ResolvedNode::Checkbox { style_hints, .. }
         | ResolvedNode::Barcode { style_hints, .. }
         | ResolvedNode::Crosstab { style_hints, .. }
-        | ResolvedNode::Chart { style_hints, .. } => style_hints.clone(),
+        | ResolvedNode::Chart { style_hints, .. }
+        | ResolvedNode::Gauge { style_hints, .. }
+        | ResolvedNode::Sparkline { style_hints, .. }
+        | ResolvedNode::Map { style_hints, .. } => style_hints.clone(),
     };
     // Visibility guard (D014 / WP7, docs/FORMAT.md §Visibility): the lowered
     // script wraps the node's events (OpenVisibility … Close); an unresolved
-    // guard emits only the honest comment — the node is not emitted at all
+    // guard emits only the comment — the node is not emitted at all
     // (it stays hidden, matching the runtime).
     let guard = node_visibility(node).map(|v| v.expr.as_ref().map(|e| e.source.clone()));
     if let Some(guard) = &guard {
@@ -400,6 +499,21 @@ fn emit_node(
         });
         if guard.is_none() {
             return;
+        }
+    }
+    // PR3 (docs/FORMAT.md §Layout behavior tokens): a growable container's
+    // static height is the children's authored extent — the export materializes
+    // it (leaves keep `height:auto` for the host surface).
+    let mut box_ = box_;
+    let mut hints = hints;
+    let container = matches!(
+        node,
+        ResolvedNode::Section { .. } | ResolvedNode::Conditional { .. }
+    );
+    if container && hints.as_ref().is_some_and(NodeStyle::can_grow) {
+        box_.height = grown_container_height(node);
+        if let Some(style) = hints.as_mut() {
+            style.can_grow = None;
         }
     }
     match node {
@@ -455,6 +569,7 @@ fn emit_node(
                     evs.push(Ev::OpenGroupBand {
                         group_id: group.id.clone(),
                         kind: GroupBandKind::Header,
+                        options: group_options_export(group),
                     });
                     emit_node(
                         header,
@@ -481,7 +596,9 @@ fn emit_node(
             }
             // One row template; children are row-relative (row box = the
             // repeat's frame box; the row div is position: relative).
-            evs.push(Ev::OpenRow);
+            evs.push(Ev::OpenRow {
+                height: grown_row_height(node),
+            });
             for child in children_of(node) {
                 let child_box = frame_of(child)
                     .map(|f| BoxMm::from_frame(f, f.x.as_f64(), f.y.as_f64()))
@@ -502,6 +619,7 @@ fn emit_node(
                     evs.push(Ev::OpenGroupBand {
                         group_id: group.id.clone(),
                         kind: GroupBandKind::Footer,
+                        options: group_options_export(group),
                     });
                     emit_node(
                         footer,
@@ -596,6 +714,21 @@ fn emit_node(
             // aggregates).
             evs.push(Ev::Chart { id, box_, hints });
         }
+        ResolvedNode::Gauge { .. } => {
+            // D018 / CE3 (docs/FORMAT.md §Gauge): the wrapper box carries the
+            // geometry; the engine call resolves the value and draws the dial.
+            evs.push(Ev::Gauge { id, box_, hints });
+        }
+        ResolvedNode::Sparkline { .. } => {
+            // D018 / CE3 (docs/FORMAT.md §Sparkline): the wrapper box carries
+            // the geometry; the engine call aggregates and draws the strip.
+            evs.push(Ev::Sparkline { id, box_, hints });
+        }
+        ResolvedNode::Map { .. } => {
+            // D018 / CE3 (docs/FORMAT.md §Map): the wrapper box carries the
+            // geometry; the engine call projects the host GeoJSON features.
+            evs.push(Ev::Map { id, box_, hints });
+        }
     }
     // Close the visibility wrapper opened above (unresolved guards returned
     // early — the comment replaced the node).
@@ -627,6 +760,20 @@ fn emit_children(
     }
 }
 
+/// The group pagination options in exporter shape (D018 / CE3).
+fn group_options_export(group: &crate::resolve::ResolvedGroup) -> GroupOptionsExport {
+    GroupOptionsExport {
+        keep_together: group.keep_together,
+        start_new_page: group.start_new_page,
+        visible_groups_per_page: group.visible_groups_per_page,
+        union: group.union,
+        min_height_to_start_new_page_mm: (group.min_height_to_start_new_page > 0.0)
+            .then(|| group.min_height_to_start_new_page.ceil() as u32),
+        reset_page_number: group.reset_page_number,
+        period: group.period,
+    }
+}
+
 /// The band box of a group band: its frame position relative to the repeat
 /// box (the band's own frame origin — the export keeps the source geometry).
 fn band_box(band: &ResolvedNode) -> BoxMm {
@@ -644,6 +791,9 @@ fn band_box(band: &ResolvedNode) -> BoxMm {
 /// Per-exporter template syntax hooks. The repeat/conditional hooks receive
 /// the ready `<div …>` open tag so attribute-carrying targets (Vue `v-for`,
 /// Razor blocks) compose without re-deriving classes/styles.
+pub type OpenCondition =
+    fn(condition: &Condition, alias: Option<&str>, div: &str) -> Option<(Vec<String>, String)>;
+
 pub struct Syntax {
     /// Lines opening one repeat loop (the div tag included, in order) plus the
     /// matching close line.
@@ -651,9 +801,8 @@ pub struct Syntax {
         fn(enclosing: Option<&str>, collection: &str, alias: &str, div: &str) -> Vec<String>,
     pub close_repeat: fn() -> String,
     /// `(open lines, close line)`; `None` → unbound/unsupported condition (the
-    /// caller renders the honest placeholder instead).
-    pub open_condition:
-        fn(condition: &Condition, alias: Option<&str>, div: &str) -> Option<(Vec<String>, String)>,
+    /// caller reports the strict construct error instead).
+    pub open_condition: OpenCondition,
     /// Visibility guard wrapper (D014 / WP7, docs/FORMAT.md §Visibility):
     /// `(open lines, close line)` — the shared walker wraps the guarded node's
     /// events between them. The engine call references the node id; the guard
@@ -670,8 +819,17 @@ pub struct Syntax {
     /// target's if-construct over the engine call by repeat id (truthy keeps
     /// the row); the source record selection never appears in the template.
     pub open_filter: fn(node_id: &str) -> (Vec<String>, String),
+    /// The conditional-style engine call (PR5, docs/FORMAT.md §Conditional
+    /// styles): the target references the engine-computed CSS declarations by
+    /// node id — the rule scripts never appear in the template.
+    pub style_when: fn(node_id: &str) -> String,
     /// The leaf template expression for a bound field (`None` → placeholder).
     pub field: fn(path: &str, alias: Option<&str>) -> Option<String>,
+    /// The value expression of an inline dynamic run (PR2, docs/FORMAT.md
+    /// §Runs): the host resolves the run's `fieldPath`/`expr` by the composite
+    /// key `<textNodeId>#<runIndex>` (0-based) with the same binding rules a
+    /// field node uses — never the source formula, never a placeholder.
+    pub run: fn(key: &str) -> String,
     /// The engine call for a script binding (`bindings[].expr`, D014 WP5): the
     /// target references the engine-computed value by node id — never the
     /// source formula string.
@@ -688,7 +846,7 @@ pub struct Syntax {
     /// The native checkbox `checked` slot (D014 / WP10, docs/FORMAT.md
     /// §Checkbox): the target's truthiness conditional over the value binding
     /// (leading space included). An empty string = unbound — the caller emits
-    /// the honest placeholder comment next to the unchecked input.
+    /// the strict construct error next to the unchecked input.
     pub checkbox:
         fn(node_id: &str, path: Option<&str>, expr: Option<&str>, alias: Option<&str>) -> String,
     /// The engine call for a barcode leaf (D014 / WP10, docs/FORMAT.md
@@ -706,12 +864,39 @@ pub struct Syntax {
     /// rendered SVG markup by node id — the template never aggregates, never
     /// re-derives the geometry.
     pub chart: fn(node_id: &str) -> String,
+    /// The engine call for a gauge leaf (D018 / CE3, docs/FORMAT.md §Gauge):
+    /// the host resolves the value and draws the dial/bar by node id.
+    pub gauge: fn(node_id: &str) -> String,
+    /// The engine call for a sparkline leaf (D018 / CE3, docs/FORMAT.md
+    /// §Sparkline): the host aggregates and draws the strip by node id.
+    pub sparkline: fn(node_id: &str) -> String,
+    /// The engine call for a map leaf (D018 / CE3, docs/FORMAT.md §Map): the
+    /// host projects the GeoJSON features and draws the choropleth by node id.
+    pub map: fn(node_id: &str) -> String,
+}
+
+/// Rich runs → target HTML with the inline dynamic runs bound to the target's
+/// engine call (PR2, docs/FORMAT.md §Runs): the composite key
+/// `<textNodeId>#<runIndex>` is the dictionary key the host fills. The
+/// paragraph wrappers and per-run spans are the shared generator's.
+pub fn runs_to_html_with_syntax(
+    node_id: &str,
+    runs: &[rpt_core::TextRun],
+    syntax: &Syntax,
+) -> String {
+    crate::css::runs_to_html_with_literal(runs, &mut |text| (syntax.text)(text), &mut |_, index| {
+        Some((syntax.run)(&format!("{node_id}#{index}")))
+    })
 }
 
 /// Renders the positioned events to an HTML body with the shared conventions
 /// (rs-* classes, absolute mm boxes). Exporters embed it in their document
 /// shell unchanged.
-pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
+pub fn render_positioned(
+    document: &ExportDocument,
+    syntax: &Syntax,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> String {
     let events = walk(document);
     let mut out: Vec<String> = Vec::new();
     // Open-wrapper stack: (kind, stride, extra close line) with kind
@@ -722,11 +907,25 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
     // filter (no div of its own — the target's if-construct over the engine
     // call wraps the row events).
     let mut wrappers: Vec<(u8, f64, String)> = Vec::new();
+    let style_suffix = |id: &str| -> String {
+        if document.style_when_nodes.contains(id) {
+            (syntax.style_when)(id)
+        } else {
+            String::new()
+        }
+    };
     for ev in events {
         match ev {
-            Ev::OpenGroupBand { group_id, kind } => {
+            Ev::OpenGroupBand {
+                group_id,
+                kind,
+                options,
+            } => {
                 let (open, close) = (syntax.open_group_band)(&group_id, kind);
                 out.extend(open);
+                if !options.is_default() {
+                    out.push(format!("<div {}></div>", options.attrs(&group_id)));
+                }
                 wrappers.push((4, 0.0, close));
             }
             Ev::OpenFilter { id, expr: _ } => {
@@ -737,25 +936,20 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 out.extend(open);
                 wrappers.push((5, 0.0, close));
             }
-            Ev::OpenVisibility { id, expr } => match expr {
-                Some(expr) => {
+            Ev::OpenVisibility { id, expr } => {
+                if let Some(expr) = expr {
                     let (open, close) = (syntax.open_visibility)(&id, &expr);
                     out.extend(open);
                     wrappers.push((3, 0.0, close));
                 }
-                None => {
-                    // Unresolved guard (`expr: null`): the node stays hidden
-                    // behind the honest comment — nothing else is emitted.
-                    out.push(format!(
-                        "<!-- rpt-studio: visibility \"{id}\" could not be lowered to Rhai; the object stays hidden -->"
-                    ));
-                }
-            },
+                // An unresolved guard is a strict pre-validation error; the
+                // export fails before this point (no placeholder).
+            }
             Ev::OpenSection { id, box_, hints } => {
                 out.push(format!(
                     "<div class=\"rs-abs rs-section\" data-node-id=\"{}\"{}>",
                     html_escape(&id),
-                    style_tag(box_, &hints, true)
+                    style_tag(box_, &hints, true, &style_suffix(&id))
                 ));
                 wrappers.push((0, 0.0, String::new()));
             }
@@ -769,7 +963,7 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 let cond_div = format!(
                     "<div class=\"rs-abs rs-conditional\" data-node-id=\"{}\"{}>",
                     html_escape(&id),
-                    style_tag(box_, &hints, true)
+                    style_tag(box_, &hints, true, &style_suffix(&id))
                 );
                 let extra_close = match &condition {
                     Some(c) => match (syntax.open_condition)(c, alias.as_deref(), &cond_div) {
@@ -777,22 +971,9 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                             out.extend(lines);
                             close
                         }
-                        None => {
-                            // Unsupported operator: children once + honest comment.
-                            out.push(format!(
-                                "<!-- rpt-studio: condition \"{id}\" uses an operator this exporter does not support; rendering children once -->"
-                            ));
-                            out.push(cond_div);
-                            String::new()
-                        }
+                        None => String::new(),
                     },
-                    None => {
-                        out.push(format!(
-                            "<!-- rpt-studio: condition \"{id}\" is unbound (no conditions entry); rendering children once -->"
-                        ));
-                        out.push(cond_div);
-                        String::new()
-                    }
+                    None => String::new(),
                 };
                 wrappers.push((1, 0.0, extra_close));
             }
@@ -809,14 +990,11 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 let div = format!(
                     "<div class=\"rs-abs rs-repeat\" data-node-id=\"{}\"{}>",
                     html_escape(&id),
-                    style_tag(box_, &hints, false)
+                    style_tag(box_, &hints, false, &style_suffix(&id))
                 );
                 if collection.is_empty() {
-                    out.push(format!(
-                        "<!-- rpt-studio: repeat \"{id}\" has no collectionPath; rendering children once -->"
-                    ));
-                    out.push(div);
-                    wrappers.push((0, 0.0, String::new()));
+                    // A repeat without a collection is a strict pre-validation
+                    // error; nothing is emitted (no placeholder).
                 } else {
                     let lines =
                         (syntax.open_repeat)(enclosing.as_deref(), &collection, alias, &div);
@@ -824,17 +1002,10 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                     wrappers.push((2, stride, (syntax.close_repeat)()));
                 }
             }
-            Ev::OpenRow => {
-                // The row height is the innermost repeat's stride.
-                let stride = wrappers
-                    .iter()
-                    .rev()
-                    .find(|(kind, _, _)| *kind == 2)
-                    .map(|(_, stride, _)| *stride)
-                    .unwrap_or(0.0);
+            Ev::OpenRow { height } => {
                 out.push(format!(
                     "<div class=\"rs-row\" style=\"position:relative;height:{}mm;\">",
-                    mm_num(stride)
+                    mm_num(height)
                 ));
                 wrappers.push((0, 0.0, String::new()));
             }
@@ -859,15 +1030,16 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 runs,
             } => {
                 let body = match &runs {
-                    // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the shared
-                    // generator (spans + `<br>` for the `"\n"` runs).
-                    Some(runs) => crate::css::runs_to_html(runs),
+                    // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the
+                    // shared generator; inline dynamic runs emit the target's
+                    // engine call keyed by `<textNodeId>#<runIndex>`.
+                    Some(runs) => runs_to_html_with_syntax(&id, runs, syntax),
                     None => html_escape(&text),
                 };
                 out.push(format!(
                     "<p class=\"rs-abs rs-text\" data-node-id=\"{}\"{}>{}</p>",
                     html_escape(&id),
-                    style_tag(box_, &hints, false),
+                    style_tag(box_, &hints, false, &style_suffix(&id)),
                     body
                 ));
             }
@@ -879,21 +1051,21 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
             } => {
                 // D014 / WP9 (docs/FORMAT.md §Images): the data URI is already
                 // resolved by the walker; a placement without data emits the
-                // honest comment and an empty box.
-                let style = style_tag(box_, &hints, true);
-                out.push(match asset {
-                    Some(uri) => format!(
+                // comment and an empty box.
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
+                match asset {
+                    Some(uri) => out.push(format!(
                         "<img class=\"rs-abs rs-image\" data-node-id=\"{}\" src=\"{}\"{}>",
                         html_escape(&id),
                         html_escape(&uri),
                         style
-                    ),
-                    None => format!(
-                        "<!-- rpt-studio: image \"{id}\" carries no asset data; the box renders empty -->\n<img class=\"rs-abs rs-image\" data-node-id=\"{}\"{}>",
+                    )),
+                    None => out.push(format!(
+                        "<span class=\"rs-abs rs-image rs-image--empty\" data-node-id=\"{}\"{}></span>",
                         html_escape(&id),
                         style
-                    ),
-                });
+                    )),
+                }
             }
             Ev::Table {
                 id,
@@ -910,8 +1082,9 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                     alias: alias.as_deref(),
                     assets: &document.assets,
                     totals: &document.totals_by_node,
+                    diagnostics: &mut *diagnostics,
                 };
-                let style = style_tag(box_, &hints, true);
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
                 out.push(crate::tables::table_html(&id, &table, &mut emit, &style));
             }
             Ev::Field {
@@ -927,7 +1100,7 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 let tag = format!(
                     "<span class=\"rs-abs rs-field\" data-node-id=\"{}\"{}>",
                     html_escape(&id),
-                    style_tag(box_, &hints, true)
+                    style_tag(box_, &hints, true, &style_suffix(&id))
                 );
                 if let Some(total_id) = &total {
                     // Engine call, never a re-implementation and never the
@@ -947,16 +1120,20 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                     out.push(format!("{tag}{}</span>", (syntax.format_field)(&id)));
                     continue;
                 }
-                match &path {
-                    Some(path) => match (syntax.field)(path, alias.as_deref()) {
-                        Some(expr) => out.push(format!("{tag}{expr}</span>")),
-                        None => out.push(format!(
-                            "{tag}</span><!-- rpt-studio: field \"{id}\" path could not be mapped -->"
-                        )),
-                    },
-                    None => out.push(format!(
-                        "<!-- rpt-studio: field \"{id}\" is not bound to a data field -->{tag}</span>"
-                    )),
+                if let Some(path) = &path {
+                    match (syntax.field)(path, alias.as_deref()) {
+                    Some(expr) => out.push(format!("{tag}{expr}</span>")),
+                    None => diagnostics.push(
+                        rpt_core::Diagnostic::error(
+                            rpt_core::diagnostic::codes::FIELD_UNMAPPED,
+                            format!(
+                                "field \"{id}\" path {path:?} cannot be mapped to the target expression"
+                            ),
+                        )
+                        .at_node(id)
+                        .at_field(path.as_str()),
+                    ),
+                }
                 }
             }
             Ev::Checkbox {
@@ -969,17 +1146,9 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
             } => {
                 // D014 / WP10 (docs/FORMAT.md §Checkbox): the native input with
                 // the target's truthiness conditional over the value binding —
-                // unbound emits the honest comment + unchecked box.
+                // unbound emits the comment + unchecked box.
                 let slot =
                     (syntax.checkbox)(&id, path.as_deref(), expr.as_deref(), alias.as_deref());
-                let slot = if slot.is_empty() {
-                    out.push(format!(
-                        "<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                    ));
-                    String::new()
-                } else {
-                    slot
-                };
                 out.push(crate::checkbox::checkbox_html(
                     &id,
                     &style_decls(box_, &hints, true),
@@ -997,13 +1166,9 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 // D014 / WP10 (docs/FORMAT.md §Barcode): the wrapper box
                 // carries the geometry; the engine call inside resolves the
                 // node's value and symbology to the SVG. Unbound emits the
-                // honest comment + empty box.
-                let style = style_tag(box_, &hints, true);
-                if path.is_none() && expr.is_none() {
-                    out.push(format!(
-                        "<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->\n<div class=\"rs-abs rs-barcode\" data-node-id=\"{id}\"{style}></div>"
-                    ));
-                } else {
+                // comment + empty box.
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
+                if path.is_some() || expr.is_some() {
                     out.push(format!(
                         "<div class=\"rs-abs rs-barcode\" data-node-id=\"{id}\"{style}>{}</div>",
                         (syntax.barcode)(&id)
@@ -1014,7 +1179,7 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 // D014 / WP10 (docs/FORMAT.md §Crosstab): the wrapper box
                 // carries the geometry; the engine call inside resolves the
                 // node's def against the host data to the rendered table.
-                let style = style_tag(box_, &hints, true);
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
                 out.push(format!(
                     "<div class=\"rs-abs rs-crosstab\" data-node-id=\"{id}\"{style}>{}</div>",
                     (syntax.crosstab)(&id)
@@ -1024,10 +1189,31 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
                 // D014 / WP10 (docs/FORMAT.md §Chart): the wrapper box
                 // carries the geometry; the engine call inside resolves the
                 // node's def against the host data to the rendered SVG.
-                let style = style_tag(box_, &hints, true);
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
                 out.push(format!(
                     "<div class=\"rs-abs rs-chart\" data-node-id=\"{id}\"{style}>{}</div>",
                     (syntax.chart)(&id)
+                ));
+            }
+            Ev::Gauge { id, box_, hints } => {
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
+                out.push(format!(
+                    "<div class=\"rs-abs rs-gauge\" data-node-id=\"{id}\"{style}>{}</div>",
+                    (syntax.gauge)(&id)
+                ));
+            }
+            Ev::Sparkline { id, box_, hints } => {
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
+                out.push(format!(
+                    "<div class=\"rs-abs rs-sparkline\" data-node-id=\"{id}\"{style}>{}</div>",
+                    (syntax.sparkline)(&id)
+                ));
+            }
+            Ev::Map { id, box_, hints } => {
+                let style = style_tag(box_, &hints, true, &style_suffix(&id));
+                out.push(format!(
+                    "<div class=\"rs-abs rs-map\" data-node-id=\"{id}\"{style}>{}</div>",
+                    (syntax.map)(&id)
                 ));
             }
         }
@@ -1038,13 +1224,14 @@ pub fn render_positioned(document: &ExportDocument, syntax: &Syntax) -> String {
 /// The cell emitter for positioned tables (D014 / WP9, docs/FORMAT.md
 /// §Tables): cell leaves speak the target's Syntax (field/expr/format/total)
 /// with the loop alias active at the table; a container child inside a cell
-/// renders the honest comment (cells carry leaf content — the runtime's
+/// renders the comment (cells carry leaf content — the runtime's
 /// positioned backend evaluates leaves the same way).
 struct PositionedCellEmit<'s> {
     syntax: &'s Syntax,
     alias: Option<&'s str>,
     assets: &'s HashMap<String, String>,
     totals: &'s HashMap<String, String>,
+    diagnostics: &'s mut Vec<rpt_core::Diagnostic>,
 }
 
 impl CellEmit for PositionedCellEmit<'_> {
@@ -1069,7 +1256,14 @@ impl CellEmit for PositionedCellEmit<'_> {
     fn cell_child(&mut self, node: &ResolvedNode, out: &mut Vec<String>) {
         match node {
             ResolvedNode::Text { text, runs, .. } => match runs {
-                Some(runs) => out.push(crate::css::runs_to_html(runs)),
+                Some(runs) => {
+                    let syntax = self.syntax;
+                    out.push(crate::positioned::runs_to_html_with_syntax(
+                        node_id(node),
+                        runs,
+                        syntax,
+                    ));
+                }
                 None => out.push((self.syntax.text)(text)),
             },
             ResolvedNode::Field {
@@ -1086,22 +1280,28 @@ impl CellEmit for PositionedCellEmit<'_> {
                 } else if format.is_some() && path.is_some() {
                     out.push((self.syntax.format_field)(id));
                 } else {
-                    match path {
-                        Some(path) => match (self.syntax.field)(path, self.alias) {
-                            Some(value) => out.push(value),
-                            None => out.push(format!(
-                                "<!-- rpt-studio: field \"{id}\" path could not be mapped -->"
-                            )),
-                        },
-                        None => out.push(format!(
-                            "<!-- rpt-studio: field \"{id}\" is not bound to a data field -->"
-                        )),
+                    if let Some(path) = path {
+                        match (self.syntax.field)(path, self.alias) {
+                        Some(value) => out.push(value),
+                        None => self.diagnostics.push(
+                            rpt_core::Diagnostic::error(
+                                rpt_core::diagnostic::codes::FIELD_UNMAPPED,
+                                format!(
+                                    "field \"{id}\" path {path:?} cannot be mapped to the target expression"
+                                ),
+                            )
+                            .at_node(id)
+                            .at_field(path.as_str()),
+                        ),
+                    }
                     }
                 }
             }
             ResolvedNode::Image { id, asset_id, .. } => {
                 let uri = asset_id.as_deref().and_then(|a| self.assets.get(a));
-                out.push(crate::tables::image_html(id, uri.map(String::as_str), ""));
+                if let Some(uri) = uri {
+                    out.push(crate::tables::image_html(id, Some(uri.as_str()), ""));
+                }
             }
             ResolvedNode::Table { id, table, .. } => {
                 out.push(crate::tables::table_html(id, table, self, ""));
@@ -1110,26 +1310,13 @@ impl CellEmit for PositionedCellEmit<'_> {
                 // D014 / WP10 (docs/FORMAT.md §Checkbox): the native input in
                 // cells too — same Syntax hook, no cell style.
                 let slot = (self.syntax.checkbox)(id, path.as_deref(), expr.as_deref(), self.alias);
-                let slot = if slot.is_empty() {
-                    out.push(format!(
-                        "<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                    ));
-                    String::new()
-                } else {
-                    slot
-                };
                 out.push(crate::checkbox::checkbox_html(id, "", &slot));
             }
             ResolvedNode::Barcode { id, path, expr, .. } => {
                 // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call in
                 // cells too — the host resolves the value and symbology to
-                // the SVG sized to the node's frame; unbound emits the honest
-                // comment.
-                if path.is_none() && expr.is_none() {
-                    out.push(format!(
-                        "<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->"
-                    ));
-                } else {
+                // the SVG sized to the node's frame.
+                if path.is_some() || expr.is_some() {
                     out.push((self.syntax.barcode)(id));
                 }
             }
@@ -1145,29 +1332,35 @@ impl CellEmit for PositionedCellEmit<'_> {
                 // the rendered SVG.
                 out.push((self.syntax.chart)(id));
             }
+            ResolvedNode::Gauge { id, .. } => out.push((self.syntax.gauge)(id)),
+            ResolvedNode::Sparkline { id, .. } => out.push((self.syntax.sparkline)(id)),
+            ResolvedNode::Map { id, .. } => out.push((self.syntax.map)(id)),
             ResolvedNode::Section { .. }
             | ResolvedNode::Repeat { .. }
             | ResolvedNode::Conditional { .. } => {
-                out.push(format!(
-                    "<!-- rpt-studio: a {} inside a table cell renders once, flat (cells carry leaf content) -->",
-                    match node {
-                        ResolvedNode::Section { .. } => "section",
-                        ResolvedNode::Repeat { .. } => "repeat",
-                        _ => "conditional",
-                    }
-                ));
+                // Cells carry leaf content: a container inside a cell is a
+                // strict pre-validation error (no placeholder).
             }
         }
     }
 }
 
-fn style_tag(box_: BoxMm, hints: &Option<NodeStyle>, with_height: bool) -> String {
+fn style_tag(box_: BoxMm, hints: &Option<NodeStyle>, with_height: bool, suffix: &str) -> String {
     let css = style_decls(box_, hints, with_height);
-    if css.is_empty() {
-        String::new()
-    } else {
-        format!(" style=\"{}\"", html_escape(&css))
+    if suffix.is_empty() {
+        if css.is_empty() {
+            return String::new();
+        }
+        return format!(" style=\"{}\"", html_escape(&css));
     }
+    // The base declarations are HTML-escaped; the engine call is the target's
+    // own syntax and must reach the template verbatim.
+    let mut out = html_escape(&css);
+    if !out.is_empty() && !out.ends_with(';') {
+        out.push(';');
+    }
+    out.push_str(suffix);
+    format!(" style=\"{out}\"")
 }
 
 /// The style declarations of a positioned box (no `style="…"` wrapper) — the
@@ -1179,8 +1372,16 @@ fn style_decls(box_: BoxMm, hints: &Option<NodeStyle>, with_height: bool) -> Str
         mm_num(box_.y),
         mm_num(box_.width)
     );
+    // PR3 (docs/FORMAT.md §Layout behavior tokens): a grow-to-fit leaf carries
+    // no authored height — the host surface sizes it from its content (the
+    // runtime paginator measures with the shared text metrics).
+    let can_grow = hints.as_ref().is_some_and(NodeStyle::can_grow);
     if with_height {
-        css.push_str(&format!("height:{}mm;", mm_num(box_.height)));
+        if can_grow {
+            css.push_str("height:auto;");
+        } else {
+            css.push_str(&format!("height:{}mm;", mm_num(box_.height)));
+        }
     }
     if let Some(hints) = hints {
         let decls = crate::css::style_hints_to_css(Some(hints));
@@ -1188,8 +1389,58 @@ fn style_decls(box_: BoxMm, hints: &Option<NodeStyle>, with_height: bool) -> Str
             css.push_str(&decls);
             css.push(';');
         }
+        // The rotation declarations follow the styleHints block so the swapped
+        // content box overrides the frame width/height (90/270).
+        css.push_str(&crate::css::rotation_css(
+            hints.text_rotation_deg(),
+            box_.width,
+            box_.height,
+        ));
     }
     css
+}
+
+/// The static grown row height (PR3): the repeat's stride, or the authored
+/// content extent of a `canGrow` child container when larger. Leaf content is
+/// sized by the host surface (`height:auto`) — the static export has no data.
+fn grown_row_height(node: &ResolvedNode) -> f64 {
+    let stride = frame_of(node).map(|f| f.height.as_f64()).unwrap_or(0.0);
+    let mut height = stride;
+    for child in children_of(node) {
+        let (cy, ch) = frame_of(child)
+            .map(|f| (f.y.as_f64(), grown_container_height(child)))
+            .unwrap_or((0.0, 0.0));
+        height = height.max(cy + ch);
+    }
+    height
+}
+
+/// The static grown height of a resolved node (PR3): a `canGrow` container
+/// grows to its children's authored extent; leaves keep their frame here (the
+/// host surface sizes leaf content). The positioned export has no data, so
+/// this is the same content extent the runtime measures for containers.
+fn grown_container_height(node: &ResolvedNode) -> f64 {
+    let Some(frame) = frame_of(node) else {
+        return 0.0;
+    };
+    let mut height = frame.height.as_f64();
+    let hints = match node {
+        ResolvedNode::Section { style_hints, .. }
+        | ResolvedNode::Repeat { style_hints, .. }
+        | ResolvedNode::Conditional { style_hints, .. } => style_hints.as_ref(),
+        _ => None,
+    };
+    if hints.is_some_and(NodeStyle::can_grow) {
+        let mut extent = 0.0_f64;
+        for child in children_of(node) {
+            let (cy, ch) = frame_of(child)
+                .map(|f| (f.y.as_f64(), grown_container_height(child)))
+                .unwrap_or((0.0, 0.0));
+            extent = extent.max(cy + ch);
+        }
+        height = height.max(extent);
+    }
+    height
 }
 
 /// mm numbers with JS String() semantics (integral → no decimals).

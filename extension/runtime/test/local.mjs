@@ -57,8 +57,9 @@ check("renderToHtml reportName convention", result.html.includes("content: \"Smo
 check("renderToHtml no warnings", result.warnings.length === 0);
 
 const bad = runtime.renderToHtml(template, {});
-check("unbound field warning", result.warnings.length === 0 && bad.warnings.length === 1 &&
-  bad.warnings[0].code === "unboundField");
+check("optional field absent warns value.missing",
+  result.warnings.length === 0 && bad.ok === true && bad.warnings.length === 1 &&
+  bad.warnings[0].code === "value.missing" && bad.warnings[0].severity === "warning");
 
 check("sampleData derives fields", JSON.stringify(runtime.sampleData(template)).includes("Sample"));
 
@@ -97,17 +98,23 @@ check("renderToPdf bytes are a PDF", pdf.bytes instanceof Uint8Array && asLatin1
 check("renderToPdf ends with EOF", asLatin1(pdf.bytes).trimEnd().endsWith("%%EOF"));
 check("renderToPdf warnings parity", pdf.warnings.length === 0);
 const badPdf = runtime.renderToPdf(template, {});
-check("renderToPdf honest degradation",
-  badPdf.warnings.length === 1 && badPdf.warnings[0].code === "unboundField");
+check("renderToPdf optional field absent warns value.missing",
+  badPdf.ok === true && badPdf.warnings.length === 1 && badPdf.warnings[0].code === "value.missing");
 check("renderToPdf deterministic",
   Buffer.compare(Buffer.from(pdf.bytes), Buffer.from(runtime.renderToPdf(template, { customer: { name: "Ada" } }).bytes)) === 0);
 check("renderToPdf A4 mediabox", asLatin1(pdf.bytes).includes("/MediaBox [ 0 0 595.28 841.89 ]"));
 
 // Raw glue parity (same engine, sync init).
 initSync({ module: readFileSync(wasmPath) });
-check("raw glue render parity", render_to_html(JSON.stringify(template), "{}", "{}").includes("not bound"));
+{
+  const raw = JSON.parse(render_to_html(JSON.stringify(template), "{}", "{}"));
+  check(
+    "raw glue render parity",
+    raw.ok === true && raw.warnings.some((warning) => warning.code === "value.missing")
+  );
+}
 const rawPdf = render_to_pdf(JSON.stringify(template), '{"customer":{"name":"Ada"}}', "{}");
-check("raw glue render_to_pdf parity", rawPdf.bytes instanceof Uint8Array &&
+check("raw glue render_to_pdf parity", rawPdf.ok === true && rawPdf.bytes instanceof Uint8Array &&
   asLatin1(rawPdf.bytes).startsWith("%PDF"));
 
 // Crosstab facade (D014 / WP10, docs/FORMAT.md §Crosstab): the walk + table
@@ -152,9 +159,9 @@ check("crosstabHtmlByNode table", crosstabHtml.includes('<table class="rs-crosst
   crosstabHtml.includes("<td>Q1</td>") && crosstabHtml.includes("<td>15</td>"));
 try {
   runtime.crosstabHtmlByNode(crosstabTemplate, pivotData, "nope");
-  check("crosstabHtmlByNode honest rejection", false);
+  check("crosstabHtmlByNode rejection", false);
 } catch (err) {
-  check("crosstabHtmlByNode honest rejection", String(err).includes("does not exist"));
+  check("crosstabHtmlByNode rejection", String(err).includes("does not exist"));
 }
 
 // WP16: v2 documents execute their inline registries (data/repeat/hideWhen)
@@ -207,20 +214,25 @@ const v2Data = {
     { sku: "B-2", qty: 0 },
   ],
 };
+const V2_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const V2_PNG = Buffer.from(V2_PNG_BASE64, "base64");
 const v2Result = runtime.renderToHtml(v2Template, v2Data, {
-  assets: { "assets/logo.png": new Uint8Array([1, 2, 3]) },
+  assets: { "assets/logo.png": V2_PNG },
 });
 check("v2 inline data + repeat + filter", v2Result.html.includes(">Ada</span>") &&
   v2Result.html.includes(">A-1</span>") && !v2Result.html.includes(">B-2</span>"));
 check("v2 hideWhen hides", !v2Result.html.includes("hidden row"));
-check("v2 external asset map", v2Result.html.includes("data:image/png;base64,AQID"));
-check("v2 missing asset warns", v2Result.warnings.some((warning) =>
-  warning.code === "missingAsset" && warning.nodeId === "noData"));
+check("v2 external asset map", v2Result.html.includes(`data:image/png;base64,${V2_PNG_BASE64}`));
+check("v2 missing image source warns value.missing", v2Result.ok === true && v2Result.warnings.some((warning) =>
+  warning.code === "value.missing" && warning.nodeId === "noData"));
 check("v2 totalId resolves over the selected rows", v2Result.html.includes(">2</span>"));
 check("v2 computeTotals", runtime.computeTotals(v2Template, v2Data).values.tQty === 2);
-check("v2 PDF renders", Buffer.from(runtime.renderToPdf(v2Template, v2Data, {
-  assets: { "assets/logo.png": "AQID" },
-}).bytes).toString("latin1").startsWith("%PDF-1.4"));
+const v2Pdf = runtime.renderToPdf(v2Template, v2Data, {
+  assets: { "assets/logo.png": V2_PNG },
+});
+check("v2 PDF renders", v2Pdf.ok === true &&
+  Buffer.from(v2Pdf.bytes).toString("latin1").startsWith("%PDF-1.4"));
 
 const v2ParityTemplate = {
   ...v2Template,

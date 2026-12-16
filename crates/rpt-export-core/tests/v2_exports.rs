@@ -56,6 +56,7 @@ fn field_def(path: &str, kind: v2::FieldType, format: Option<FieldFormat>) -> Fi
         label: None,
         description: None,
         source_id: None,
+        model_path: None,
         format,
         prompt: None,
         default: None,
@@ -107,6 +108,8 @@ fn crosstab_node(id: &str) -> Node {
         grid: false,
         suppress_empty_rows: false,
         suppress_empty_columns: false,
+        row_keys: Vec::new(),
+        col_keys: Vec::new(),
     });
     node
 }
@@ -120,6 +123,7 @@ fn chart_node(id: &str) -> Node {
             path: "line.qty".to_string(),
             agg: TotalKind::Sum,
         }],
+        empty: false,
     });
     node
 }
@@ -217,11 +221,7 @@ fn flow_v2() -> ProjectIr {
             Node::text("guarded", "guarded content")
                 .unwrap()
                 .with_hide_when(Some(expr(GUARD))),
-            Node::text("unresolved", "unresolved content")
-                .unwrap()
-                .with_hide_when(None),
             image_node("logo", Some("data:image/png;base64,iVBORw0KGgo=")),
-            image_node("emptyPic", None),
             checkbox_node("flag", "line.flag"),
             barcode_node("skuBar", "line.note"),
             crosstab_node("bodyPivot"),
@@ -248,10 +248,7 @@ fn flow_v2() -> ProjectIr {
             field_def(
                 "invoice.total",
                 v2::FieldType::Number,
-                Some(FieldFormat {
-                    kind: FormatKind::Number,
-                    pattern: "#,##0.00".to_string(),
-                }),
+                Some(FieldFormat::new(FormatKind::Number, "#,##0.00")),
             ),
             field_def("invoice.status", v2::FieldType::String, None),
             field_def("line.qty", v2::FieldType::Number, None),
@@ -268,6 +265,7 @@ fn flow_v2() -> ProjectIr {
             scope: TotalScope::Report,
             reset_on: None,
         }],
+        variables: Vec::new(),
         losses: Vec::new(),
         decisions: Vec::new(),
     }
@@ -310,8 +308,15 @@ fn positioned_v2() -> ProjectIr {
             groups: vec![v2::GroupDef {
                 id: "byRegion".to_string(),
                 key_path: "line.region".to_string(),
+                period: None,
                 sort_dir: SortDir::Asc,
                 repeat_header: true,
+                keep_together: None,
+                visible_groups_per_page: None,
+                start_new_page: None,
+                union: None,
+                min_height_to_start_new_page: None,
+                reset_page_number: None,
                 header: Some(header_band),
                 footer: None,
             }],
@@ -378,6 +383,7 @@ fn positioned_v2() -> ProjectIr {
             scope: TotalScope::Report,
             reset_on: None,
         }],
+        variables: Vec::new(),
         losses: Vec::new(),
         decisions: Vec::new(),
     }
@@ -414,7 +420,6 @@ fn v2_engine_dictionaries_are_built_from_the_inline_model() {
     );
     assert_eq!(maps.conditions["paid"].field_path, "invoice.status");
     assert_eq!(maps.visibilities["guarded"].as_ref().unwrap().source, GUARD);
-    assert!(maps.visibilities["unresolved"].is_none());
     assert_eq!(maps.totals["totalField"].as_str(), "totalQty");
     assert_eq!(maps.formats["formattedTotal"].pattern, "#,##0.00");
     assert_eq!(
@@ -599,6 +604,7 @@ fn v2_external_image_sources_embed_known_bytes_or_keep_the_path() {
         fields: Vec::new(),
         document: root,
         totals: Vec::new(),
+        variables: Vec::new(),
         losses: Vec::new(),
         decisions: Vec::new(),
     };
@@ -651,10 +657,6 @@ fn v2_tables_images_and_runs_keep_the_v1_html_shape() {
                 "<img class=\"rs-image\" data-node-id=\"logo\" src=\"data:image/png;base64,iVBORw0KGgo=\">"
             ),
             "{target}: missing the embedded image\n{out}"
-        );
-        assert!(
-            out.contains("<!-- rpt-studio: image \"emptyPic\" carries no asset data"),
-            "{target}: missing the honest empty image\n{out}"
         );
         assert!(
             out.contains("<span style=\"font-weight: 700\">world</span>"),
@@ -735,7 +737,7 @@ fn v2_path_never_reads_legacy_registry_keys() {
             .warnings
             .iter()
             .any(|finding| finding.code == "property.unknown"),
-        "the reader reports the ignored keys honestly"
+        "the reader reports the ignored keys explicitly"
     );
     let out = export_v2(
         &loaded.ir,
@@ -809,6 +811,7 @@ fn text_transform_maps_to_css_for_every_target() {
         fields: Vec::new(),
         document: Node::new("root", NodeKind::Section).unwrap(),
         totals: Vec::new(),
+        variables: Vec::new(),
         losses: Vec::new(),
         decisions: Vec::new(),
     };
@@ -837,4 +840,125 @@ fn text_transform_maps_to_css_for_every_target() {
             "{target} dropped textTransform\n{out}"
         );
     }
+}
+
+#[test]
+fn nested_relation_paths_and_parameter_declarations_export() {
+    // CE2 (D019): a relation path stays whole in `fields[].path` (the model
+    // nests it) and a parameter declaration keeps its `?Name` binding. The
+    // four targets emit resolvable references, not a truncated segment.
+    let mut ir = flow_v2();
+    ir.data_sources.push(v2::DataSource {
+        id: "Employees".to_string(),
+        kind: "dataset".to_string(),
+        description: None,
+        query: None,
+        model: Some(v2::DataModel {
+            version: v2::MODEL_VERSION,
+            root: v2::ModelNode {
+                name: "Employees".to_string(),
+                kind: v2::ModelKind::Array,
+                label: None,
+                description: None,
+                nullable: None,
+                source_path: None,
+                children: None,
+                item: Some(Box::new(v2::ModelNode {
+                    name: "row".to_string(),
+                    kind: v2::ModelKind::Object,
+                    label: None,
+                    description: None,
+                    nullable: None,
+                    source_path: None,
+                    children: Some(vec![
+                        v2::ModelNode {
+                            name: "Floor".to_string(),
+                            kind: v2::ModelKind::String,
+                            label: None,
+                            description: None,
+                            nullable: None,
+                            source_path: None,
+                            children: None,
+                            item: None,
+                        },
+                        v2::ModelNode {
+                            name: "Person".to_string(),
+                            kind: v2::ModelKind::Object,
+                            label: None,
+                            description: None,
+                            nullable: None,
+                            source_path: None,
+                            children: Some(vec![v2::ModelNode {
+                                name: "Office".to_string(),
+                                kind: v2::ModelKind::String,
+                                label: None,
+                                description: None,
+                                nullable: None,
+                                source_path: None,
+                                children: None,
+                                item: None,
+                            }]),
+                            item: None,
+                        },
+                    ]),
+                    item: None,
+                })),
+            },
+        }),
+    });
+    ir.fields.push(Field {
+        path: "employees.Person.Office".to_string(),
+        kind: v2::FieldType::String,
+        label: None,
+        description: None,
+        source_id: Some("Employees".to_string()),
+        model_path: Some("Employees.Person.Office".to_string()),
+        format: None,
+        prompt: None,
+        default: None,
+        multi: None,
+    });
+    ir.fields.push(Field {
+        path: "?Title".to_string(),
+        kind: v2::FieldType::String,
+        label: None,
+        description: None,
+        source_id: None,
+        model_path: None,
+        format: None,
+        prompt: Some("Title".to_string()),
+        default: Some(json!("Q3")),
+        multi: None,
+    });
+    let mut rows = Node::repeat(
+        "rows",
+        vec![
+            Node::field("office")
+                .unwrap()
+                .with_data_field("employees.Person.Office"),
+        ],
+    )
+    .unwrap();
+    rows.repeat = Some(RepeatSpec {
+        collection_path: "Employees".to_string(),
+        alias: "employees".to_string(),
+        groups: Vec::new(),
+        filter: None,
+    });
+    let title = Node::field("title").unwrap().with_data_field("?Title");
+    ir.document.children = Some(vec![title, rows]);
+    ir.validate().expect("the fixture validates");
+
+    let hbs = templates(&ir, "handlebars");
+    assert!(hbs.contains("{{employees.Person.Office}}"), "{hbs}");
+    assert!(hbs.contains("{{?Title}}"), "{hbs}");
+    let cs = templates(&ir, "razor");
+    assert!(cs.contains("employees.Person.Office"), "{cs}");
+    assert!(cs.contains("Model.Title"), "{cs}");
+    let liquid = templates(&ir, "liquid");
+    assert!(liquid.contains("employees.Person.Office"), "{liquid}");
+    assert!(liquid.contains("?Title"), "{liquid}");
+    let vue = templates(&ir, "vue");
+    assert!(vue.contains("employees.Person.Office"), "{vue}");
+    assert!(vue.contains("?Title"), "{vue}");
 }

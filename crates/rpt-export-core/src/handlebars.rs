@@ -1,14 +1,14 @@
 //! Handlebars exporter (port of `exporters/handlebars/index.ts`).
 
+use crate::ExportedFile;
 use crate::css::{escape_html, page_setup_css, style_attr};
 use crate::document::ExportDocument;
 use crate::positioned;
 use crate::resolve::{
-    known_condition, node_format, node_id, node_style_hints, node_visibility, root_children,
-    ResolvedNode,
+    ResolvedNode, known_condition, node_format, node_id, node_style_hints, node_visibility,
+    root_children,
 };
 use crate::sample_data::sample_data_json_for;
-use crate::ExportedFile;
 use rpt_core::ConditionOperator;
 
 // Positioned export hooks (docs/FORMAT.md §Positioned layout): frames become
@@ -62,7 +62,15 @@ fn positioned_syntax() -> positioned::Syntax {
                 "{{/if}}".to_string(),
             )
         },
+        // Conditional styles (PR5, docs/FORMAT.md §Conditional styles): the
+        // helper returns the first matching rule's CSS declarations — an
+        // engine call, never the rule scripts (see the README note).
+        style_when: |node_id| format!("{{{{rs-style-when '{node_id}'}}}}"),
         field: |path, _alias| Some(format!("{{{{{path}}}}}")),
+        // Inline dynamic run (PR2, docs/FORMAT.md §Runs): the host registers
+        // `rs-run` backed by the runtime — the value resolves by the composite
+        // key `<textNodeId>#<runIndex>` with the field/expr binding rules.
+        run: |key| format!("{{{{rs-run \"{key}\"}}}}"),
         // Engine call (docs/FORMAT.md §Expressions): hosts register `rs-expr`
         // backed by the runtime's expression engine — see the README note.
         expr: |node_id| format!("{{{{rs-expr \"{node_id}\"}}}}"),
@@ -95,6 +103,9 @@ fn positioned_syntax() -> positioned::Syntax {
         // replaces the call verbatim, so the template uses the unescaped
         // triple braces.
         chart: |node_id| format!("{{{{{{rs-chart \"{node_id}\"}}}}}}"),
+        gauge: |node_id| format!("{{{{{{rs-gauge \"{node_id}\"}}}}}}"),
+        sparkline: |node_id| format!("{{{{{{rs-sparkline \"{node_id}\"}}}}}}"),
+        map: |node_id| format!("{{{{{{rs-map \"{node_id}\"}}}}}}"),
     }
 }
 
@@ -105,27 +116,19 @@ fn render_node(
     totals: &std::collections::HashMap<String, String>,
     assets: &std::collections::HashMap<String, String>,
 ) {
-    // Visibility guard (D014 / WP7, docs/FORMAT.md §Visibility): the node
-    // renders where the guard script is falsy — an engine call, never the
-    // source formula. An unresolved guard (`expr: null`) hides the node
-    // behind the honest comment (the runtime hides it too).
+    // Visibility guard (D014 / WP7 + D018 / CE5, docs/FORMAT.md §Visibility):
+    // the node renders where the guard script is falsy — an engine call, never
+    // the source formula. An unresolved guard is a strict pre-validation
+    // error; nothing is emitted for the node.
     if let Some(visibility) = node_visibility(node) {
         let pad = "  ".repeat(depth);
         let id = escape_html(node_id(node));
-        match &visibility.expr {
-            Some(_expr) => {
-                out.push(format!("{pad}{{{{#unless (rs-visibility \"{id}\")}}}}"));
-                render_node_unguarded(node, depth, out, totals, assets);
-                out.push(format!("{pad}{{{{/unless}}}}"));
-                return;
-            }
-            None => {
-                out.push(format!(
-                    "{pad}<!-- rpt-studio: visibility \"{id}\" could not be lowered to Rhai; the object stays hidden -->"
-                ));
-                return;
-            }
+        if visibility.expr.is_some() {
+            out.push(format!("{pad}{{{{#unless (rs-visibility \"{id}\")}}}}"));
+            render_node_unguarded(node, depth, out, totals, assets);
+            out.push(format!("{pad}{{{{/unless}}}}"));
         }
+        return;
     }
     render_node_unguarded(node, depth, out, totals, assets);
 }
@@ -139,7 +142,12 @@ fn render_node_unguarded(
 ) {
     let pad = "  ".repeat(depth);
     let id = escape_html(node_id(node));
-    let style = style_attr(node_style_hints(node));
+    let style = if crate::resolve::node_style_when(node).is_empty() {
+        style_attr(node_style_hints(node))
+    } else {
+        let suffix = (positioned_syntax().style_when)(node_id(node));
+        crate::css::style_attr_with_suffix(node_style_hints(node), &suffix)
+    };
     match node {
         ResolvedNode::Section { children, .. } => {
             out.push(format!(
@@ -152,9 +160,14 @@ fn render_node_unguarded(
         }
         ResolvedNode::Text { runs, .. } => {
             let body = match runs {
-                // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the shared
-                // generator — spans carry the run's own declarations.
-                Some(runs) => crate::css::runs_to_html(runs),
+                // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the
+                // shared generator — spans carry the run's own declarations,
+                // inline dynamic runs emit the target's engine call.
+                Some(runs) => crate::positioned::runs_to_html_with_syntax(
+                    node_id(node),
+                    runs,
+                    &positioned_syntax(),
+                ),
                 None => match node {
                     ResolvedNode::Text { text, .. } => escape_html(text),
                     _ => unreachable!(),
@@ -166,7 +179,7 @@ fn render_node_unguarded(
         }
         ResolvedNode::Image { asset_id, .. } => {
             // D014 / WP9 (docs/FORMAT.md §Images): the data URI is embedded;
-            // a placement without data emits the honest comment + empty box.
+            // a placement without data emits the comment + empty box.
             let uri = asset_id.as_deref().and_then(|a| assets.get(a));
             out.push(format!(
                 "{pad}{}",
@@ -203,20 +216,15 @@ fn render_node_unguarded(
                 out.push(format!("{pad}{{{{rs-expr \"{id}\"}}}}"));
                 return;
             }
-            match path {
-                Some(path) => {
-                    if node_format(node).is_some() {
-                        // WP6 (docs/FORMAT.md §Formatting): the declared format
-                        // becomes the engine call — the host formats the value
-                        // by node id, the template never re-implements the pattern.
-                        out.push(format!("{pad}{{{{rs-format \"{id}\"}}}}"));
-                    } else {
-                        out.push(format!("{pad}{{{{{path}}}}}"));
-                    }
+            if let Some(path) = path {
+                if node_format(node).is_some() {
+                    // WP6 (docs/FORMAT.md §Formatting): the declared format
+                    // becomes the engine call — the host formats the value
+                    // by node id, the template never re-implements the pattern.
+                    out.push(format!("{pad}{{{{rs-format \"{id}\"}}}}"));
+                } else {
+                    out.push(format!("{pad}{{{{{path}}}}}"));
                 }
-                None => out.push(format!(
-                    "{pad}<!-- rpt-studio: field \"{id}\" is not bound to a data field -->"
-                )),
             }
         }
         ResolvedNode::Checkbox { path, expr, .. } => {
@@ -226,12 +234,7 @@ fn render_node_unguarded(
             let slot = match (expr, path) {
                 (Some(_), _) => format!(" {{{{#if (rs-expr \"{id}\")}}}}checked{{{{/if}}}}"),
                 (None, Some(path)) => format!(" {{{{#if {path}}}}}checked{{{{/if}}}}"),
-                _ => {
-                    out.push(format!(
-                        "{pad}<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                    ));
-                    String::new()
-                }
+                _ => String::new(),
             };
             out.push(format!(
                 "{pad}{}",
@@ -245,12 +248,8 @@ fn render_node_unguarded(
         ResolvedNode::Barcode { path, expr, .. } => {
             // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call resolves
             // the node's value and symbology to the SVG on the host — the
-            // template never encodes. Unbound emits the honest comment.
-            if path.is_none() && expr.is_none() {
-                out.push(format!(
-                    "{pad}<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->"
-                ));
-            } else {
+            // template never encodes.
+            if path.is_some() || expr.is_some() {
                 out.push(format!("{pad}{}", (positioned_syntax().barcode)(&id)));
             }
         }
@@ -267,6 +266,15 @@ fn render_node_unguarded(
             // the template never aggregates. The def is the data source, so
             // there is no unbound case.
             out.push(format!("{pad}{}", (positioned_syntax().chart)(&id)));
+        }
+        ResolvedNode::Gauge { .. } => {
+            out.push(format!("{pad}{}", (positioned_syntax().gauge)(&id)));
+        }
+        ResolvedNode::Sparkline { .. } => {
+            out.push(format!("{pad}{}", (positioned_syntax().sparkline)(&id)));
+        }
+        ResolvedNode::Map { .. } => {
+            out.push(format!("{pad}{}", (positioned_syntax().map)(&id)));
         }
         ResolvedNode::Repeat {
             collection_path,
@@ -295,18 +303,9 @@ fn render_node_unguarded(
                     out.push(format!("{pad}  {{{{/if}}}}"));
                 }
                 out.push(format!("{pad}{{{{/each}}}}"));
-            } else {
-                out.push(format!(
-                    "{pad}<!-- rpt-studio: repeat \"{id}\" has no collectionPath; rendering children once -->"
-                ));
-                out.push(format!(
-                    "{pad}<div class=\"rs-repeat\" data-node-id=\"{id}\"{style}>"
-                ));
-                for child in children {
-                    render_node(child, depth + 1, out, totals, assets);
-                }
-                out.push(format!("{pad}</div>"));
             }
+            // A repeat without a collectionPath is a strict pre-validation
+            // error; nothing is emitted for it.
         }
         ResolvedNode::Conditional {
             condition,
@@ -328,17 +327,8 @@ fn render_node_unguarded(
                     out.push(format!("{pad}{close}"));
                 }
                 None => {
-                    out.push(format!(
-                        "{pad}<!-- {} -->",
-                        unbound_condition_comment(&id, condition.as_ref())
-                    ));
-                    out.push(format!(
-                        "{pad}<div class=\"rs-conditional\" data-node-id=\"{id}\"{style}>"
-                    ));
-                    for child in children {
-                        render_node(child, depth + 1, out, totals, assets);
-                    }
-                    out.push(format!("{pad}</div>"));
+                    // Unbound/unsupported condition: a strict pre-validation
+                    // error; nothing is emitted for it.
                 }
             }
         }
@@ -368,7 +358,11 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
     fn cell_child(&mut self, node: &ResolvedNode, out: &mut Vec<String>) {
         match node {
             ResolvedNode::Text { text, runs, .. } => out.push(match runs {
-                Some(runs) => crate::css::runs_to_html(runs),
+                Some(runs) => crate::positioned::runs_to_html_with_syntax(
+                    node_id(node),
+                    runs,
+                    &positioned_syntax(),
+                ),
                 None => escape_html(text),
             }),
             ResolvedNode::Image { asset_id, .. } => {
@@ -389,12 +383,7 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                 let slot = match (expr, path) {
                     (Some(_), _) => format!(" {{{{#if (rs-expr \"{id}\")}}}}checked{{{{/if}}}}"),
                     (None, Some(path)) => format!(" {{{{#if {path}}}}}checked{{{{/if}}}}"),
-                    _ => {
-                        out.push(format!(
-                            "<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                        ));
-                        String::new()
-                    }
+                    _ => String::new(),
                 };
                 out.push(crate::checkbox::checkbox_html(node_id(node), "", &slot));
             }
@@ -402,11 +391,7 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                 // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call in
                 // cells too — the host resolves value + symbology to the SVG.
                 let id = escape_html(node_id(node));
-                if path.is_none() && expr.is_none() {
-                    out.push(format!(
-                        "<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->"
-                    ));
-                } else {
+                if path.is_some() || expr.is_some() {
                     out.push((positioned_syntax().barcode)(&id));
                 }
             }
@@ -424,6 +409,18 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                 let id = escape_html(node_id(node));
                 out.push((positioned_syntax().chart)(&id));
             }
+            ResolvedNode::Gauge { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().gauge)(&id));
+            }
+            ResolvedNode::Sparkline { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().sparkline)(&id));
+            }
+            ResolvedNode::Map { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().map)(&id));
+            }
             ResolvedNode::Field { path, expr, .. } => {
                 if let Some(total_id) = self.totals.get(node_id(node)) {
                     out.push(format!("{{{{rs-total \"{total_id}\"}}}}"));
@@ -438,12 +435,8 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                         escape_html(node_id(node))
                     ));
                 } else {
-                    match path {
-                        Some(path) => out.push(format!("{{{{{path}}}}}")),
-                        None => out.push(format!(
-                            "<!-- rpt-studio: field \"{}\" is not bound to a data field -->",
-                            escape_html(node_id(node))
-                        )),
+                    if let Some(path) = path {
+                        out.push(format!("{{{{{path}}}}}"))
                     }
                 }
             }
@@ -483,26 +476,17 @@ fn hbs_if(
     }
 }
 
-fn unbound_condition_comment(id: &str, condition: Option<&rpt_core::Condition>) -> String {
-    match condition {
-        None => format!(
-            "rpt-studio: condition \"{id}\" is unbound (no conditions entry); rendering children once"
-        ),
-        Some(c) => format!(
-            "rpt-studio: condition \"{id}\" uses operator {:?} which is not supported here; rendering children once",
-            c.operator.as_str()
-        ),
-    }
-}
-
 // runningHeader/runningFooter stay inside the @page CSS; template expressions in them
 // (e.g. {{reportName}}) resolve from the render data at Handlebars runtime.
-fn render_template(document: &ExportDocument) -> String {
+fn render_template(
+    document: &ExportDocument,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> String {
     let positioned = document.layout == rpt_core::Layout::Positioned;
     let totals = &document.totals_by_node;
     let assets = &document.assets;
     let body = if positioned {
-        positioned::render_positioned(document, &positioned_syntax())
+        positioned::render_positioned(document, &positioned_syntax(), diagnostics)
     } else {
         let mut lines: Vec<String> = Vec::new();
         for child in root_children(&document.root) {
@@ -560,7 +544,7 @@ const README: &str = concat!(
     "| pageSetup | `@page` CSS: size, margins, running header/footer margin boxes, page counter |\n",
     "| styleHints | inline `style` attribute (lengths in mm, font sizes in pt) |\n",
     "| text (runs) | inline rich runs — `<span style=\"…\">` per styled run, `<br>` per `\"\\n\"` break (WP9, docs/FORMAT.md §Runs) |\n",
-    "| image | `<img class=\"rs-image\" data-node-id=\"…\">` — the resolved asset embeds inline as a data URI; a placement without data emits the honest comment + empty box (WP9, docs/FORMAT.md §Images) |\n",
+    "| image | `<img class=\"rs-image\" data-node-id=\"…\">` — the resolved asset embeds inline as a data URI; a placement without data emits the comment + empty box (WP9, docs/FORMAT.md §Images) |\n",
     "| table | `<table class=\"rs-table\">` with a `colgroup` (mm column widths) and authored spans/styles; cell children speak the template syntax (WP9, docs/FORMAT.md §Tables) |\n",
     "\n",
     "## Notes\n",
@@ -587,19 +571,24 @@ const README: &str = concat!(
     "  Without it, rendering fails loudly (missing helper) — totals never silently blank.\n",
     "- Expressions (`bindings[].expr`, docs/FORMAT.md §Expressions): a script binding compiles to `{{rs-expr \"nodeId\"}}` — an engine call, never the source formula. **Register the helper** backed by the runtime's expression engine, evaluating every script binding by node id with the same engine the rpt-studio runtime uses. Without it, rendering fails loudly (missing helper) — expressions never silently blank.\n",
     "- Formatted fields (`fields[].format`, docs/FORMAT.md §Formatting): a bound field with a declared display format compiles to `{{rs-format \"nodeId\"}}` — an engine call, never an in-template re-implementation. **Register the helper** backed by the runtime's formatter (the same closed token grammar the rpt-studio runtime applies), returning the formatted string for the field value keyed by node id. Without it, rendering fails loudly (missing helper) — a formatted field never silently renders raw.\n",
-    "- Visibility guards (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `{{#unless (rs-visibility \"nodeId\")}} ... {{/unless}}` - the helper is an engine call (the runtime's expression engine evaluates the guard script by node id; truthy hides the node, so the template renders where it is falsy). **Register the helper**: without it, rendering fails loudly (missing helper); a guard the import could not lower compiles to the honest comment and the node stays hidden.\n",
-    "- Barcodes (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `{{{rs-barcode \"nodeId\"}}}` (triple braces - the runtime-encoded SVG markup must land unescaped; inside the positioned wrapper box for positioned reports). **Register the helper**: without it, rendering fails loudly (missing helper). The host resolves the node's bound value and symbology through the rpt-studio runtime's barcode encoder (`barcodeSvg` on the runtime facade); a barcode without a binding compiles to the honest comment and renders empty.\n",
+    "- Rich text runs (`runs[]`, docs/FORMAT.md §Runs): an inline dynamic run (fieldPath/expr) compiles to `{{rs-run \"textNodeId#runIndex\"}}` (0-based run index inside the text node) — an engine call, never the source formula. **Register the helper** backed by the runtime's field/expr resolution (the field's declared format included). Without it, rendering fails loudly (missing helper) — a dynamic run never silently blanks.\n",
+    "- Visibility guards (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `{{#unless (rs-visibility \"nodeId\")}} ... {{/unless}}` - the helper is an engine call (the runtime's expression engine evaluates the guard script by node id; truthy hides the node, so the template renders where it is falsy). **Register the helper**: without it, rendering fails loudly (missing helper); a guard the import could not lower compiles to the comment and the node stays hidden.\n",
+    "- Conditional styles (`styleWhen[]`, docs/FORMAT.md §Conditional styles, PR5): a node with rules appends `{{rs-style-when 'nodeId'}}` to its `style` attribute. **Register the helper**: it returns the CSS declarations of the first truthy rule (evaluated by the runtime's expression engine with the current row scopes; an empty string when no rule matches). The rule scripts never appear in the template.\n",
+    "- Barcodes (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `{{{rs-barcode \"nodeId\"}}}` (triple braces - the runtime-encoded SVG markup must land unescaped; inside the positioned wrapper box for positioned reports). **Register the helper**: without it, rendering fails loudly (missing helper). The host resolves the node's bound value and symbology through the rpt-studio runtime's barcode encoder (`barcodeSvg` on the runtime facade); a barcode without a binding compiles to the comment and renders empty.\n",
     "- Crosstabs (`crosstab` nodes, docs/FORMAT.md §Crosstab): a crosstab compiles to `{{{rs-crosstab \"nodeId\"}}}` (triple braces - the runtime-aggregated table markup must land unescaped; inside the positioned wrapper box for positioned reports). **Register the helper**: without it, rendering fails loudly (missing helper). The host resolves the node's def against the data through the rpt-studio runtime's crosstab walk (`crosstabHtmlByNode` on the runtime facade).\n",
     "- Group bands (`repeat.groups[]`, docs/FORMAT.md §Groups): a group header/footer band compiles inside the loop, wrapped in `{{#if (rs-group-start \"groupId\")}} ... {{/if}}` (header — this row opens the group) or `{{#if (rs-group-end \"groupId\")}} ... {{/if}}` (footer — this row closes it). **Register the two helpers** backed by the engine-computed per-row booleans, applying the same rules as the rpt-studio runtime paginator (rows ordered by the group keys, `sortDir` per key, consecutive-row key change opens/closes the group):\n\n  ```js\n  Handlebars.registerHelper('rs-group-start', (id) => groupStartsFor(rows, index)[id]);\n  Handlebars.registerHelper('rs-group-end', (id) => groupEndsFor(rows, index)[id]);\n  ```\n\n  Without them, rendering fails loudly (missing helper) — groups never silently render flat.\n",
     "- Row filters (`repeats[].filter`, docs/FORMAT.md §Filters): a filtered repeat compiles to `{{#if (rs-filter \"repeatId\")}} ... {{/if}}` around the row content inside the loop — the helper is an engine call (the runtime's expression engine evaluates the repeat's record-selection script for the current row; truthy keeps it). **Register the helper** with the current loop scope bound:\n\n  ```js\n  Handlebars.registerHelper('rs-filter', function (id) { return filters[id](this); });\n  ```\n\n  (the host keeps one function per repeat id, evaluating the script against the row scope). Without it, rendering fails loudly (missing helper) — a filter never silently drops or keeps rows against a different rule.\n",
     "- A conditional without a `conditions` entry (or with an unsupported operator) renders its children once behind a placeholder comment — the runtime never invents data, never blanks silently.\n"
 );
 
-pub fn export(document: &ExportDocument) -> Vec<ExportedFile> {
+pub fn export(
+    document: &ExportDocument,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> Vec<ExportedFile> {
     vec![
         ExportedFile {
             path: "report.hbs".to_string(),
-            content: render_template(document),
+            content: render_template(document, diagnostics),
         },
         ExportedFile {
             path: "sample-data.json".to_string(),

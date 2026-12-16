@@ -183,6 +183,85 @@ check(
   mod.suggestions.aliasForPath("order.2lines") === "item"
 );
 
+// ── DM3: scoped model suggestions ──────────────────────────────────────────
+const modeled = mod.ir.blankIr();
+modeled.layout = "flow";
+delete modeled.document.frame;
+modeled.dataSources = [
+  {
+    id: "orders",
+    kind: "json",
+    model: {
+      version: 1,
+      root: {
+        name: "data",
+        kind: "object",
+        children: [
+          {
+            name: "customer",
+            kind: "object",
+            children: [{ name: "name", kind: "string", label: "Customer name" }],
+          },
+          {
+            name: "lines",
+            kind: "array",
+            item: {
+              name: "row",
+              kind: "object",
+              children: [{ name: "sku", kind: "string" }],
+            },
+          },
+        ],
+      },
+    },
+  },
+];
+modeled.fields = [];
+modeled.document.children = [
+  { id: "nameField", kind: "field", data: { fieldPath: "data.customer.name" } },
+  {
+    id: "lines",
+    kind: "repeat",
+    repeat: { collectionPath: "data.lines", alias: "line" },
+    children: [{ id: "sku", kind: "field", data: { fieldPath: "line.sku" } }],
+  },
+];
+
+console.log("model-scoped suggestions (DM3):");
+const rootSuggestions = mod.suggestions.dataSuggestions(modeled);
+check(
+  "root model leaves are absolute",
+  rootSuggestions.fieldPaths.includes("data.customer.name"),
+  JSON.stringify(rootSuggestions.fieldPaths)
+);
+check(
+  "root model collections are absolute",
+  rootSuggestions.collectionPaths.includes("data.lines")
+);
+check(
+  "leaves below an array are not offered at the root",
+  !rootSuggestions.fieldPaths.includes("data.lines.sku")
+);
+check(
+  "rich entries carry the absolute model path",
+  rootSuggestions.modelFields.find((entry) => entry.path === "data.customer.name")
+    ?.modelPath === "data.customer.name"
+);
+const scopedSuggestions = mod.suggestions.dataSuggestions(modeled, "sku");
+check(
+  "inside a repeat the model leaves are alias-relative",
+  scopedSuggestions.fieldPaths.includes("line.sku"),
+  JSON.stringify(scopedSuggestions.fieldPaths)
+);
+check(
+  "root leaves stay reachable inside a repeat",
+  scopedSuggestions.fieldPaths.includes("data.customer.name")
+);
+check(
+  "the scoped collection list keeps the root arrays",
+  scopedSuggestions.collectionPaths.includes("data.lines")
+);
+
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed.`);
   process.exit(1);

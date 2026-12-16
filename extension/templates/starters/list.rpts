@@ -1,0 +1,171 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "flow",
+  "meta": {
+    "name": "List"
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": {
+      "top": 20,
+      "right": 20,
+      "bottom": 20,
+      "left": 20
+    }
+  },
+  "dataSources": [],
+  "fields": [
+    {
+      "path": "item.description",
+      "type": "string",
+      "label": "Description"
+    },
+    {
+      "path": "item.qty",
+      "type": "number",
+      "label": "Qty"
+    },
+    {
+      "path": "item.amount",
+      "type": "number",
+      "label": "Amount"
+    }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "children": [
+      {
+        "id": "section-1",
+        "kind": "section",
+        "children": [
+          {
+            "id": "title",
+            "kind": "text",
+            "text": "List",
+            "styleHints": {
+              "bold": true
+            }
+          },
+          {
+            "id": "itemsHeader",
+            "kind": "table",
+            "table": {
+              "columns": [
+                90,
+                30,
+                40
+              ],
+              "rows": [
+                {
+                  "cells": [
+                    {
+                      "children": [
+                        {
+                          "id": "itemsHeaderDescription",
+                          "kind": "text",
+                          "text": "Description",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "itemsHeaderQty",
+                          "kind": "text",
+                          "text": "Qty",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "itemsHeaderAmount",
+                          "kind": "text",
+                          "text": "Amount",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "itemsRepeat",
+            "kind": "repeat",
+            "children": [
+              {
+                "id": "itemsRow",
+                "kind": "table",
+                "table": {
+                  "columns": [
+                    90,
+                    30,
+                    40
+                  ],
+                  "rows": [
+                    {
+                      "cells": [
+                        {
+                          "children": [
+                            {
+                              "id": "itemDescription",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "item.description"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "itemQty",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "item.qty"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "itemAmount",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "item.amount"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "repeat": {
+              "collectionPath": "items",
+              "alias": "item"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "totals": [],
+  "losses": [],
+  "decisions": []
+}

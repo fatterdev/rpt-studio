@@ -189,7 +189,7 @@ check(
   typeof rowsTooltip === "string" && rowsTooltip.includes("repeat") && rowsTooltip.includes("rows")
 );
 
-// ── no reportset: empty tree + honest view message ──────────────────────────
+// ── no reportset: empty tree + view message ──────────────────────────
 provider.refresh(undefined);
 check("no IR → empty tree", provider.getChildren().length === 0);
 check("no IR → view message explains why", view.message === "Open a reportset to see its structure.");

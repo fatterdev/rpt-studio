@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { ProjectIR, IR_FILENAME, LEGACY_IR_FILENAME } from "./ir";
 import { CoreFinding, migrateReport } from "./coreWasm";
 import { displayPath } from "./userCopy";
+import { redactForLog } from "./redaction";
 
 export { IR_FILENAME, LEGACY_IR_FILENAME };
 
@@ -37,12 +38,16 @@ export async function loadIrFromDetailed(file: vscode.Uri): Promise<LoadedIr | u
       );
     }
     for (const warning of result.warnings) {
-      console.warn(`rpt-studio: ${warning.code}: ${warning.message}`);
+      console.warn(redactForLog(`rpt-studio: ${warning.code}: ${warning.message}`));
     }
     return { ir: result.ir, migrated: result.migrated, warnings: result.warnings };
   } catch (err) {
     console.warn(
-      `rpt-studio: cannot read ${displayPath(file.fsPath, workspaceRoot()?.fsPath)}: ${err instanceof Error ? err.message : String(err)}`
+      redactForLog(
+        `rpt-studio: cannot read ${displayPath(file.fsPath, workspaceRoot()?.fsPath)}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      )
     );
     return undefined;
   }

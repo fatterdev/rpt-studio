@@ -16,6 +16,7 @@ import {
   loadReportsetById,
 } from "./workspace";
 import { McpError, invalidParams } from "./protocol";
+import { redactSecrets } from "../redaction";
 
 export interface ResourceEntry {
   uri: string;
@@ -150,7 +151,7 @@ export async function readResource(
     return {
       uri,
       mimeType: "application/json",
-      text: JSON.stringify(node, null, 2),
+      text: redactSecrets(JSON.stringify(node, null, 2)),
     };
   }
 
@@ -162,7 +163,7 @@ export async function readResource(
       return {
         uri,
         mimeType: "application/json",
-        text: definitionText(loaded),
+        text: redactSecrets(definitionText(loaded)),
       };
     }
     if (part === "semantic-view") {
@@ -175,7 +176,7 @@ export async function readResource(
       return {
         uri,
         mimeType: "application/json",
-        text: JSON.stringify(view, null, 2),
+        text: redactSecrets(JSON.stringify(view, null, 2)),
       };
     }
     const bytes = await artifactBytes(ctx, ref, loaded);

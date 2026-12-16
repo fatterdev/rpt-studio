@@ -1,9 +1,9 @@
 //! v2 document resolver (D015 / WP19).
 //!
 //! The v2 model inlines the v1 registries on the node. This module builds the
-//! engine dictionaries the exporters emit calls for — `data` (rs-expr),
-//! `hideWhen` (rs-visibility), `repeat.filter` (rs-filter), `totalId`
-//! (rs-total), `fields[].format` (rs-format), `barcode` (rs-barcode),
+//! engine dictionaries the exporters emit calls for — `data` (rs-expr), inline
+//! `runs[]` (rs-run), `hideWhen` (rs-visibility), `repeat.filter` (rs-filter),
+//! `totalId` (rs-total), `fields[].format` (rs-format), `barcode` (rs-barcode),
 //! `crosstab` (rs-crosstab) and `chart` (rs-chart) — then resolves the document
 //! tree into the same [`ResolvedNode`] shape the v1 resolver produces.
 //!
@@ -47,6 +47,12 @@ pub struct EngineMaps {
     pub crosstabs: HashMap<String, CrosstabDef>,
     /// Chart definitions (the def paths are the data source).
     pub charts: HashMap<String, ChartDef>,
+    /// Gauge definitions (D018 / CE3).
+    pub gauges: HashMap<String, core2::GaugeDef>,
+    /// Sparkline definitions (D018 / CE3).
+    pub sparklines: HashMap<String, core2::SparklineDef>,
+    /// Map definitions (D018 / CE3).
+    pub maps: HashMap<String, core2::MapDef>,
 }
 
 /// Collects every engine dictionary of a v2 document in one walk over the
@@ -77,7 +83,7 @@ pub fn engine_maps(ir: &core2::ProjectIr) -> EngineMaps {
             maps.visibilities.insert(id.clone(), guard.clone());
         }
         if node.kind == NodeKind::Barcode && node.data.is_some() {
-            // An unbound barcode emits no engine call (honest comment): the
+            // An unbound barcode emits no engine call (comment): the
             // dictionary exists only for nodes the template actually calls.
             // The symbology defaults defensively for lenient programmatic
             // input; validation guarantees the def on real documents.
@@ -94,6 +100,15 @@ pub fn engine_maps(ir: &core2::ProjectIr) -> EngineMaps {
         }
         if let Some(chart) = &node.chart {
             maps.charts.insert(id.clone(), export_chart(chart));
+        }
+        if let Some(gauge) = &node.gauge {
+            maps.gauges.insert(id.clone(), gauge.clone());
+        }
+        if let Some(sparkline) = &node.sparkline {
+            maps.sparklines.insert(id.clone(), sparkline.clone());
+        }
+        if let Some(map) = &node.map {
+            maps.maps.insert(id.clone(), map.clone());
         }
     });
     maps
@@ -127,6 +142,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
         },
         NodeKind::Text => ResolvedNode::Text {
             id,
@@ -136,16 +152,25 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
         },
         NodeKind::Image => ResolvedNode::Image {
             // The image key is the node id: `document::v2_image_sources` keys
             // the resolved `src` value the same way.
-            asset_id: node.image.as_ref().map(|_| id.clone()),
+            asset_id: node.image.as_ref().and_then(|image| {
+                if image.path.is_some() {
+                    None
+                } else {
+                    Some(id.clone())
+                }
+            }),
+            data_path: node.image.as_ref().and_then(|image| image.path.clone()),
             id,
             style_hints: node.style_hints.clone(),
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
         },
         NodeKind::Table => {
             let table = node.table.as_ref().map(|table| ResolvedTable {
@@ -181,6 +206,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 frame,
                 role,
                 visibility,
+                style_when: node.style_when.clone(),
             }
         }
         NodeKind::Field => {
@@ -194,6 +220,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 frame,
                 role,
                 visibility,
+                style_when: node.style_when.clone(),
             }
         }
         NodeKind::Checkbox => {
@@ -206,6 +233,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 frame,
                 role,
                 visibility,
+                style_when: node.style_when.clone(),
             }
         }
         NodeKind::Barcode => {
@@ -223,6 +251,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 frame,
                 role,
                 visibility,
+                style_when: node.style_when.clone(),
             }
         }
         NodeKind::Crosstab => ResolvedNode::Crosstab {
@@ -235,24 +264,80 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 grid: false,
                 suppress_empty_rows: false,
                 suppress_empty_columns: false,
+                row_keys: Vec::new(),
+                col_keys: Vec::new(),
             }),
             id,
             style_hints: node.style_hints.clone(),
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
         },
         NodeKind::Chart => ResolvedNode::Chart {
             def: maps.charts.get(&id).cloned().unwrap_or(ChartDef {
                 kind: ChartKind::Bar,
                 category_path: String::new(),
                 series: Vec::new(),
+                empty: false,
             }),
             id,
             style_hints: node.style_hints.clone(),
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
+        },
+        NodeKind::Gauge => ResolvedNode::Gauge {
+            def: maps.gauges.get(&id).cloned().unwrap_or(core2::GaugeDef {
+                kind: core2::GaugeKind::Arc,
+                value_path: String::new(),
+                min: 0.0,
+                max: 100.0,
+                bands: Vec::new(),
+                label: None,
+            }),
+            id,
+            style_hints: node.style_hints.clone(),
+            frame,
+            role,
+            visibility,
+            style_when: node.style_when.clone(),
+        },
+        NodeKind::Sparkline => ResolvedNode::Sparkline {
+            def: maps
+                .sparklines
+                .get(&id)
+                .cloned()
+                .unwrap_or(core2::SparklineDef {
+                    kind: core2::SparklineKind::Line,
+                    category_path: String::new(),
+                    value_path: String::new(),
+                    agg: TotalKind::Sum,
+                    markers: None,
+                }),
+            id,
+            style_hints: node.style_hints.clone(),
+            frame,
+            role,
+            visibility,
+            style_when: node.style_when.clone(),
+        },
+        NodeKind::Map => ResolvedNode::Map {
+            def: maps.maps.get(&id).cloned().unwrap_or(core2::MapDef {
+                regions_path: String::new(),
+                name_path: String::new(),
+                value_path: String::new(),
+                geometry_path: String::new(),
+                palette: Vec::new(),
+                legend: None,
+            }),
+            id,
+            style_hints: node.style_hints.clone(),
+            frame,
+            role,
+            visibility,
+            style_when: node.style_when.clone(),
         },
         NodeKind::Repeat => {
             let spec = maps.repeats.get(&id);
@@ -268,8 +353,21 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                         .map(|group| ResolvedGroup {
                             id: group.id.clone(),
                             key_path: group.key_path.clone(),
+                            period: group.period,
                             sort_dir: group.sort_dir.clone(),
                             repeat_header: group.repeat_header,
+                            keep_together: group.keep_together.unwrap_or(false),
+                            visible_groups_per_page: group
+                                .visible_groups_per_page
+                                .filter(|cap| *cap > 0),
+                            start_new_page: group.start_new_page.unwrap_or(false),
+                            union: group.union.unwrap_or(core2::GroupUnion::None),
+                            min_height_to_start_new_page: group
+                                .min_height_to_start_new_page
+                                .as_ref()
+                                .map(|mm| mm.as_f64())
+                                .unwrap_or(0.0),
+                            reset_page_number: group.reset_page_number.unwrap_or(false),
                             header: group.header.as_ref().map(|band| walk(band, maps)),
                             footer: group.footer.as_ref().map(|band| walk(band, maps)),
                         })
@@ -290,6 +388,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
                 frame,
                 role,
                 visibility,
+                style_when: node.style_when.clone(),
             }
         }
         NodeKind::Conditional => ResolvedNode::Conditional {
@@ -305,6 +404,7 @@ fn walk(node: &core2::Node, maps: &EngineMaps) -> ResolvedNode {
             frame,
             role,
             visibility,
+            style_when: node.style_when.clone(),
         },
     }
 }
@@ -345,13 +445,15 @@ fn export_format(format: &core2::FieldFormat) -> Option<FieldFormat> {
         core2::FormatKind::Number => FormatKind::Number,
         core2::FormatKind::Date => FormatKind::Date,
         core2::FormatKind::Boolean => FormatKind::Boolean,
-        // Additive enum: an unknown format class keeps the raw value (honest
+        // Additive enum: an unknown format class keeps the raw value (explicit
         // degradation; validate reports it as a warning).
         core2::FormatKind::Other(_) => return None,
     };
     Some(FieldFormat {
         kind,
         pattern: format.pattern.clone(),
+        suppress_if_zero: format.suppress_if_zero,
+        reverse_sign: format.reverse_sign,
     })
 }
 
@@ -386,6 +488,7 @@ fn export_chart(chart: &core2::ChartDef) -> ChartDef {
                 agg: series.agg.clone(),
             })
             .collect(),
+        empty: chart.empty,
     }
 }
 

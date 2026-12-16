@@ -1,0 +1,17 @@
+[
+  {
+    "id": 1001,
+    "created": "2026-01-31",
+    "customer": { "name": "Ada", "email": "ada@example.com" },
+    "lines": [
+      { "sku": "A-1", "qty": 2, "price": 9.5 },
+      { "sku": "B-2", "qty": 1 }
+    ]
+  },
+  {
+    "id": 1002,
+    "paid": true,
+    "customer": { "name": "Grace" },
+    "lines": []
+  }
+]

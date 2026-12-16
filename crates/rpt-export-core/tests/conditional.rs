@@ -1,6 +1,6 @@
 //! Conditional emission goldens across the four exporters (Handlebars, Razor,
 //! Liquid, Vue). Builds a conditional IR directly and asserts the emitted syntax,
-//! honest fallback placeholders, and the documented helper requirement.
+//! strict construct errors, and the documented helper requirement.
 
 use rpt_core::{Condition, ConditionOperator, FieldType, Node, NodeId, ProjectIr, Repeat};
 use rpt_export_core::{ExportOptions, export};
@@ -89,10 +89,7 @@ fn conditional_ir() -> ProjectIr {
                 conditional("ifPaid", vec![text("ifPaidNote", "paid")]),
                 conditional("ifNotPaid", vec![text("ifNotPaidNote", "unpaid")]),
                 conditional("ifNotVip", vec![text("ifNotVipNote", "standard")]),
-                conditional("unbound", vec![text("unboundNote", "fallback")]),
-                conditional("unknownOp", vec![text("unknownNote", "fallback")]),
                 text("suppressedNote", "hidden when status is hidden"),
-                text("unresolvedNote", "hidden by the unresolved guard"),
                 Node::repeat(
                     "itemsBlock",
                     vec![
@@ -148,29 +145,15 @@ fn conditional_ir() -> ProjectIr {
                 ConditionOperator::Equals,
                 Some(serde_json::json!(10)),
             ),
-            condition(
-                "unknownOp",
-                "customer.total",
-                ConditionOperator::Other("gt".to_string()),
-                None,
-            ),
         ],
-        // WP7 (docs/FORMAT.md §Visibility): one lowered guard (truthy →
-        // hidden) and one unresolved guard (`expr: null` — hidden, honest
-        // ledger row; the exporters emit the comment only).
-        visibilities: vec![
-            rpt_core::Visibility {
-                node_id: NodeId::new("suppressedNote").unwrap(),
-                expr: Some(rpt_core::Expr {
-                    lang: "rhai".to_string(),
-                    source: "field(\"customer.status\") == \"hidden\"".to_string(),
-                }),
-            },
-            rpt_core::Visibility {
-                node_id: NodeId::new("unresolvedNote").unwrap(),
-                expr: None,
-            },
-        ],
+        // WP7 (docs/FORMAT.md §Visibility): one lowered guard (truthy → hidden).
+        visibilities: vec![rpt_core::Visibility {
+            node_id: NodeId::new("suppressedNote").unwrap(),
+            expr: Some(rpt_core::Expr {
+                lang: "rhai".to_string(),
+                source: "field(\"customer.status\") == \"hidden\"".to_string(),
+            }),
+        }],
         losses: Vec::new(),
         decisions: Vec::new(),
         totals: Vec::new(),
@@ -202,21 +185,57 @@ fn handlebars_emits_conditional_blocks_and_helper_note() {
     assert!(t.contains("{{/if}}"));
     assert!(t.contains("{{/unless}}"));
     assert!(t.contains("<div class=\"rs-conditional\" data-node-id=\"ifVip\""));
-    // Lossy-but-honest fallbacks render children once behind a comment.
-    assert!(t.contains("<!-- rpt-studio: condition \"unbound\" is unbound (no conditions entry); rendering children once -->"));
-    assert!(t.contains(
-        "<!-- rpt-studio: condition \"unknownOp\" uses operator \"gt\" which is not supported here; rendering children once -->"
-    ));
     // WP7 visibility: the guard wraps in an unless-block around the engine
-    // call (`rs-visibility`), the unresolved guard hides behind the comment.
+    // call (`rs-visibility`).
     assert!(t.contains("{{#unless (rs-visibility \"suppressedNote\")}}"));
-    assert!(t.contains("<!-- rpt-studio: visibility \"unresolvedNote\" could not be lowered to Rhai; the object stays hidden -->"));
-    assert!(!t.contains("hidden by the unresolved guard"));
     // Helper requirement is documented loudly in the generated README.
     let readme = file(&files, "README.md");
     assert!(readme.contains("Handlebars.registerHelper('eq'"));
     assert!(readme.contains("Handlebars.registerHelper('ne'"));
     assert!(readme.contains("fails loudly"));
+}
+
+/// D018 / CE5: an unbound condition, an unsupported operator and an unresolved
+/// visibility guard are unsupported constructs — the export fails with
+/// structured errors and emits no files.
+#[test]
+fn unsupported_conditions_fail_the_export() {
+    let mut ir = conditional_ir();
+    let children = ir.document.children.as_mut().expect("children");
+    children.push(conditional(
+        "unbound",
+        vec![text("unboundNote", "fallback")],
+    ));
+    children.push(conditional(
+        "unknownOp",
+        vec![text("unknownNote", "fallback")],
+    ));
+    children.push(text("unresolvedNote", "hidden by the unresolved guard"));
+    ir.conditions.push(condition(
+        "unknownOp",
+        "customer.total",
+        ConditionOperator::Other("gt".to_string()),
+        None,
+    ));
+    ir.visibilities.push(rpt_core::Visibility {
+        node_id: NodeId::new("unresolvedNote").unwrap(),
+        expr: None,
+    });
+    ir.validate().expect("fixture validates");
+    let result = export(&ir, "handlebars", &ExportOptions::default()).expect("request is valid");
+    assert!(!result.ok);
+    assert!(result.files.is_empty());
+    for code in [
+        "condition.unbound",
+        "condition.operator",
+        "visibility.failed",
+    ] {
+        assert!(
+            result.errors.iter().any(|d| d.code == code),
+            "missing {code}: {:?}",
+            result.errors
+        );
+    }
 }
 
 #[test]
@@ -231,13 +250,8 @@ fn razor_emits_condition_expressions_with_decimal_literals() {
     assert!(t.contains("@if (Model.Customer.Status == \"paid\")"));
     assert!(t.contains("@if (Model.Customer.Status != \"paid\")"));
     assert!(t.contains("@if (item.Qty == 10m)"));
-    assert!(t.contains("@* rpt-studio: condition \"unbound\" is unbound (no conditions entry); rendering children once *@"));
-    assert!(t.contains("@* rpt-studio: condition \"unknownOp\" uses operator \"gt\" which is not supported here; rendering children once *@"));
-    // WP7 visibility: the guard wraps in an if-block over Model.Visibilities;
-    // the unresolved guard hides behind the comment.
+    // WP7 visibility: the guard wraps in an if-block over Model.Visibilities.
     assert!(t.contains("@if (!(Model.Visibilities[\"suppressedNote\"]))"));
-    assert!(t.contains("@* rpt-studio: visibility \"unresolvedNote\" could not be lowered to Rhai; the object stays hidden *@"));
-    assert!(!t.contains("hidden by the unresolved guard"));
 }
 
 #[test]
@@ -255,12 +269,9 @@ fn liquid_emits_native_if_unless_and_comparisons() {
     assert!(t.contains("{% endif %}"));
     assert!(t.contains("{% endunless %}"));
     assert!(t.contains("{% for item in items %}"));
-    assert!(t.contains("<!-- rpt-studio: condition \"unbound\" is unbound (no conditions entry); rendering children once -->"));
     // WP7 visibility: the guard wraps in a native unless-block over the
-    // `visibilities` map; the unresolved guard hides behind the comment.
+    // `visibilities` map.
     assert!(t.contains("{% unless visibilities[\"suppressedNote\"] %}"));
-    assert!(t.contains("<!-- rpt-studio: visibility \"unresolvedNote\" could not be lowered to Rhai; the object stays hidden -->"));
-    assert!(!t.contains("hidden by the unresolved guard"));
     // Three files like Handlebars: template + sample data + README.
     assert_eq!(files.len(), 3);
 }
@@ -292,12 +303,9 @@ fn vue_emits_v_if_directives_and_verbatim_interfaces() {
     assert!(sfc.contains("defineProps<{"));
     // Running header resolves reportName to the literal meta.name (static <style>).
     assert!(sfc.contains("content: \"Conditional test\""));
-    assert!(sfc.contains("<!-- rpt-studio: condition \"unbound\" is unbound (no conditions entry); rendering children once -->"));
     // WP7 visibility: the guard wraps in a `<template v-if>` over the
-    // `visibilities` prop; the unresolved guard hides behind the comment.
+    // `visibilities` prop.
     assert!(sfc.contains("<template v-if=\"!(visibilities['suppressedNote'])\">"));
-    assert!(sfc.contains("<!-- rpt-studio: visibility \"unresolvedNote\" could not be lowered to Rhai; the object stays hidden -->"));
-    assert!(!sfc.contains("hidden by the unresolved guard"));
     // The component declares the engine-computed visibility map.
     assert!(sfc.contains("type ReportVisibilities = Record<string, boolean>;"));
     assert!(sfc.contains("visibilities: ReportVisibilities;"));

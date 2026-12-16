@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 rpt-core = { path = "../rpt-core" }
 rpt-expr = { path = "../rpt-expr" }
 rpt-import-core = { path = "../rpt-import-core" }
+rpt-model-core = { path = "../rpt-model-core" }
 rpt-model = { workspace = true }
 rpt-reader = { workspace = true }
 serde_json = { workspace = true }

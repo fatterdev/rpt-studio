@@ -1,9 +1,9 @@
 // Checkbox runtime goldens (D014 / WP10, docs/FORMAT.md §Checkbox): the
 // native input in flow/positioned HTML, the PDF square + 2-segment check, and
-// the strict-boolean honesty warnings.
+// the strict-boolean warnings.
 use rpt_core::*;
 use rpt_runtime_core::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn base_ir(layout: Layout) -> ProjectIr {
     let mut ir = ProjectIr {
@@ -118,7 +118,7 @@ fn flow_html_checks_on_a_true_boolean() {
 }
 
 #[test]
-fn flow_html_unchecks_on_false_and_on_a_non_boolean_with_a_warning() {
+fn flow_html_unchecks_on_false_and_fails_on_a_non_boolean() {
     let mut ir = base_ir(Layout::Flow);
     bound(&mut ir, "paid");
     let out = html(&ir, json!({ "paid": false }));
@@ -132,13 +132,16 @@ fn flow_html_unchecks_on_false_and_on_a_non_boolean_with_a_warning() {
 
     // Strict boolean semantics: a string value is not a checkbox state.
     let out = html(&ir, json!({ "paid": "yes" }));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::CheckboxFailed
-            && w.node_id == "paidBox"
-            && w.message.contains("non-boolean")),);
-    assert!(out.html.contains("data-node-id=\"paidBox\" disabled>"));
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::CHECKBOX_FAILED
+                && w.node_id == "paidBox"
+                && w.message.contains("non-boolean")),
+        "{:?}",
+        out.errors
+    );
 }
 
 #[test]
@@ -153,13 +156,17 @@ fn flow_html_script_binding_and_unbound_box() {
         "{out:#?}"
     );
 
-    let mut ir = base_ir(Layout::Flow);
+    let ir = base_ir(Layout::Flow);
     let out = html(&ir, json!({}));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::CheckboxFailed && w.message.contains("no bindings entry")));
-    assert!(out.html.contains("data-node-id=\"paidBox\" disabled>"));
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::CHECKBOX_FAILED
+                && w.message.contains("no binding")),
+        "{:?}",
+        out.errors
+    );
 }
 
 #[test]

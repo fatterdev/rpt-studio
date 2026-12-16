@@ -15,9 +15,56 @@ Goal: source → IR (approx layout + fields + repeat). Not pixel fidelity; not f
 | 9 | Our HBS/Liquid/HTML | text | Engine specs | **High** (round-trip) |
 | 10 | Carbone markers | HTML/OOXML | `{d.*}` docs | Medium HTML; harder DOCX |
 
-## Coverage (D014)
+## Coverage (D014, D018)
 
-Function coverage is a closed program (WP0–WP14): every catalogued construct either lowers into the IR end to end (designer, exporters and runtime — HTML and, for the visual kinds, PDF) or carries an honest ledger row ([LOSS-MAP.md](LOSS-MAP.md); the WP13 negative-closure review is §21 there). On the pinned corpus: 68 catalog rows, 3 `OutOfScope` (host-owned data, font licensing, foreign runtimes, native libraries), **49 of 65 in-scope rows closed (75%)**; the 16 open rows are decode/inference diagnostics, unclaimed constructs and two documented sample notes. The gate is machine-checked in `crates/rpt-import-core/tests/fidelity.rs` and re-pinned per import — imports never drop or approximate silently.
+Function coverage is a closed program (WP0–WP14, `EXECUTIVE-PLAN.md`): every catalogued construct either lowers into the IR end to end (designer, exporters and runtime — HTML and, for the visual kinds, PDF) or is `OutOfScope` for one of the four external boundaries ([LOSS-MAP.md](LOSS-MAP.md); the WP13 negative-closure review is §21 there). `Open` is not an accepted state: it is a defect with an id. CE6 closed the program: the gate (`crates/rpt-import-core/tests/fidelity.rs`) requires **zero** `Open` rows on the pinned corpus - 68 catalog rows, 3 `OutOfScope` (host-owned data, font licensing, foreign runtimes, native libraries), 65 in-scope rows, **65 closed (100%)**, 0 non-closed. The gate is re-pinned per import — imports never drop or approximate silently; an unsupported construct is a structured error. Rows are never deleted to raise the percentage: the seven decode rows are Closed as capability rows.
+
+## Decode diagnostics (D018, CE4)
+
+A decode decision is **not** a coverage state. The import reports it through one of two typed channels, both defined in `rpt-import-core`:
+
+```jsonc
+// ImportDiagnostic — a deterministic decision that does not fail the import.
+{ "code": "decode.page-default", "severity": "warning", "sourceRef": "Page", "message": "…" }
+
+// ImportError — a malformed source or an unsupported construct: nothing is produced.
+{ "code": "import.no-body", "sourceRef": "Report", "message": "…" }
+```
+
+`ImportDiagnostic`s ride `ImportedProject::diagnostics` (omitted from the JSON when empty); they never enter `ir.losses`. An `ImportError` aborts the import — the host writes no file, so a broken source never produces a partial project. Nested subreport imports adopt both channels under a `subreport 'X': ` `sourceRef` prefix and keep their original codes and ledger `catalogId`s (provenance).
+
+### Warnings (the import proceeds)
+
+| code | meaning |
+|---|---|
+| `decode.stage` | reader-stage note from the Crystal decode library (`sourceRef` = `decoder-note-N`) |
+| `decode.page-default` | an optional page setup/size is absent; the importer applies its documented default (RDL A4, BIRT letter, JRXML A4, FRX A4, MRT A4, REPX letter) |
+| `decode.unit-default` | the optional Stimulsoft `ReportUnit` is absent; hundredths of an inch is assumed |
+| `decode.chart-empty` | a source chart placement carries no definition (no type/category/series or no chart model); it lowers to the explicit empty chart (`chart: { empty: true }`) and renders the bare axes with the `chart.empty` warning |
+| `decode.date-default` | the source stores no date format (the Crystal field uses the host Windows locale default); the neutral value renders raw — no source information is lost |
+| `decode.field-type` | the source does not carry the field's value type (unknown/Blob); the neutral model reads it as string |
+| `style.duplicate` | a style is declared more than once; the first declaration wins |
+| `style.external` | a style reference misses the local sheet and the source declares an external provider (jrxml `<template>`, BIRT `<theme>`) |
+
+### Errors (the import fails)
+
+| code | meaning |
+|---|---|
+| `import.invalid-source` | the bytes cannot be decoded/parsed, the root element is wrong, or the source is not a report of that format |
+| `import.no-body` | the required body element is absent (`Body`, `body`, `ReportPage`, `Pages`, `Bands`) |
+| `import.empty-body` | the body element exists but mapped no content |
+| `import.validation` | the produced document fails `rpt_core::v2::validate`; the caller receives nothing to write |
+| `import.external-library` | an external library reference (BIRT `<libraries>`) cannot be resolved from the single source buffer |
+| `import.unsupported-construct` | a recognized construct the importer cannot lower (a variable definition, a gauge without a value) |
+| `decode.value-unparseable` | a present size/margin/number value cannot be parsed |
+| `decode.value-unsupported` | a present value is outside a closed set (report unit, paper size, page type, pivot area, group union) |
+| `decode.construct-unknown` | an unknown report item / control / band / component type |
+| `decode.depth-exceeded` | the XML source nests deeper than the importer's parser-stack cap (128); the import fails before the recursive parser runs, never with a stack overflow |
+| `decode.construct-incomplete` | a required sub-element or expression is missing or empty (text field without expression, tablix without body, gauge without a pointer, empty formula body) |
+| `decode.reference-unknown` | a source reference names an undeclared variable or field |
+| `style.parent-unknown` | a style declares a parent that does not exist |
+| `style.cycle` | a style parent chain is cyclic |
+| `style.reference-unknown` | an element names a style the report does not declare (and no external provider exists) |
 
 ## Producer contract (WP18)
 

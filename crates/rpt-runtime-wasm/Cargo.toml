@@ -31,7 +31,9 @@ wasm-bindgen = "0.2"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
-# binaryen's wasm-opt crashes on the rhai-carrying module (exit 0xc0000409);
-# the module ships unoptimized (size is not the constraint here).
+# wasm-pack's built-in optimizer stays off so the size pass is explicit and
+# identical for every facade: extension/scripts/optimize-wasm.mjs runs Binaryen
+# `-Oz` after each build. (The old "wasm-opt crashes on the rhai module" note is
+# obsolete — the PR6 matrix runs -Oz on every module successfully.)
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

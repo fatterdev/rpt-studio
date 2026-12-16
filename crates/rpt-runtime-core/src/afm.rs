@@ -285,8 +285,8 @@ fn special_width(face: Face, code: u8) -> Option<u16> {
         (0x9C, false, _) => 722,    // œ
         // 0x9E ž, 0x9F Ÿ — base letters (z / Y).
         // Latin-1 punctuation/symbols.
-        (0xA3 | 0xA4 | 0xA5 | 0xA2, true, _) => 556, // £ ¤ ¥ ¢
-        (0xA3 | 0xA4 | 0xA5 | 0xA2, false, _) => 500,
+        (0xA2..=0xA5, true, _) => 556, // £ ¤ ¥ ¢
+        (0xA2..=0xA5, false, _) => 500,
         (0xA7, true, _) => 556,                   // §
         (0xA7, false, _) => 500,                  // §
         (0xA8 | 0xAF | 0xB4 | 0xB8, _, _) => 333, // ¨ ¯ ´ ¸
@@ -304,7 +304,7 @@ fn special_width(face: Face, code: u8) -> Option<u16> {
         (0xB6, false, _) => 500,           // ¶
         (0xB7, true, _) => 278,            // ·
         (0xB7, false, _) => 250,           // ·
-        (0xBC | 0xBD | 0xBE, _, _) => 834, // ¼ ½ ¾
+        (0xBC..=0xBE, _, _) => 834,        // ¼ ½ ¾
         (0xBF, true, _) => 556,            // ¿
         (0xBF, false, _) => 444,           // ¿
         (0xD7 | 0xF7, true, _) => 584,     // × ÷

@@ -7,7 +7,7 @@
     "color": "#0f172a",
     "theme": "dark"
   },
-  "version": "0.0.1",
+  "version": "0.2.0",
   "publisher": "fatterdev",
   "author": "fatterdev <dev@fatter.dev>",
   "license": "Apache-2.0",
@@ -15,8 +15,12 @@
     "type": "git",
     "url": "https://github.com/fatterdev/rpt-studio"
   },
+  "bugs": {
+    "url": "https://github.com/fatterdev/rpt-studio/issues"
+  },
+  "homepage": "https://github.com/fatterdev/rpt-studio#readme",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.140.0"
   },
   "categories": [
     "Visualization",
@@ -43,6 +47,24 @@
     "devexpress"
   ],
   "main": "./dist/extension.js",
+  "files": [
+    "dist/**",
+    "vendor/**/*.js",
+    "vendor/**/*.wasm",
+    "vendor/**/package.json",
+    "runtime/dist/**",
+    "webview/dist/**",
+    "assets/**",
+    "templates/**",
+    "walkthrough/**",
+    "package.nls.json",
+    "package.nls.it.json",
+    "README.md",
+    "CHANGELOG.md",
+    "NOTICE",
+    "THIRD-PARTY-NOTICES.md",
+    "LICENSE"
+  ],
   "contributes": {
     "mcpServerDefinitionProviders": [
       {
@@ -56,10 +78,12 @@
         "displayName": "rpt-studio Designer",
         "selector": [
           {
-            "filenamePattern": "*.rpts"
+            "filenamePattern": "*.rpts",
+            "scheme": "file"
           },
           {
-            "filenamePattern": "*.rptz"
+            "filenamePattern": "*.rptz",
+            "scheme": "file"
           }
         ],
         "priority": "default"
@@ -93,6 +117,10 @@
           "name": "%view.refs%"
         },
         {
+          "id": "rptStudio.dataModel",
+          "name": "%view.dataModel%"
+        },
+        {
           "id": "rptStudio.props",
           "name": "%view.props%",
           "type": "webview"
@@ -116,6 +144,11 @@
       {
         "command": "rpt-studio.mcpInfo",
         "title": "%command.mcpInfo%"
+      },
+      {
+        "command": "rpt-studio.diagnostics",
+        "title": "%command.diagnostics%",
+        "icon": "$(pulse)"
       },
       {
         "command": "rpt-studio.importCrystal",
@@ -176,6 +209,27 @@
         "icon": "$(export)"
       },
       {
+        "command": "rpt-studio.addImageAsset",
+        "title": "%command.addImageAsset%",
+        "icon": "$(file-media)",
+        "enablement": "rptStudio.selectionKind == 'Image'"
+      },
+      {
+        "command": "rpt-studio.replaceImageAsset",
+        "title": "%command.replaceImageAsset%",
+        "enablement": "rptStudio.selectionKind == 'Image'"
+      },
+      {
+        "command": "rpt-studio.revealImageAsset",
+        "title": "%command.revealImageAsset%",
+        "enablement": "rptStudio.selectionKind == 'Image'"
+      },
+      {
+        "command": "rpt-studio.deleteImageAsset",
+        "title": "%command.deleteImageAsset%",
+        "enablement": "rptStudio.selectionKind == 'Image'"
+      },
+      {
         "command": "rpt-studio.batchImport",
         "title": "%command.batchImport%"
       },
@@ -190,6 +244,18 @@
       {
         "command": "rpt-studio.bundleRuntime",
         "title": "%command.bundleRuntime%"
+      },
+      {
+        "command": "rpt-studio.verifyRuntimeBundle",
+        "title": "%command.verifyRuntimeBundle%"
+      },
+      {
+        "command": "rpt-studio.buildAll",
+        "title": "%command.buildAll%"
+      },
+      {
+        "command": "rpt-studio.openBundleFolder",
+        "title": "%command.openBundleFolder%"
       },
       {
         "command": "rpt-studio.packageReport",
@@ -228,6 +294,10 @@
         "command": "rpt-studio.newReportset",
         "title": "%command.newReportset%",
         "icon": "$(add)"
+      },
+      {
+        "command": "rpt-studio.createProjectConfig",
+        "title": "%command.createProjectConfig%"
       },
       {
         "command": "rpt-studio.openReportset",
@@ -296,6 +366,41 @@
         "icon": "$(repeat)"
       },
       {
+        "command": "rpt-studio.importDataModel",
+        "title": "%command.importDataModel%",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "rpt-studio.generateModelSample",
+        "title": "%command.generateModelSample%",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "rpt-studio.validateBindings",
+        "title": "%command.validateBindings%",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "rpt-studio.editDataModel",
+        "title": "%command.editDataModel%",
+        "icon": "$(json)"
+      },
+      {
+        "command": "rpt-studio.insertModelField",
+        "title": "%command.insertModelField%",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "rpt-studio.insertModelCollection",
+        "title": "%command.insertModelCollection%",
+        "icon": "$(repeat)"
+      },
+      {
+        "command": "rpt-studio.bindModelField",
+        "title": "%command.bindModelField%",
+        "icon": "$(link)"
+      },
+      {
         "command": "rpt-studio.toggleGrid",
         "title": "%command.toggleGrid%",
         "icon": "$(layout-panel)"
@@ -361,6 +466,11 @@
           "group": "navigation@2"
         },
         {
+          "command": "rpt-studio.addImageAsset",
+          "when": "activeCustomEditorId == rptStudio.designerEditor && rptStudio.selectionKind == 'Image'",
+          "group": "navigation@6"
+        },
+        {
           "command": "rpt-studio.toggleGrid",
           "when": "activeCustomEditorId == rptStudio.designerEditor",
           "group": "navigation@3"
@@ -401,6 +511,38 @@
           "command": "rpt-studio.refreshOutline",
           "when": "view == rptStudio.outline",
           "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.importDataModel",
+          "when": "view == rptStudio.dataModel",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.generateModelSample",
+          "when": "view == rptStudio.dataModel",
+          "group": "navigation@2"
+        },
+        {
+          "command": "rpt-studio.validateBindings",
+          "when": "view == rptStudio.dataModel",
+          "group": "navigation@3"
+        },
+        {
+          "command": "rpt-studio.diagnostics",
+          "when": "view == rptStudio.actions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.diagnostics",
+          "when": "view == rptStudio.problems",
+          "group": "navigation@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "rpt-studio.newReportset",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@9"
         }
       ],
       "view/item/context": [
@@ -503,6 +645,31 @@
           "command": "rpt-studio.bindField",
           "when": "view == rptStudio.outline && viewItem =~ /outlineBinding/",
           "group": "1_bind@1"
+        },
+        {
+          "command": "rpt-studio.insertField",
+          "when": "view == rptStudio.dataModel && viewItem == modelLeaf",
+          "group": "1_bind@1"
+        },
+        {
+          "command": "rpt-studio.insertModelCollection",
+          "when": "view == rptStudio.dataModel && viewItem == modelArray",
+          "group": "1_bind@2"
+        },
+        {
+          "command": "rpt-studio.bindModelField",
+          "when": "view == rptStudio.dataModel && viewItem == modelLeaf && rptStudio.selectionKind == Field",
+          "group": "1_bind@3"
+        },
+        {
+          "command": "rpt-studio.generateModelSample",
+          "when": "view == rptStudio.dataModel && viewItem == modelSource",
+          "group": "2_model@1"
+        },
+        {
+          "command": "rpt-studio.editDataModel",
+          "when": "view == rptStudio.dataModel && viewItem == modelSource",
+          "group": "2_model@2"
         }
       ],
       "commandPalette": [
@@ -557,6 +724,18 @@
         {
           "command": "rpt-studio.wrapInRepeat",
           "when": "false"
+        },
+        {
+          "command": "rpt-studio.insertModelField",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.insertModelCollection",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.bindModelField",
+          "when": "false"
         }
       ]
     },
@@ -570,6 +749,10 @@
         "view": "rptStudio.reportsets",
         "contents": "%welcome.1%",
         "when": "workspaceFolderCount != 0"
+      },
+      {
+        "view": "rptStudio.dataModel",
+        "contents": "%welcome.dataModel%"
       }
     ],
     "walkthroughs": [
@@ -588,6 +771,18 @@
             "completionEvents": [
               "onCommand:rpt-studio.newReportset",
               "onCommand:rpt-studio.openDesigner"
+            ]
+          },
+          {
+            "id": "import",
+            "title": "%walkthrough.import.title%",
+            "description": "%walkthrough.import.description%",
+            "media": {
+              "markdown": "walkthrough/import.md"
+            },
+            "completionEvents": [
+              "onCommand:rpt-studio.importCrystal",
+              "onCommand:rpt-studio.importRdl"
             ]
           },
           {
@@ -695,33 +890,69 @@
           "type": "boolean",
           "default": true,
           "description": "%config.rpt-studio.showSmartGuides.description%"
+        },
+        "rpt-studio.logLevel": {
+          "type": "string",
+          "enum": [
+            "off",
+            "error",
+            "warn",
+            "info",
+            "debug"
+          ],
+          "enumDescriptions": [
+            "%config.rpt-studio.logLevel.enum.0%",
+            "%config.rpt-studio.logLevel.enum.1%",
+            "%config.rpt-studio.logLevel.enum.2%",
+            "%config.rpt-studio.logLevel.enum.3%",
+            "%config.rpt-studio.logLevel.enum.4%"
+          ],
+          "default": "info",
+          "description": "%config.rpt-studio.logLevel.description%"
+        },
+        "rpt-studio.crashReporting": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.rpt-studio.crashReporting.description%"
         }
       }
     }
   },
   "scripts": {
+    "bootstrap": "npm ci && npm --prefix runtime ci",
     "compile": "node esbuild.mjs && node webview/build.mjs && tsc --noEmit && tsc -p webview/tsconfig.json --noEmit",
-    "test": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-canvasBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-import.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs",
-    "build:wasm": "wasm-pack build ../crates/rpt-import-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-import --out-name rpt-import && wasm-pack build ../crates/rpt-export-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-export --out-name rpt-export && wasm-pack build ../crates/rpt-runtime-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-runtime --out-name rpt-runtime -- --features host && node -e \"['rpt-import','rpt-export','rpt-runtime'].forEach(d=>require('fs').rmSync('vendor/'+d+'/.gitignore',{force:true}))\" && node scripts/optimize-wasm.mjs",
-    "build:wasm:web": "wasm-pack build ../crates/rpt-runtime-wasm --target web --release --out-dir ../../extension/runtime/wasm --out-name rpt-runtime && node scripts/optimize-wasm.mjs && npm --prefix runtime run build",
+    "test": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-canvasBrowser.mjs && node scripts/test-buildSiteBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-keyboardJourney.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs",
+    "test:ci": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs && node scripts/test-suiteParity.mjs",
+    "test:browser": "node scripts/test-canvasBrowser.mjs && node scripts/test-buildSiteBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-keyboardJourney.mjs",
+    "build:wasm": "wasm-pack build ../crates/rpt-import-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-import --out-name rpt-import && wasm-pack build ../crates/rpt-export-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-export --out-name rpt-export && wasm-pack build ../crates/rpt-runtime-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-runtime --out-name rpt-runtime -- --features host && node -e \"['rpt-import','rpt-export','rpt-runtime'].forEach(d=>require('fs').rmSync('vendor/'+d+'/.gitignore',{force:true}))\" && node scripts/optimize-wasm.mjs node",
+    "build:wasm:web": "wasm-pack build ../crates/rpt-runtime-wasm --target web --release --out-dir ../../extension/runtime/wasm --out-name rpt-runtime && node scripts/optimize-wasm.mjs web && npm --prefix runtime run build",
     "build:runtime": "npm --prefix runtime run build",
     "watch": "node esbuild.mjs --watch",
     "build:webview": "node webview/build.mjs",
     "assets:capture": "node scripts/capture-assets.mjs --screenshots",
-    "package": "node -e \"require('fs').copyFileSync('../LICENSE','LICENSE')\" && node esbuild.mjs --production && node webview/build.mjs && npx --yes @vscode/vsce package"
+    "package:assets": "node scripts/cleanPackageDist.mjs && node scripts/packageAssets.mjs && node esbuild.mjs --production && node webview/build.mjs --production",
+    "prepackage": "npm --prefix runtime ci --no-audit --no-fund",
+    "package": "npm run build:wasm && npm run build:wasm:web && npm run package:assets && vsce package",
+    "test:budget": "node scripts/test-bundleBudget.mjs",
+    "test:perf": "node scripts/test-perf.mjs",
+    "test:ui": "node scripts/ui-smoke/ui-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@types/vscode": "^1.90.0",
+    "@types/vscode": "^1.140.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
     "axe-core": "^4.14.0",
     "esbuild": "^0.23.0",
     "happy-dom": "^20.14.6",
     "pagedjs": "^0.4.3",
+    "playwright-core": "^1.66.0",
     "puppeteer": "^25.16.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "smol-toml": "^1.9.1",
     "typescript": "^5.5.4",
     "wasm-opt": "^2.0.1"
   }

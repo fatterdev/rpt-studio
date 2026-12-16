@@ -1,5 +1,9 @@
 # Decisions
 
+> Internal planning documents (`EXECUTIVE-PLAN.md`, `REWRITE-PLAN.md`,
+> `UX-ROADMAP.md`, `docs/production/`) are referenced by name; they are not part
+> of the public export.
+
 ## D001 — Surface = VS Code extension (not Tauri)
 
 **Status:** accepted  
@@ -62,7 +66,7 @@ Rationale:
 - The founding decode work ([rpt-rs](https://github.com/MrSrsen/rpt-rs), MPL-2.0) is Rust; the Crystal importer depends on it directly (`rpt-reader` + `rpt-model`, git dependency pinned to a commit — upstream is not on crates.io and its API is unstable).
 - WASM ships as one cross-platform artifact inside the VSIX: no per-OS sidecar binaries, no binary-path settings.
 - `Rpt::read(impl Read)` accepts in-memory bytes and `rpt-model` is WASM-safe, so the decode pipeline fits the `probe(bytes)` / `import(bytes)` contract.
-- `Rpt::decode_coverage()` / `saved_data_status()` feed the lossiness report — the "lossy-but-honest" constraint is machine-readable. *(Superseded by D014: the three string lists are gone; the machine-readable contract is the loss ledger in `.rpts` + the catalog gate in `docs/LOSS-MAP.md`.)*
+- `Rpt::decode_coverage()` / `saved_data_status()` feed the lossiness report - the retired lossy contract is machine-readable. *(Superseded by D014: the three string lists are gone; the machine-readable contract is the loss ledger in `.rpts` + the catalog gate in `docs/LOSS-MAP.md`.)*
 
 Consequences:
 
@@ -97,7 +101,7 @@ Rationale:
 
 - Base-14 fonts need no font files → zero licensing risk (OSS), no bundle weight (+90 KB wasm for widths/layout vs an embedded-font engine), byte-deterministic output.
 - The preview/print pipeline (v1) remains the typographic-fidelity path; `renderToPdf` is the byte-direct path — two outputs, one evaluation contract, identical warnings.
-- Honesty is machine-checked: non-WinAnsi characters render as `?` and raise an `unsupportedGlyphs` warning; the documented trade-off (Latin-script only, no kerning/shaping, `justify` → left) is documented in [RUNTIME.md](RUNTIME.md).
+- The glyph constraint is machine-checked: non-WinAnsi characters render as `?` and raise an `unsupportedGlyphs` warning; the documented trade-off (Latin-script only, no kerning/shaping, `justify` → left) is documented in [RUNTIME.md](RUNTIME.md).
 
 Consequences:
 
@@ -118,7 +122,7 @@ All editing chrome moves out of the designer webview panel into native workbench
 Interaction model:
 
 - **Canvas is the single mutator** of design state; the extension host relays (`selectionChanged` out, `insertBlock`/`selectBlock`/`applyProps` in) so Outline/Refs/Props stay synchronized.
-- Toolbox click = insert (into the selected container's zone, else the root zone); precise placement and reordering stay possible via the canvas keyboard map. Tree→webview drag is a platform limitation and is not attempted.
+- Toolbox click = insert (into the selected container's zone, else the root zone); precise placement and reordering stay possible via the canvas keyboard map (REWRITE-PLAN §9). Tree→webview drag is a platform limitation and is not attempted.
 - A **working reportset** (any folder with `report.rpts`) is tracked per-workspace; clicking one in Reportsets sets it working and opens the designer against that folder. Refs/Outline read the live canvas state, falling back to the saved IR.
 
 Consequences:
@@ -129,11 +133,11 @@ Consequences:
 
 ## D013 — Designer = custom paginated WYSIWYG canvas over IR (supersedes D008)
 
-**Status:** accepted — spike gate green (see below)
+**Status:** accepted — spike gate green (see below) · Implementation plan: `REWRITE-PLAN.md` (internal)
 
 The Puck flow canvas is **replaced** by a custom paginated WYSIWYG canvas: the designer shows real page sheets (size/margins from `pageSetup`) chunked by Paged.js, with block interactions (selection, insertion bars, drag, block menu, precision layer) on an overlay. The extension host is the single mutator of the IR; the canvas renders IR → HTML → Paged.js sheets and reports gestures back as IR ops. The `irToPuck`/`puckToIr` adapters disappear; `@puckeditor/core` is removed at d6.
 
-This decision closes the five forks opened for the rewrite:
+This decision closes the five forks opened for the rewrite (`REWRITE-PLAN.md` §2, internal):
 
 | Fork | Closure | Rationale |
 |---|---|---|
@@ -143,16 +147,16 @@ This decision closes the five forks opened for the rewrite:
 | F4 chrome | **Shell-native VS Code (D012 kept)** | Sidebars/Props/Outline/status bar already delivered; only the canvas engine inside the editor area changes |
 | F5 preview | **WYSIWYG in the canvas** (Design/Data view toggle) | The canvas *is* the page; the Paged.js preview tab is demoted to a side check |
 
-**Spike gate (d1, blocking):** `extension/scripts/spike-chunker.mjs` ran Paged.js 0.4.3 headlessly in Node (happy-dom) on 200 `data-rs-*`-wrapped blocks. Green: all wrapper attributes survive chunking; `break-before: page` yields ordered sheets; re-chunk 60–80 ms against the 300 ms budget. Honest scope: happy-dom has no layout engine, so overflow-driven pagination is re-validated in the real webview at the d3 E2E gate. Gate outcome → **Paged.js path confirmed** (Plan B, an own block-granularity chunker, is not triggered).
+**Spike gate (d1, blocking):** `extension/scripts/spike-chunker.mjs` ran Paged.js 0.4.3 headlessly in Node (happy-dom) on 200 `data-rs-*`-wrapped blocks. Green: all wrapper attributes survive chunking; `break-before: page` yields ordered sheets; re-chunk 60–80 ms against the 300 ms budget. Scope: happy-dom has no layout engine, so overflow-driven pagination is re-validated in the real webview at the d3 E2E gate. Gate outcome → **Paged.js path confirmed** (Plan B, an own block-granularity chunker, is not triggered).
 
-**Capability-semantics steal map (naming/originality policy).** Reference products — banded report designers and canvas editors alike — are mined **for capabilities and semantics only** (what users need to do: breaks, keep-with-next, guides, data view, page setup), never for screens, menu structures, control labels or vocabulary. In-canvas UI vocabulary is ours (CSS/typography terms: `Break before`, `Keep with next`, `Design view`, `Data view`, `Page setup`) and block names are semantic (`Section, Text, Field, Repeat, Conditional` + root `Page`).
+**Capability-semantics steal map (naming/originality policy).** Reference products — banded report designers and canvas editors alike — are mined **for capabilities and semantics only** (what users need to do: breaks, keep-with-next, guides, data view, page setup), never for screens, menu structures, control labels or vocabulary. In-canvas UI vocabulary is ours (CSS/typography terms: `Break before`, `Keep with next`, `Design view`, `Data view`, `Page setup`) and block names are semantic (`Section, Text, Field, Repeat, Conditional` + root `Page`). Full policy: REWRITE-PLAN §3.
 
 **License notes.**
 
 - **Paged.js** — MIT (verified from its distribution) — used directly as the chunker engine.
 - **Puck** (`@puckeditor/core`) — MIT — being retired at d6; no Puck code carries forward.
 - Reference/design sources under **AGPL, LGPL, commercial/proprietary or CCL-style licenses** contribute **patterns only, never code** and never mirrored UI text or structure. When a pattern is adopted it is re-derived against our IR and named from our own IA; per-source license verification precedes any code-level reuse (which is by default not attempted).
-- The parked-capability register holds capabilities deliberately out of d1–d7 (aggregates, repeat header repetition, style properties, new block kinds, multi-select, zoom, watermark, multi-column, wizards, subreports, collaboration, DB connections, localization, absolute positioning, UI mirroring as a standing rejection) with revisit triggers and graduation rules; nothing from it may slip silently into the rewrite.
+- The parked register (REWRITE-PLAN §11) holds capabilities deliberately out of d1–d7 (aggregates, repeat header repetition, style properties, new block kinds, multi-select, zoom, watermark, multi-column, wizards, subreports, collaboration, DB connections, localization, absolute positioning, UI mirroring as a standing rejection) with revisit triggers and graduation rules; nothing from it may slip silently into the rewrite.
 
 **Consequences.**
 
@@ -161,24 +165,24 @@ This decision closes the five forks opened for the rewrite:
 - IR additions are additive only: `styleHints.breakBefore/breakAfter/keepWithNext`, `{page}/{pages}` tokens in `pageSetup`, `sample.data.json` beside `report.rpts`.
 - D012's surface split is amended (user directive 2026-11-09): all rpt-studio views live in the single activity-bar container — Reportsets/Toolbox/Outline/Refs/Props/Losses/Actions; the secondary sidebar is withdrawn. Only the webview content is swapped.
 
-## D014 — Function coverage replaces lossy-but-honest
+## D014 - Function coverage replaces the lossy contract
 
-**Status:** accepted
+**Status:** accepted — output/acceptance contract superseded by D018 (2026-11-18): the ledger remains an import audit, not an acceptance state
 
 The string lossiness contract (three lists, declared and then abandoned) is withdrawn. Every catalogued source construct is either executed by the designer, the exporters and the runtime, or listed as `Open` with its source payload, or `OutOfScope` for one of four closed reasons: host-owned data (SQL and connection strings stay with the host, D010), base-14 font licensing (D011), a foreign runtime (a JVM, the CLR or `Packages.*`) and a native library (UFL/DLL). Carrying the original text in the file is not coverage.
 
-This is an explicit product directive, so it is the decision record required before parked capabilities are built. It supersedes, for this program:
+This is an explicit product directive, so it is the decision record REWRITE-PLAN §11 requires before parked capabilities are built. It supersedes, for this program:
 
-- the lossy-but-honest output contract in FORMAT.md and D009
+- the lossy output contract in FORMAT.md and D009
 - D013 fork F1 as flow-only, for imported documents: they are `positioned` frames, paged by the runtime, with `schemaVersion` `"1"` so a schema-0 reader refuses the file instead of dropping frames
-- the earlier permanent ban on coordinates: frames live on the container; the designer stays free of banded authoring vocabulary (D003 stands)
-- the graduation gate (real-use trigger, one item at a time) for parked capabilities
+- REWRITE-PLAN §11.E.11 as a permanent ban on coordinates: frames live on the container; the designer stays free of banded authoring vocabulary (D003 stands)
+- the §11 graduation gate (real-use trigger, one item at a time) for the capabilities named in `EXECUTIVE-PLAN.md`
 
 D003 (no banded authoring UX), D006 (no ERP client; the runtime does not execute SQL) and D011 (no font embedding) are unchanged.
 
 Expressions are not a language invented here. The evaluator is **Rhai 1.27** (Apache-2.0 OR MIT, pure Rust, WASM), used as a superset of the report formula languages. Importers lower Crystal (both syntaxes), VB, Java/JS/Groovy expressions, and FRX/MRT/REPX tokens into Rhai. The template exporters do not shrink that language: a construct they cannot print stays a Rhai script evaluated by the same engine. The only constructs outside Rhai are those that need a JVM, the CLR, a native UFL, or the database. `evalexpr` is rejected (AGPL-3.0). Numeric fields use Rhai's `decimal` feature, not `f64`.
 
-The work breakdown is the D014 program (WP0–WP14, see [ROADMAP.md](ROADMAP.md)). Rhai is the superset: ring 1 is the language and its standard library, ring 2 is native functions we register (dates, print state, aggregates), ring 3 is the only outside (`OutOfScope`: host data, font license, a JVM or the CLR, a native UFL). Exporters do not shrink the language.
+The work breakdown is `EXECUTIVE-PLAN.md` version 2. Rhai is the superset: ring 1 is the language and its standard library, ring 2 is native functions we register (dates, print state, aggregates), ring 3 is the only outside (`OutOfScope`: host data, font license, a JVM or the CLR, a native UFL). Exporters do not shrink the language.
 
 ## D015 — AI-semantic format v2 + MCP surface
 
@@ -193,8 +197,8 @@ The format gains a first-class consumer class — **AI agents managing the repor
 | Grid | `pageSetup.grid.columns` + per-node `gridRef {col, span}`: discrete X-coordinates for AI authoring, coherent with `frame` at micrometre precision (same integer derivation, exact match enforced). The grid is derived intent; **frames stay the single rendering truth** — an amendment of D014's coordinate ban, which governs the human designer, not the format's AI surface |
 | Behavior | `behavior {overflow, anchor}` per node — the implicit positioned semantics made explicit; defaults equal v1, so migrated documents render identically |
 | Roles | Extended with inert provenance roles (`reportHeader`/`reportFooter`/`groupHeader`/`groupFooter`/`detail`); only `pageHeader`/`pageFooter` stay behavioral. D003 stands: no banded authoring vocabulary — the band model of the MCP report is **adapted, not adopted** (bands = metadata on sections) |
-| Groups | `repeat.groupBy` ships as **shape only**, coherent with `totals.resetOn` and group roles; bucket evaluation stays WP8, consumers degrade honestly (`groupsUnsupported`) |
-| Image | `kind: "image"` with relative-path assets (recommended `assets/`); closes the `loss.image.*` families; PDF v2 degrades honestly (`unsupportedImage`) until image XObjects |
+| Groups | `repeat.groupBy` ships as **shape only**, coherent with `totals.resetOn` and group roles; bucket evaluation stays WP8, consumers report `groupsUnsupported` |
+| Image | `kind: "image"` with relative-path assets (recommended `assets/`); closes the `loss.image.*` families; PDF v2 reports `unsupportedImage` until image XObjects |
 | Data contract | `dataSources[]` declarative and inert (query text as documentation) + `fields[].sourceId`/`description`. D006/D010 unchanged in the letter: nothing is executed, no connections |
 | Self-description | `label`/`notes` per node, `meta.version`/`author`, AI-grade JSON-Schema descriptions |
 | MCP | Extension-hosted server: `create_report` (defaults **positioned + grid 12**, A4, 20 mm margins), `modify_report_layout`, `validate_report`, `render_preview`; resources incl. `reports://{id}/semantic-view` (computed live, never stored) |
@@ -234,23 +238,23 @@ Consequences: all seven importers, the designer, exporters and the runtime move 
 | AI boundary | Agents edit sealed reportsets through MCP only (unpack → ops → pack): the binary is machine-first; direct LLM file editing is a `.rpts` capability by design. The MCP surface treats all forms transparently |
 | Tooling | Codec in `rpt-core::container`; `pack`/`unpack`/`load_bytes` wasm facades; `@rpt-studio/runtime` gains `loadBytes` (decode inside wasm — no JS compression dependency); MCP gains `package_report` + `reports://{id}/artifact` |
 
-Consequences: the runtime bundle gains `template.rptz` as the sealed alternative to `template.rpts`; git guidance is documented honestly (`.rpts` for human-reviewed repos, `.rptz` machine-first/LFS-friendly); the workspace scanner treats the three forms as one report id.
+Consequences: the runtime bundle gains `template.rptz` as the sealed alternative to `template.rpts`; git guidance is documented (`.rpts` for human-reviewed repos, `.rptz` machine-first/LFS-friendly); the workspace scanner treats the three forms as one report id.
 
 ## D017 — User-friendliness parity: every agent capability gets a human path
 
-**Status:** accepted as program intent — the UX work breakdown runs as WP24–WP31 (see [ROADMAP.md](ROADMAP.md)). The custom-editor architecture is **spike-gated** (WP28); this decision does not seal it.
+**Status:** accepted as program intent — work breakdown in `UX-ROADMAP.md`. The custom-editor architecture is **spike-gated** (WP28); this decision does not seal it.
 
-D015/D016 made the agent surface first-class (MCP tools, live semantic view, sealed artifacts). The human surface is held to the same contract: **every MCP capability has at least one first-class human path**, and the authoring gestures are direct manipulation rather than a form that describes them. The parity matrix is the gate; a row is green only when the UI ships with a deterministic test.
+D015/D016 made the agent surface first-class (MCP tools, live semantic view, sealed artifacts). The human surface is held to the same contract: **every MCP capability has at least one first-class human path**, and the authoring gestures are direct manipulation rather than a form that describes them. The parity matrix in UX-ROADMAP §3 is the gate; a row is green only when the UI ships with a deterministic test.
 
 User-friendliness is defined as six clauses: immediacy (~100 ms feedback on the page), direct manipulation, safety (no silent data loss), human language (the IR stays technology), discovery (the first five minutes work without a manual) and craft (theme, accessibility, localization).
 
-**Decision register.** Only ripe decisions are taken; the rest carry explicit triggers:
+**Decision register.** Only ripe decisions are taken; the rest carry explicit triggers (UX-ROADMAP §2):
 
 - **Decided now:** the parity gate; click-to-bind + insertion-bar QuickPick + Props completion as the binding gesture (tree→canvas drag stays unattempted — platform limitation, D012); the D012/D013 surface and vocabulary guardrails (no ribbons, no band vocabulary, no webview wizards).
 - **Spike-gated:** the designer document lifecycle moves to a custom editor (`CustomEditorProvider`/`CustomTextEditorProvider`) only after a time-boxed spike compares the options across the three storage forms (file, container, sealed) — including hot exit, backup, undo/redo mapping and autosave atomicity. The WP24 dirty marker is an explicitly disposable shim.
 - **Landed with triggers:** zoom was decided at WP26 start with a full mm↔px audit (closed); i18n infrastructure landed after the UI vocabulary freeze at WP31, with the per-app strings-module policy from WP24 onward (see the WP31 amendment below).
 
-**Consequences.** The UX program runs as WP24–WP31 under the same verification chain as D014/D015 (compile + full suite; corpus gate when Rust is touched; deterministic tests for new UI behaviours; one commit per WP, no push). D003 (no banded authoring), D006 (no ERP coupling), D010/D011 (runtime and PDF boundaries) and D015/D016 (format and MCP) are unchanged.
+**Consequences.** The UX program runs as WP24–WP31 (UX-ROADMAP §4) under the same verification chain as D014/D015 (compile + full suite; corpus gate when Rust is touched; deterministic tests for new UI behaviours; one commit per WP, no push). D003 (no banded authoring), D006 (no ERP coupling), D010/D011 (runtime and PDF boundaries) and D015/D016 (format and MCP) are unchanged.
 
 **Amendment (2026-11-10, WP24.5 confirmation) — the designer lifecycle targets `CustomEditorProvider`.** User directive: the platform owns dirty state, undo/redo, hot exit, backup and multi-view; the hand-rolled singleton is retired. The confirmation record fixes the mechanics:
 
@@ -269,3 +273,64 @@ User-friendliness is defined as six clauses: immediacy (~100 ms feedback on the 
 
 - **i18n (U5) is implemented with an explicit technical boundary.** The workbench manifest (`package.nls.json` / `package.nls.it.json`, 86 strings), the polished notification copy (`src/userCopy.ts`), host notifications/QuickPicks (`src/hostCopy.ts`), sidebar trees (`src/sidebar/sidebarCopy.ts`), block names/details/field labels/help/options (`src/blockCopy.ts`), the loss catalog (`src/lossCopy.ts`) and every guided fix form (`src/lossPatchForm.ts`) ship in English and Italian, as does every webview chrome string. Lower-layer exception text from the Rust cores and the pure reportset path model remains English by design (technical diagnostics, not UI copy); every UI key falls back to English, so the pass is incremental and cannot break the UI.
 - **New dev dependency: `axe-core` 4.14.0 (MPL-2.0), dev-only.** It is used by `scripts/test-webviewA11y.mjs` to run WCAG A/AA on the real designer, preview, Props and Losses bundles; it is not shipped in the extension or the runtime. Size: ~1.3 MB installed, test-time only. Alternative considered and rejected: hand-written WCAG heuristics (no shared rule coverage, would drift). The gate requires zero critical violations; the shipped state also has zero serious findings.
+
+## D018 — Coverage or error
+
+**Status:** accepted (2026-11-18)
+
+Every row of the closed construct catalog ([LOSS-MAP.md](LOSS-MAP.md) §3) ends in exactly one of two states:
+
+1. **`Closed`** — the construct is in the IR and executed end to end by the designer, the exporters and the runtime (HTML, and PDF for the visual kinds).
+2. **`OutOfScope`** — one of the four external boundaries, unchanged: `hostData` (SQL/connections stay with the host, D010), `fontLicense` (base-14 only, D011), `foreignRuntime` (a JVM, the CLR or `Packages.*`) and `nativeLibrary` (UFL/DLL).
+
+`Open` is **not a state**: it is a defect with a catalog id and an occurrence. A construct that cannot be lowered is a **structured error** (typed code, node/path, message) surfaced by the importer, the designer, the exporters and the runtime — never a placeholder, a comment, an empty box or a silent omission. Decode and inference diagnostics are typed errors/warnings, not coverage states.
+
+D014's output contract is superseded in its acceptance language: its ledger remains an import audit (which source construct was seen, where, and what decision was recorded), not an acceptance state. The coverage gate (`crates/rpt-import-core/tests/fidelity.rs` + [LOSS-MAP.md](LOSS-MAP.md) §3) requires **zero** `Open` rows on the pinned corpus - 68 catalog rows, 3 `OutOfScope`, 65 in the denominator and all 65 `Closed`; the doctrine gate (`extension/scripts/test-doctrine.mjs`) requires zero occurrences of the retired doctrine vocabulary. The four `OutOfScope` reasons are unchanged and closed: no fifth reason exists.
+
+The neutral data model (D019, DM1) is a **new capability**, not a ledger closure: it describes shape, opens no connection and executes no query (D006/D010 stand); importing a model is not a reason to mark a data row closed, and it does not widen the boundaries.
+
+## D020 — Authoring & delivery parity
+
+**Status:** accepted (2026-12-16) — program WP32–WP42, plus WP43–WP49 quality/release follow-ups; plan `docs/production/D020-AUTHORING-DELIVERY.md` (internal)
+
+The format and runtime core (D009–D019) is strong, but the authoring and delivery surfaces still assume an expert: `image.source` is typed by hand, `New reportset` writes a blank IR, project defaults live only in workspace settings, the runtime bundle loads Paged.js from a CDN, there is no build-all, render warnings stay in the output channel, unknown properties are dropped on save, the PDF has no bookmarks and commands are discoverable only through the palette.
+
+D020 closes those gaps by taking **product patterns** observed in `tofilagman/report-designer` (asset picker, starter from sample data, nearest-wins project config with diagnostics and CodeLens, offline runtime bundle with a verify step, build-all with preflight and partial failure, render log, unknown-property round-trip, PDF outline) and re-deriving them against this IR and this architecture. It is an authoring/delivery program, not an architecture change.
+
+**Scope (WP32–WP42):**
+
+| WP | Deliverable |
+|---|---|
+| WP32 | This decision, the program plan, roadmap/UX/architecture pointers (docs only) |
+| WP33 | Image asset pipeline: picker, copy into `assets/<slug>-<hash8>.<ext>`, dedupe by content, Problems diagnostics, PDF-safe formats |
+| WP34 | Project config core `rpt-studio.toml`: nearest-wins walk-up, typed sections, line/column issues, no deploy/secrets |
+| WP35 | Model-driven starter wizard: Blank / sample JSON / data model / starter template, built on D019 `rpt-model-core`, no parallel inference |
+| WP36 | Config surfaces: effective config in commands, CodeLens on config/reportset files, native Problems diagnostics |
+| WP37 | Offline runtime bundle: local Paged.js, `verifyRuntimeBundle` (HTML/PDF through the host wasm), corrected sample/README |
+| WP38 | Build all: find reportsets, preflight (collisions, missing assets/sample, invalid IR), static site `export/site/<id>/`, partial-failure summary |
+| WP39 | Preview render log: stages, timings, structured diagnostics, go-to-block |
+| WP40 | Unknown-property round-trip: preserve or block the save explicitly; never silent loss; policy in FORMAT |
+| WP41 | PDF outline and metadata: deterministic `/Outlines` from sections, `/Author`/`/Subject`/`/Keywords` from `meta` |
+| WP42 | Integration gate and polish: README, TODO, UX roadmap, known limitations, final gate |
+| WP43 | Quality follow-up: build-all dirty detection includes custom designer tabs and is scoped to the build root, save verification, target count, cancelled summary; `test:ci`/`test:browser` suite parity |
+| WP44 | Quality follow-up: the runtime bundle carries the reportset assets (`assets.json`), the sample and verify pass them, and `verifyRuntimeBundle` renders the sealed copy from its packed assets |
+| WP45 | Quality follow-up: `New reportset` creates in the Explorer folder or the active reportset's project folder (container points one level up), with the project config defaults resolved from that folder |
+| WP46 | Release follow-up: `engines.vscode` and `@types/vscode` at `^1.140.0`; clean-profile install/list/uninstall smoke on VS Code 1.151.0 |
+| WP47 | Quality follow-up: Build All asks for unsaved changes with a QuickPick (files listed, Save and Build/Cancel), saves only the listed editors and polls the dirty tabs instead of awaiting the hanging workbench save command |
+| WP48 | Quality follow-up: Build All saves the live designer document through its provider (forced canonical save), re-scans after a legacy workspace-root promotion and builds the canonical file; the UI driver covers the custom-editor Props edit, the legacy promotion, Logs → Go to block and cancel/progress |
+| WP49 | Reproducible UI smoke: `extension/scripts/ui-smoke/` + `npm run test:ui` (Playwright-core + `@vscode/test-electron` dev deps); Linux CI job under Xvfb with a cached VS Code and Electron libs |
+
+**Dependencies and invariants.**
+
+- D013 stands: the canvas is the single IR mutator; starters generate IR (no bands, no PageHeader/Detail/GroupFooter vocabulary), and no new surface mutates the IR outside the canvas.
+- D018 stands: every new diagnostic is typed; an unsupported construct is a structured error, never a placeholder or a silent omission. New asset/bundle/build diagnostics carry codes.
+- D019 stands: the data model is the binding source. The starter wizard projects `dataSources[].model` through the existing `rpt-model-core` parsers and DM3 helpers; there is no second inference in the UI.
+- D010/D011 stand: no server, no HTTP, no Chrome, no API keys, no deploy target, no secrets. The runtime bundle is static and offline; the PDF is the WASM writer.
+- D009 stands: format/runtime logic in Rust; host-only logic in `vscode`-free TS where testable.
+- D015/D016 stand: `.rpts` v2 and `.rptz` remain the storage forms; assets ride the existing container/sealed codecs.
+- No new runtime dependency without a decision note (license + size + alternative). TOML parsing uses `smol-toml`; the alternative (JSONC) is recorded in the plan.
+- One WP = one commit `Complete WPn (D020): …`, only on a green chain; no push; no `git add -A`; user files stay untracked.
+
+**Non-goals (explicit):** server/HTTP API, deploy target, API key/SecretStorage, Chrome/Puppeteer, BSON, a code-generating block builder (IR-first stands), arbitrary JS libraries in the render, a Node/CLI package (candidate D021), Marketplace publish. The comparison source contributes patterns only — never its architecture, code or UI text.
+
+**Acceptance.** WP32–WP49 committed one per WP; baseline and final gate green (`npm run compile`, `npm test`, `cargo test`, fidelity, doctrine, budget, perf); `create_report` parity row green through WP35; `declare_data_source` stays partial (no D020 use case); zero new `Open` catalog rows; docs updated (D020, PROJECT-CONFIG, RUNTIME/PACKAGING, README); session report kept locally with the internal plan (not part of the public export).

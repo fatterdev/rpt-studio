@@ -20,10 +20,12 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-// styleHints is the closed style struct: every field maps
+// styleHints is the closed WP6 struct (EXECUTIVE-PLAN §3.5): every field maps
 // to a CSS declaration here, so nothing reads as saved while being dropped.
-// `keepWithNext` is canvas/chunker semantics (a wrapper around the pair), not
-// a CSS declaration — it is the only field without a mapping, documented in
+// `keepWithNext` is canvas/chunker semantics (a wrapper around the pair) and
+// `canGrow` is a measured layout intent; both are structural, not CSS
+// declarations. `textRotation` needs the frame geometry and rides the
+// positioned emitters through `rotation_css` — documented in
 // docs/FORMAT.md §styleHints.
 
 /// JS `String(number)` semantics: integral floats print without a decimal part.
@@ -165,7 +167,51 @@ pub fn style_hints_to_css(style: Option<&NodeStyle>) -> String {
     if let Some(mode) = style.break_after {
         decls.push(break_css("break-after", mode));
     }
+    // PR3 layout behavior tokens (docs/FORMAT.md §Layout behavior tokens): the
+    // two dimension-free paint tokens; rotation needs the frame geometry and
+    // rides the positioned emitters through [`rotation_css`].
+    if style.drop_shadow() {
+        decls.push(format!("box-shadow: {SHADOW_CSS}"));
+    }
+    if style.corner_radius.is_some() {
+        decls.push(format!(
+            "border-radius: {}mm",
+            js_f64(style.corner_radius_mm())
+        ));
+    }
     decls.join("; ")
+}
+
+/// The drop-shadow preset (PR3): offset 1.5 mm right/down, no blur, 35% black.
+/// The runtime PDF paints the same geometry as a translucent rounded rect.
+pub const SHADOW_OFFSET_MM: f64 = 1.5;
+/// The preset's alpha (0.35) — the PDF `/ca` value.
+pub const SHADOW_ALPHA: f64 = 0.35;
+/// The CSS spelling of the shadow preset.
+pub const SHADOW_CSS: &str = "1.5mm 1.5mm 0 rgba(0,0,0,0.35)";
+
+/// The positioned rotation declarations (PR3, docs/FORMAT.md §Layout behavior
+/// tokens): a 90/270 text block lays its words out in the swapped box and the
+/// transform maps that box back onto the frame; 180 rotates in place. Returns
+/// an empty string for 0. Shared by the runtime HTML and the positioned
+/// exporters so both emit the same declarations.
+pub fn rotation_css(rotation: u16, width_mm: f64, height_mm: f64) -> String {
+    match rotation {
+        90 => format!(
+            "width:{}mm;height:{}mm;transform-origin:0 0;transform:translateY({}mm) rotate(-90deg);",
+            js_f64(height_mm),
+            js_f64(width_mm),
+            js_f64(height_mm)
+        ),
+        180 => "transform-origin:center;transform:rotate(180deg);".to_string(),
+        270 => format!(
+            "width:{}mm;height:{}mm;transform-origin:0 0;transform:translateX({}mm) rotate(90deg);",
+            js_f64(height_mm),
+            js_f64(width_mm),
+            js_f64(width_mm)
+        ),
+        _ => String::new(),
+    }
 }
 
 pub fn style_attr(hints: Option<&NodeStyle>) -> String {
@@ -177,10 +223,33 @@ pub fn style_attr(hints: Option<&NodeStyle>) -> String {
     }
 }
 
-// Rich runs (D014 / WP9, docs/FORMAT.md §Runs): a run's style rides on a
+/// The style attribute with an engine-call suffix (PR5, docs/FORMAT.md
+/// §Conditional styles): the static declarations are HTML-escaped, the target
+/// syntax (`{{rs-style-when 'id'}}`, `@(Model.StyleWhen["id"])`, …) is appended
+/// verbatim. An empty suffix is the plain [`style_attr`].
+pub fn style_attr_with_suffix(hints: Option<&NodeStyle>, suffix: &str) -> String {
+    if suffix.is_empty() {
+        return style_attr(hints);
+    }
+    let css = style_hints_to_css(hints);
+    let mut out = escape_html(&css);
+    if !out.is_empty() && !out.ends_with(';') {
+        out.push(';');
+    }
+    out.push_str(suffix);
+    format!(" style=\"{out}\"")
+}
+
+// Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): a run's style rides on a
 // `<span>` carrying only the run's own declarations (the node's styleHints
 // stay on the block); a `"\n"` run is the line break. The declaration set is
 // the closed run grammar — never a wider CSS surface.
+//
+// Paragraphs (PR2): when any run carries `paragraph`, the runs split at the
+// `"\n"` markers and each paragraph becomes a block `<span class="rs-paragraph">`
+// carrying the paragraph's line spacing and indents (CSS `line-height`,
+// `margin-left`/`margin-right`, `text-indent`). Documents without paragraph
+// attributes keep the historical `<br>` flow byte for byte.
 
 fn run_style_to_css(style: &RunStyle) -> String {
     let mut decls: Vec<String> = Vec::new();
@@ -196,43 +265,152 @@ fn run_style_to_css(style: &RunStyle) -> String {
     if style.italic == Some(true) {
         decls.push("font-style: italic".to_string());
     }
+    let mut decorations: Vec<&str> = Vec::new();
     if style.underline == Some(true) {
-        decls.push("text-decoration: underline".to_string());
+        decorations.push("underline");
+    }
+    if style.strike == Some(true) {
+        decorations.push("line-through");
+    }
+    if !decorations.is_empty() {
+        decls.push(format!("text-decoration: {}", decorations.join(" ")));
     }
     if let Some(color) = &style.color {
         decls.push(format!("color: {color}"));
     }
+    if let Some(spacing) = style.letter_spacing {
+        decls.push(format!("letter-spacing: {}mm", js_f64(spacing)));
+    }
     decls.join("; ")
 }
 
-/// Rich runs → inline HTML: `"\n"` runs become `<br>`, styled runs get a
-/// `<span>`, plain runs emit escaped text. One generator for the runtime, the
-/// designer mirror and the four exporters.
-pub fn runs_to_html(runs: &[TextRun]) -> String {
-    let mut out = String::new();
-    for run in runs {
-        if run.text == "\n" {
-            out.push_str("<br>");
-            continue;
-        }
-        let body = escape_html(&run.text);
-        match &run.style {
-            Some(style) => {
-                let css = run_style_to_css(style);
-                if css.is_empty() {
-                    out.push_str(&body);
-                } else {
-                    out.push_str(&format!(
-                        "<span style=\"{}\">{}</span>",
-                        escape_html(&css),
-                        body
-                    ));
-                }
+/// The CSS declarations of one paragraph wrapper (PR2): always a block, then
+/// the authored line spacing and indents. Mirrored by the runtime PDF metrics
+/// and the designer (`renderIr.ts`).
+fn paragraph_css(paragraph: Option<&rpt_core::ParagraphStyle>) -> String {
+    let mut decls: Vec<String> = vec!["display: block".to_string()];
+    if let Some(paragraph) = paragraph {
+        if let Some(spacing) = &paragraph.line_spacing {
+            if let Some(multiple) = spacing.multiple {
+                decls.push(format!("line-height: {}", js_f64(multiple)));
+            } else if let Some(exact) = &spacing.exact {
+                decls.push(format!("line-height: {}mm", js_num(exact.as_number())));
             }
-            None => out.push_str(&body),
+        }
+        if let Some(indent) = &paragraph.indent {
+            if let Some(left) = &indent.left {
+                decls.push(format!("margin-left: {}mm", js_num(left.as_number())));
+            }
+            if let Some(right) = &indent.right {
+                decls.push(format!("margin-right: {}mm", js_num(right.as_number())));
+            }
+            if let Some(first) = &indent.first_line {
+                decls.push(format!("text-indent: {}mm", js_num(first.as_number())));
+            }
         }
     }
+    decls.join("; ")
+}
+
+/// One run → its HTML slot. Literal runs escape; a dynamic run delegates to
+/// the caller's resolver (the runtime resolves and escapes the value, the
+/// exporters emit the target's value expression). A `"\n"` run is `<br>` in
+/// the historical flow.
+fn push_run_html(
+    out: &mut String,
+    run: &TextRun,
+    index: usize,
+    literal: &mut dyn FnMut(&str) -> String,
+    dynamic: &mut dyn FnMut(&TextRun, usize) -> Option<String>,
+) {
+    if run.is_break() {
+        out.push_str("<br>");
+        return;
+    }
+    if run.is_dynamic() {
+        if let Some(html) = dynamic(run, index) {
+            out.push_str(&html);
+        }
+        return;
+    }
+    let body = literal(&run.text);
+    match &run.style {
+        Some(style) => {
+            let css = run_style_to_css(style);
+            if css.is_empty() {
+                out.push_str(&body);
+            } else {
+                out.push_str(&format!(
+                    "<span style=\"{}\">{}</span>",
+                    escape_html(&css),
+                    body
+                ));
+            }
+        }
+        None => out.push_str(&body),
+    }
+}
+
+/// Rich runs → inline HTML with target-specific literal escaping (Razor
+/// doubles `@`) and a dynamic-run resolver. The runtime and the other
+/// exporters use [`runs_to_html_with`].
+pub fn runs_to_html_with_literal(
+    runs: &[TextRun],
+    literal: &mut dyn FnMut(&str) -> String,
+    dynamic: &mut dyn FnMut(&TextRun, usize) -> Option<String>,
+) -> String {
+    let has_paragraphs = runs.iter().any(|run| run.paragraph.is_some());
+    if !has_paragraphs {
+        let mut out = String::new();
+        for (index, run) in runs.iter().enumerate() {
+            push_run_html(&mut out, run, index, literal, dynamic);
+        }
+        return out;
+    }
+    // Split at the break markers: each paragraph is a block span carrying its
+    // attributes (the first run after a break owns the paragraph object).
+    let mut out = String::new();
+    let mut body = String::new();
+    let mut paragraph: Option<&rpt_core::ParagraphStyle> = None;
+    for (index, run) in runs.iter().enumerate() {
+        if run.is_break() {
+            if !body.is_empty() {
+                out.push_str(&format!(
+                    "<span class=\"rs-paragraph\" style=\"{}\">{}</span>",
+                    escape_html(&paragraph_css(paragraph)),
+                    body
+                ));
+                body.clear();
+            }
+            paragraph = None;
+            continue;
+        }
+        if paragraph.is_none() {
+            paragraph = run.paragraph.as_ref();
+        }
+        push_run_html(&mut body, run, index, literal, dynamic);
+    }
+    if !body.is_empty() {
+        out.push_str(&format!(
+            "<span class=\"rs-paragraph\" style=\"{}\">{}</span>",
+            escape_html(&paragraph_css(paragraph)),
+            body
+        ));
+    }
     out
+}
+
+pub fn runs_to_html_with(
+    runs: &[TextRun],
+    dynamic: &mut dyn FnMut(&TextRun, usize) -> Option<String>,
+) -> String {
+    runs_to_html_with_literal(runs, &mut escape_html, dynamic)
+}
+
+/// Rich runs → inline HTML with no dynamic resolver (literal runs only). One
+/// generator for the runtime, the designer mirror and the four exporters.
+pub fn runs_to_html(runs: &[TextRun]) -> String {
+    runs_to_html_with(runs, &mut |_, _| None)
 }
 
 fn json_quote(s: &str) -> String {

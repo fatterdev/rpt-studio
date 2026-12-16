@@ -616,7 +616,7 @@ fn payload_corruption_and_truncation_are_loud() {
 }
 
 #[test]
-fn stored_and_uncompressed_lengths_must_be_honest() {
+fn stored_and_uncompressed_lengths_must_be_consistent() {
     let entries = vec![Entry::new("report.rpts", manifest())];
 
     let bytes = encode(&entries).unwrap();

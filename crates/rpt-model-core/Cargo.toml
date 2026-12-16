@@ -1,0 +1,13 @@
+[package]
+name = "rpt-model-core"
+description = "rpt-studio neutral data-model parsers (JSON Schema, JSON/XML samples, XSD, CSV, dataset descriptors) and deterministic sample generation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+serde_json = { workspace = true }
+roxmltree = "0.20"

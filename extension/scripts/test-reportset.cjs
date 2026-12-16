@@ -191,6 +191,23 @@ console.log("reportset classification:");
   );
 }
 
+// ── project folder for a new reportset (WP45) ───────────────────────────────
+console.log("project folder:");
+{
+  check(
+    "file form keeps its folder",
+    paths.projectRootPath({ form: "file", rootPath: `${WS}/proj` }) === `${WS}/proj`
+  );
+  check(
+    "container form points one level up",
+    paths.projectRootPath({ form: "container", rootPath: `${WS}/proj/orders.rpts` }) === `${WS}/proj`
+  );
+  check(
+    "sealed form keeps its folder",
+    paths.projectRootPath({ form: "sealed", rootPath: `${WS}/proj` }) === `${WS}/proj`
+  );
+}
+
 // ── legacy v1 asset bytes ───────────────────────────────────────────────────
 console.log("legacy v1 assets:");
 {

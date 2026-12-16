@@ -297,7 +297,18 @@ function fixture() {
   check("format: 0.00%", ledger.checkFormatPattern("number", "0.00%"));
   check("format: '$'#,##0.00", ledger.checkFormatPattern("number", "'$'#,##0.00"));
   check("format: invalid token", !ledger.checkFormatPattern("number", "abc"));
+  check("format: locale separators", ledger.checkFormatPattern("number", "#.##0,00"));
+  check(
+    "format: negative section",
+    ledger.checkFormatPattern("number", "#,##0.00;(#,##0.00)"),
+  );
+  check(
+    "format: bracketed currency",
+    ledger.checkFormatPattern("number", "'$'#,##0.00;('$'#,##0.00)"),
+  );
+  check("format: empty negative section", !ledger.checkFormatPattern("number", "0;"));
   check("format: date", ledger.checkFormatPattern("date", "yyyy-MM-dd HH:mm"));
+  check("format: weekday tokens", ledger.checkFormatPattern("date", "dddd dd/MM/yyyy"));
   check("format: date invalid", !ledger.checkFormatPattern("date", "yyyy-QQ"));
   check("format: boolean", ledger.checkFormatPattern("boolean", "yesNo"));
 }

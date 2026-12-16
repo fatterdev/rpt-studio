@@ -1,47 +1,43 @@
-// Autocomplete paths for the Props panel (D017 / WP27b). The IR has no array
-// field type: collections come from the repeat sources already in the
+// Autocomplete paths for the Props panel (D017 / WP27b, D019 / DM3). The IR has
+// no array field type: collections come from the repeat sources already in the
 // document, while scalar paths come from the declared fields plus every path
-// the document already binds. Pure and vscode-free so the host and the tests
-// share one implementation.
-import { ProjectIR, walkNodes } from "./ir";
+// the document already binds. A declared data model adds the scoped model
+// paths: root leaves at the root, alias-relative leaves inside a repeat.
+// Pure and vscode-free so the host, the webview and the tests share one
+// implementation.
+import { ProjectIR } from "./ir";
+import {
+  ModelFieldSuggestion,
+  scopedSuggestions,
+} from "./modelTree";
 
 export interface DataSuggestions {
   /** Declared + already-bound scalar paths, sorted and unique. */
   fieldPaths: string[];
   /** Repeat collection paths already used by the document, sorted and unique. */
   collectionPaths: string[];
+  /** DM3: rich, scope-aware field suggestions (model first, manual extras last). */
+  modelFields: ModelFieldSuggestion[];
+  /** DM3: rich, scope-aware collection suggestions. */
+  modelCollections: ModelFieldSuggestion[];
 }
 
-export function dataSuggestions(ir: ProjectIR): DataSuggestions {
-  const fieldPaths = new Set<string>();
-  const collectionPaths = new Set<string>();
-
-  for (const field of ir.fields) {
-    if (field.path) {
-      fieldPaths.add(field.path);
-    }
-  }
-
-  walkNodes(ir, (node) => {
-    if (node.data?.fieldPath) {
-      fieldPaths.add(node.data.fieldPath);
-    }
-    if (node.condition?.fieldPath) {
-      fieldPaths.add(node.condition.fieldPath);
-    }
-    if (node.repeat?.collectionPath) {
-      collectionPaths.add(node.repeat.collectionPath);
-    }
-  });
-
-  const sort = (values: Set<string>): string[] =>
-    [...values].sort((a, b) => a.localeCompare(b));
-
-  return { fieldPaths: sort(fieldPaths), collectionPaths: sort(collectionPaths) };
+/**
+ * The bindable paths in the scope of `nodeId` (the selected block): inside a
+ * repeat the model leaves are alias-relative, at the root they are absolute.
+ * Without a model the result is exactly the pre-DM3 document-wide list.
+ */
+export function dataSuggestions(
+  ir: ProjectIR,
+  nodeId?: string | null
+): DataSuggestions {
+  return scopedSuggestions(ir, nodeId ?? undefined);
 }
 
 /** A safe default loop alias for a collection path (WP30 wrap-in-repeat):
- * `order.lines` → `lines`; a leading digit or an empty tail becomes `item`. */
+ * `order.lines` → `lines`; a leading digit or an empty tail becomes `item`.
+ * The model-driven flows use `defaultAlias` (singularized) instead; this one
+ * keeps the authored segment so existing wrap gestures are unchanged. */
 export function aliasForPath(path: string): string {
   const last = path.split(".").pop() ?? "";
   const cleaned = last.replace(/[^A-Za-z0-9_]/g, "");

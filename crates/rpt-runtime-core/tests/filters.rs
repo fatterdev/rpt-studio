@@ -8,8 +8,8 @@ use rpt_core::{
     Binding, CustomSize, Expr, Field, FieldType, Frame, Layout, Margins, Meta, Mm, MmSigned, Node,
     NodeId, NodeKind, PageSetup, PageSize, ProjectIr, Repeat, TotalDef, TotalKind, TotalScope,
 };
-use rpt_runtime_core::{render_to_html, render_to_pdf, RenderOptions, WarningCode};
-use serde_json::{json, Value};
+use rpt_runtime_core::{RenderOptions, render_to_html, render_to_pdf};
+use serde_json::{Value, json};
 
 fn frame(x: f64, y: f64, w: f64, h: f64) -> Frame {
     Frame::new(
@@ -246,18 +246,19 @@ fn a_selection_that_removes_every_row_renders_nothing() {
 }
 
 #[test]
-fn a_failed_filter_script_drops_the_row_and_warns() {
+fn a_failed_filter_script_fails_the_render() {
     // `1 / 0` raises an arithmetic error on the engine: the script fails per
     // row. (A missing field is `null` — falsy, not a failure.)
     let ir = positioned_ir(Some(filter("1 / 0 > 1")));
     let html = render_to_html(&ir, &data(), &RenderOptions::default()).unwrap();
-    assert!(!html.html.contains(">a1<"), "{}", html.html);
+    assert!(!html.ok);
+    assert!(html.html.is_empty());
     assert!(
-        html.warnings
+        html.errors
             .iter()
-            .any(|w| w.code == WarningCode::FilterFailed),
+            .any(|w| w.code == rpt_runtime_core::codes::FILTER_FAILED),
         "{:?}",
-        html.warnings
+        html.errors
     );
 }
 
@@ -291,8 +292,15 @@ fn grouped_repeat_sorts_and_breaks_the_selected_rows() {
     ir.repeats[0].groups = vec![rpt_core::GroupDef {
         id: "gRegion".to_string(),
         key_path: "items.region".to_string(),
+        period: None,
         sort_dir: rpt_core::SortDir::Asc,
         repeat_header: true,
+        keep_together: None,
+        visible_groups_per_page: None,
+        start_new_page: None,
+        union: None,
+        min_height_to_start_new_page: None,
+        reset_page_number: None,
         header: None,
         footer: None,
     }];
@@ -368,6 +376,8 @@ fn crosstab_over_a_filtered_repeat_aggregates_the_selected_rows() {
         grid: false,
         suppress_empty_rows: false,
         suppress_empty_columns: false,
+        row_keys: Vec::new(),
+        col_keys: Vec::new(),
     });
     ir.fields.push(Field {
         path: "item.region".to_string(),

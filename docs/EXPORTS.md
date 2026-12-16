@@ -25,20 +25,32 @@ Exporters live in the Rust workspace (`crates/rpt-export-core`, [D009](DECISIONS
 
 ```ts
 interface ExportedFile { path: string; content: string }
+
+// D018 / CE5: the structured result. `ok: false` ⇒ `files` is empty and
+// `errors` carries { code, severity, nodeId?, path?, fieldPath?, message }.
+interface ExportResult {
+  ok: boolean;
+  files: ExportedFile[];
+  warnings: Diagnostic[];
+  errors: Diagnostic[];
+}
+
 interface Exporter {
   id: string;
   name: string;
-  export(ir: ProjectIR, options?: ExportOptions): ExportedFile[];
+  export(ir: ProjectIR, options?: ExportOptions): ExportResult;
 }
 ```
 
-**Input schema (D015 / WP19).** `rpt-export-wasm::export_report` reads the file with the v2 reader: `schemaVersion "2"` is consumed directly, `"0"`/`"1"` migrate in memory, any other version is refused loudly. The Rust core exposes one output shape through two entry points: `export(&ProjectIr, …)` for legacy documents (the registry path) and `export_v2(&v2::ProjectIr, assets, …)` / `export_loaded(&v2::Loaded, …)` for v2 documents. The v2 path builds the engine dictionaries from the inline model — `node.data` (`rs-expr`), `node.hideWhen` (`rs-visibility`), `node.repeat.filter` (`rs-filter`), `node.totalId` (`rs-total`), `fields[].format` (`rs-format`), `node.barcode`/`crosstab`/`chart` — and never reads the v1 `bindings`/`repeats`/`conditions`/`visibilities`/`totals[].nodeIds` registries. `gridRef`, `behavior`, inert roles, `label` and `notes` produce no output: the grid is authoring metadata, overflow/anchor semantics stay with the host rendering engine. A v1 document and its in-memory v2 migration export byte-identical templates (the parity gate lives in `crates/rpt-export-core/tests/`).
+**Input schema (D015 / WP19).** `rpt-export-wasm::export_report` reads the file with the v2 reader: `schemaVersion "2"` is consumed directly, `"0"`/`"1"` migrate in memory, any other version is refused loudly. The Rust core exposes one output shape through two entry points: `export(&ProjectIr, …)` for legacy documents (the registry path) and `export_v2(&v2::ProjectIr, assets, …)` / `export_loaded(&v2::Loaded, …)` for v2 documents. The v2 path builds the engine dictionaries from the inline model — `node.data` (`rs-expr`), `node.hideWhen` (`rs-visibility`), `node.repeat.filter` (`rs-filter`), `node.totalId` (`rs-total`), `fields[].format` (`rs-format`), inline `runs[]` (`rs-run`), `node.barcode`/`crosstab`/`chart` — and never reads the v1 `bindings`/`repeats`/`conditions`/`visibilities`/`totals[].nodeIds` registries. `gridRef`, `behavior`, inert roles, `label` and `notes` produce no output: the grid is authoring metadata, overflow/anchor semantics stay with the host rendering engine. A v1 document and its in-memory v2 migration export byte-identical templates (the parity gate lives in `crates/rpt-export-core/tests/`).
+
+**D018 — coverage or error (2026-11-18, CE5).** An exporter never substitutes a comment, an empty string or a silently dropped node for a construct it cannot emit: `export_report` returns `{ ok, files, warnings, errors }`, an unsupported construct is an `errors` entry and `files` is empty (no partial export). The strict pre-validation walks the resolved tree (group bands and table cells included) before any file is produced. Missing optional sample values are not an export concern: the generated template evaluates values at render time (the runtime renders the explicit empty value with a `value.missing` warning).
 
 Common conventions (implemented in `exporters/core/`):
 
 - The IR document tree is resolved into a schema-neutral `ExportDocument` before rendering: v0/v1 documents resolve against `bindings`/`repeats`/`conditions`, v2 documents resolve the inline `data`/`repeat`/`condition`/`hideWhen`/`totalId` fields. Both produce the same resolved node tree.
-- **Unbound field** → comment placeholder (`<!-- … -->` / `@* … *@`). **Repeat without `collectionPath`** → children rendered once + comment. **Conditional without a `conditions` entry** (or with an unsupported operator) → children rendered once + comment. Lossy-but-honest.
-- `styleHints` → inline `style` attribute. Known keys: `fontFamily`, `fontWeight`, `fontStyle`, `fontSize`, `lineHeight`, `letterSpacing`, `textAlign`, `textDecoration`, `textTransform`, `color`, `backgroundColor`, `borderTop`, `borderBottom`, `display`, `width`, `margin(s)`, `padding(s)`. Numeric lengths render as mm; numeric `fontSize` as pt. Unknown keys are dropped (they remain in the IR).
+- **Unbound field** → `field.unbound` error. **Repeat without `collectionPath`** → `repeat.collection` error. **Conditional without a `conditions` entry** (or with an unsupported operator) → `condition.unbound` / `condition.operator` error. **Unresolved visibility guard** → `visibility.failed` error. **Image with a declared but unresolvable source** → `image.asset` error. **Container inside a table cell** → `table.cell` error. The export fails and emits no files; there is no placeholder.
+- `styleHints` → inline `style` attribute (the shared closed-struct generator `rpt-export-core::css`): font family/size/weight/style, decorations, casing, color/background, per-side borders, padding, alignment, letter/line spacing, break modes, plus the PR3 positioned tokens (`dropShadow` → `box-shadow`, `cornerRadius` → `border-radius`; `textRotation` rides the positioned box transform and `canGrow` the leaf auto height). Unknown keys are hard read errors; no field is silently dropped.
 - `pageSetup` → `@page` CSS, reusing the same generator as the Paged.js preview (`extension/src/ir.ts`): size, margins, running header/footer margin boxes, page counter.
 - Sample data (`sample-data.json`, Handlebars) — deterministic values from `fields[]`/`repeats[]` plus `reportName` = `meta.name`, so the running header `{{reportName}}` resolves.
 
@@ -50,6 +62,7 @@ Files: `report.hbs`, `sample-data.json`, `README.md`.
 |----|--------|
 | section | `<section class="rs-section" data-node-id="…">` |
 | text | `<p class="rs-text">…</p>` — HTML-escaped literal; template expressions typed into Text blocks are **not** evaluated (use Field nodes) |
+| text (runs) | inline rich runs — `<span style="…">` per styled run, `<br>` per `"\n"` break; paragraphs render as block `<span class="rs-paragraph" style="line-height:…; margin-left:…; text-indent:…">` wrappers; an inline dynamic run emits `{{rs-run "textNodeId#runIndex"}}` (engine call, see note) |
 | field (bound) | `{{field.path}}` (auto-escaped) |
 | repeat | `{{#each collection as |alias|}} … {{/each}}` (alias fallback `item`) |
 | conditional | `{{#if path}}` / `{{#unless path}}` / `{{#if (eq path "value")}}` — `eq`/`ne` helpers must be registered (see note) |
@@ -73,6 +86,7 @@ Files: `Report.cshtml`, `ReportModel.cs`, `README.md`. Targets .NET 6+.
 | IR | Output |
 |----|--------|
 | section / text | same HTML structure as Handlebars |
+| text (runs) | the same inline run/paragraph HTML; an inline dynamic run emits `@Model.Runs["textNodeId#runIndex"]` — the generated model declares `Dictionary<string, object> Runs` when the report carries dynamic runs |
 | field (top-level) | `@Model.Customer.Name` |
 | field (inside repeat) | `@item.Sku` (loop alias) |
 | repeat | `@foreach (var item in Model.Items) { … }` |
@@ -90,6 +104,7 @@ Files: `report.liquid`, `sample-data.json`, `README.md`. Targets Shopify-Liquid-
 | IR | Output |
 |----|--------|
 | section / text | same HTML structure as Handlebars |
+| text (runs) | the same inline run/paragraph HTML; an inline dynamic run emits `{{ runs["textNodeId#runIndex"] }}` — the host injects the engine-resolved `runs` map |
 | field (bound) | `{{field.path}}` — Liquid output is **not** auto-escaped; add `| escape` if source data may contain HTML |
 | repeat | `{% for alias in collection %} … {% endfor %}` |
 | conditional | `{% if path %}` / `{% unless path %}` / `{% if path == "value" %}` / `{% if path != "value" %}` — native Liquid semantics, no helper registration |
@@ -104,6 +119,7 @@ Files: `Report.vue`, `README.md`. Single-file component for Vue 3 `<script setup
 | IR | Output |
 |----|--------|
 | section / text | same HTML structure as Handlebars; Text nodes carry `v-pre` so typed template expressions stay literal |
+| text (runs) | the same inline run/paragraph HTML; an inline dynamic run emits `{{ runs['textNodeId#runIndex'] }}` and drops `v-pre` on that text node (the host passes the engine-resolved `runs` prop) |
 | field (bound) | `{{model.customer.name}}` (alias scope inside repeats: `{{item.sku}}`) — Vue interpolation is auto-escaped |
 | repeat | `v-for="(item, itemIndex) in model.items" :key="itemIndex"` |
 | conditional | `v-if="model.x"` / `v-if="!(model.x)"` / `v-if="model.x === 'paid'"` / `v-if="model.x !== 'paid'"` |
@@ -113,13 +129,30 @@ Files: `Report.vue`, `README.md`. Single-file component for Vue 3 `<script setup
 
 Interfaces in `<script setup>` mirror the IR field paths verbatim (`customer.name` → `Customer.name`) — declare fields in the IR so types stay accurate.
 
+### Rich runs and paragraphs (all exporters)
+
+A `text` node with `runs[]` emits the shared HTML shape: `<span style="…">` per
+styled run, `<br>` per `"\n"` break, and — when any run carries `paragraph` —
+one block `<span class="rs-paragraph" style="display: block; line-height:…;
+margin-left:…; margin-right:…; text-indent:…">` per paragraph. An inline
+dynamic run (`fieldPath`/`expr`) is an **engine call**, never a placeholder:
+Handlebars `{{rs-run "textNodeId#runIndex"}}`, Razor
+`Model.Runs["textNodeId#runIndex"]`, Liquid `runs["textNodeId#runIndex"]`, Vue
+`runs['textNodeId#runIndex']` (the key is the 0-based run index inside that
+text node). The host resolves the run with the same field/expr binding rules
+the runtime applies (the field's declared format included) and fills the
+dictionary/prop; the generated Razor model declares `Runs` and the Vue SFC
+declares the `runs` prop only when the report carries dynamic runs. Without
+the helper/map the target fails loudly — a dynamic run never silently blanks
+or falls back to literal text.
+
 ### Conditional semantics (all exporters)
 
-`conditions[]` entries reference `conditional` nodes; children render when the guard holds. Inside a repeat the condition path follows the loop-alias-first rule, exactly like fields. A conditional without a `conditions` entry — or with an operator the target idiom cannot express (unknown operators from newer producers share the same `schemaVersion`) — renders its children once behind a placeholder comment (`<!-- … -->` / `@* … *@`): the runtime never invents data, never blanks silently.
+`conditions[]` entries reference `conditional` nodes; children render when the guard holds. Inside a repeat the condition path follows the loop-alias-first rule, exactly like fields. A conditional without a `conditions` entry — or with an operator the target idiom cannot express (unknown operators from newer producers share the same `schemaVersion`) — is a structured export error (`condition.unbound` / `condition.operator`); the exporter never invents data and never blanks silently.
 
 ### Visibility semantics (all exporters)
 
-`visibilities[]` guards (docs/FORMAT.md §Visibility, D014 / WP7) hide the node where the guard script evaluates truthy (suppress semantics). The exporter wraps the node in the target's if-construct around an **engine call** — never the source formula: Handlebars `{{rs-visibility "nodeId"}}` inside `{{#unless}}` (the helper evaluates the guard script by node id on the runtime's expression engine; missing helper = loud failure), Razor `Model.Visibilities` (`Dictionary<string, bool>`, carried by the generated model when the report declares guards), Liquid/Vue `visibilities` map/prop keyed by node id. A guard the import could not lower (`expr: null`) emits only the honest comment — the node is not emitted (it stays hidden, matching the runtime).
+`visibilities[]` guards (docs/FORMAT.md §Visibility, D014 / WP7) hide the node where the guard script evaluates truthy (suppress semantics). The exporter wraps the node in the target's if-construct around an **engine call** — never the source formula: Handlebars `{{rs-visibility "nodeId"}}` inside `{{#unless}}` (the helper evaluates the guard script by node id on the runtime's expression engine; missing helper = loud failure), Razor `Model.Visibilities` (`Dictionary<string, bool>`, carried by the generated model when the report declares guards), Liquid/Vue `visibilities` map/prop keyed by node id. A guard the import could not lower (`expr: null`) is a structured `visibility.failed` export error — the node is never emitted with a placeholder.
 
 ### Group semantics (all exporters)
 

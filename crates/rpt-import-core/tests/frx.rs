@@ -39,6 +39,50 @@ fn wrap(inner: &str) -> String {
 }
 
 #[test]
+fn column_alias_names_the_model_column() {
+    // D019 / DM4: FastReport's column alias is the row property the report
+    // binds, so it names the model segment and keeps the declared type.
+    let xml = wrap(
+        r#"<Dictionary>
+          <TableDataSource Name="Orders" ReferenceName="Data.Orders" DataType="System.Int32">
+            <Column Name="CUSTOMER" Alias="Customer" DataType="System.String"/>
+            <Column Name="TOTAL" Alias="Amount" DataType="System.Decimal"/>
+          </TableDataSource>
+        </Dictionary>
+        <ReportPage Name="Page1">
+          <DataBand Name="D" DataSource="Orders">
+            <TextObject Name="T" Text="[Orders.Customer]"/>
+          </DataBand>
+        </ReportPage>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dictionary model");
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns[0].name, "Customer");
+    assert_eq!(columns[0].kind, rpt_core::v2::ModelKind::String);
+    assert_eq!(columns[1].name, "Amount");
+    assert_eq!(columns[1].kind, rpt_core::v2::ModelKind::Number);
+    let customer = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "orders.Customer")
+        .expect("aliased column");
+    assert_eq!(customer.model_path.as_deref(), Some("Orders.Customer"));
+}
+
+#[test]
 fn probe_accepts_frx_and_rejects_other_xml() {
     assert!(probe_frx(wrap("<Dictionary/>").as_bytes()).is_ok());
     assert!(probe_frx(wrap("<ReportPage/>").as_bytes()).is_ok());
@@ -118,28 +162,58 @@ fn imports_end_to_end() {
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Units" && f.kind == FieldType::Number)
+            .any(|f| f.path == "customers.Units" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Joined" && f.kind == FieldType::Date)
+            .any(|f| f.path == "customers.Joined" && f.kind == FieldType::Date)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Active" && f.kind == FieldType::Boolean)
+            .any(|f| f.path == "customers.Active" && f.kind == FieldType::Boolean)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Blob" && f.kind == FieldType::String)
+            .any(|f| f.path == "customers.Blob" && f.kind == FieldType::String)
     );
     assert!(
         ir.fields
             .iter()
             .any(|f| f.path == "?Title" && f.kind == FieldType::String)
     );
+    // D019 / DM4: the data dictionary projects into the source model — an
+    // array root named after the source whose item carries the declared
+    // columns with their .NET types.
+    let source = ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Customers")
+        .expect("dictionary source");
+    let model = source.model.as_ref().expect("dictionary model");
+    assert_eq!(model.root.name, "Customers");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    let kind_of = |name: &str| {
+        columns
+            .iter()
+            .find(|node| node.name == name)
+            .map(|node| node.kind)
+            .expect(name)
+    };
+    assert_eq!(kind_of("Units"), rpt_core::v2::ModelKind::Number);
+    assert_eq!(kind_of("Joined"), rpt_core::v2::ModelKind::Date);
+    assert_eq!(kind_of("Active"), rpt_core::v2::ModelKind::Boolean);
+    assert_eq!(kind_of("Blob"), rpt_core::v2::ModelKind::String);
 
     // Repeat binds the DataSource; alias sanitized; fields alias-prefixed.
     let repeat = common::first_repeat(ir).unwrap();
@@ -209,7 +283,7 @@ fn imports_end_to_end() {
     assert_eq!(title[1].kind, NodeKind::Field); // [Title] parameter
     // WP9 (docs/FORMAT.md §Images): the Logo PictureObject lowers to an image
     // node; the pinned source carries no bytes, so it is a placement without
-    // data (honest empty box, no row).
+    // data (empty box, no row).
     assert_eq!(title[2].kind, NodeKind::Image);
     assert!(title[2].image.is_none());
     assert!(losses_of(&out, "loss.kind.image").is_empty());
@@ -227,15 +301,12 @@ fn imports_end_to_end() {
     assert_eq!(hints.background.as_deref(), Some("WhiteSmoke"));
     let hints4 = repeat_children[1].style_hints.as_ref().unwrap();
     assert_eq!(
-        hints4
-            .h_align
-            .map(|a| match a {
-                rpt_core::HAlign::Left => "left",
-                rpt_core::HAlign::Center => "center",
-                rpt_core::HAlign::Right => "right",
-                rpt_core::HAlign::Justify => "justify",
-            })
-            .as_deref(),
+        hints4.h_align.map(|a| match a {
+            rpt_core::HAlign::Left => "left",
+            rpt_core::HAlign::Center => "center",
+            rpt_core::HAlign::Right => "right",
+            rpt_core::HAlign::Justify => "justify",
+        }),
         Some("right")
     );
     let hints5 = repeat_children[2].style_hints.as_ref().unwrap();
@@ -243,12 +314,11 @@ fn imports_end_to_end() {
     assert_eq!(
         hints5
             .underline
-            .map(|b| if b { "underline" } else { "none" })
-            .as_deref(),
+            .map(|b| if b { "underline" } else { "none" }),
         Some("underline")
     );
 
-    // Loss ledger honesty: the Logo picture lowers to an image node (WP9) —
+    // Loss ledger: the Logo picture lowers to an image node (WP9) -
     // the kind rows are gone.
     assert!(losses_of(&out, "loss.kind.image").is_empty());
     // WP8 (docs/FORMAT.md §Groups): the group key and band lower into the
@@ -283,18 +353,24 @@ fn imports_end_to_end() {
 
 #[test]
 fn page_setup_defaults_and_columns() {
-    let missing = import(&wrap(r#"<ReportPage Name="Page1"/>"#));
+    // The ReportPage element is required; the attributes are optional and
+    // the documented letter default is a typed warning (D018 / CE4).
+    let missing = import(&wrap(
+        r#"<ReportPage Name="Page1"><ReportTitleBand Name="Title" Height="10"><TextObject Name="T" Text="Hello"/></ReportTitleBand></ReportPage>"#,
+    ));
     assert_eq!(missing.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
-    let missing_fallback = losses_of(&missing, "loss.decode.fallback");
     assert!(
-        messages(&missing_fallback)
+        missing
+            .diagnostics
             .iter()
-            .any(|m| m.contains("PaperWidth attribute missing")),
-        "{missing_fallback:?}"
+            .any(|d| d.code == "decode.page-default"
+                && d.message.contains("PaperWidth attribute missing")),
+        "{:?}",
+        missing.diagnostics
     );
 
     let columns = import(&wrap(
-        r#"<ReportPage Name="Page1" Columns="2" PaperWidth="100" PaperHeight="200"/>"#,
+        r#"<ReportPage Name="Page1" Columns="2" PaperWidth="100" PaperHeight="200"><ReportTitleBand Name="Title" Height="10"><TextObject Name="T" Text="Hello"/></ReportTitleBand></ReportPage>"#,
     ));
     match &columns.ir.page_setup.size {
         PageSize::Custom(c) => {
@@ -306,16 +382,14 @@ fn page_setup_defaults_and_columns() {
     // Columns > 1 closes into pageSetup.columns.
     assert_eq!(columns.ir.page_setup.columns, Some(2));
 
-    let bad = import(&wrap(
-        r#"<ReportPage PaperWidth="wide" PaperHeight="297"/>"#,
-    ));
-    let bad_fallback = losses_of(&bad, "loss.decode.fallback");
-    assert!(
-        messages(&bad_fallback)
-            .iter()
-            .any(|m| m.contains("PaperWidth 'wide' unparseable")),
-        "{bad_fallback:?}"
-    );
+    // A present but unparseable value is malformed: the import fails loudly.
+    let bad = import_frx(
+        wrap(r#"<ReportPage PaperWidth="wide" PaperHeight="297"/>"#).as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unparseable width fails the import");
+    assert_eq!(bad.code, "decode.value-unparseable");
+    assert_eq!(bad.source_ref, "PaperWidth");
 }
 
 #[test]
@@ -418,14 +492,15 @@ fn undeclared_usage_and_unknown_tokens() {
     );
     let out = import(&xml);
     common::validate(&out.ir);
-    assert!(out.ir.fields.iter().any(|f| f.path == "orders.Ghost"));
-    let inference = losses_of(&out, "loss.param.inference");
-    assert!(
-        messages(&inference)
-            .iter()
-            .any(|m| m.contains("field 'orders.Ghost' is not declared")),
-        "{inference:?}"
-    );
+    // CE2: the usage declares the source and its column — no inference row.
+    let ghost = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "orders.Ghost")
+        .expect("usage field");
+    assert_eq!(ghost.source_id.as_deref(), Some("Orders"));
+    assert!(losses_of(&out, "loss.param.inference").is_empty());
     let fieldless = losses_of(&out, "loss.formula.fieldless");
     assert!(
         fieldless.is_empty(),
@@ -443,11 +518,17 @@ fn undeclared_usage_and_unknown_tokens() {
 
 #[test]
 fn invalid_xml_fails_with_reason() {
-    let err = import_frx(b"<Report><Dictionary>", &opts()).unwrap_err();
+    let err = import_frx(b"<Report><Dictionary>", &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("XML parse error"), "err: {err}");
-    let err = import_frx("<foo/>".as_bytes(), &opts()).unwrap_err();
+    let err = import_frx("<foo/>".as_bytes(), &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("expected 'Report'"), "err: {err}");
-    let err = import_frx("<Report/>".as_bytes(), &opts()).unwrap_err();
+    let err = import_frx("<Report/>".as_bytes(), &opts())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("neither a Dictionary nor a ReportPage"),
         "err: {err}"
@@ -455,17 +536,11 @@ fn invalid_xml_fails_with_reason() {
 }
 
 #[test]
-fn empty_body_is_reported() {
-    let out = import(&wrap("<Dictionary/>"));
-    common::validate(&out.ir);
-    assert!(out.ir.document.children.is_none());
-    let empty = losses_of(&out, "loss.meta.empty-body");
-    assert!(
-        messages(&empty)
-            .iter()
-            .any(|m| m.contains("no body content was mapped")),
-        "{empty:?}"
-    );
+fn empty_body_fails_the_import() {
+    // A Dictionary without a ReportPage is not a printable report.
+    let error = import_frx(wrap("<Dictionary/>").as_bytes(), &opts())
+        .expect_err("no ReportPage is not a report");
+    assert_eq!(error.code, "import.no-body");
 }
 
 // --- Images (WP9, docs/FORMAT.md §Images) ------------------------------------
@@ -499,12 +574,12 @@ fn picture_objects_lower_to_assets() {
     assert_eq!(title.len(), 3);
     assert!(title.iter().all(|n| n.kind == NodeKind::Image));
     assert_eq!(
-        title[0].image.as_ref().unwrap().source,
+        title[0].image.as_ref().unwrap().source.as_deref().unwrap(),
         common::image_sources(&out.ir)[0]
     );
     assert_eq!(
-        title[1].image.as_ref().unwrap().source,
-        title[0].image.as_ref().unwrap().source
+        title[1].image.as_ref().unwrap().source.as_deref().unwrap(),
+        title[0].image.as_ref().unwrap().source.as_deref().unwrap()
     );
     assert!(title[2].image.is_none());
     assert!(losses_of(&out, "loss.kind.image").is_empty());
@@ -514,7 +589,7 @@ fn picture_objects_lower_to_assets() {
 fn checkbox_objects_lower_to_boolean_leaves() {
     // D014 / WP10 (docs/FORMAT.md §Checkbox): a plain data token keeps the
     // fieldPath binding, a `Checked` literal lowers to a constant script, and
-    // a static text value keeps the honest Open row (placement stays unchecked).
+    // a static text value keeps the Open row (placement stays unchecked).
     let xml = wrap(
         r#"<Dictionary>
         <TableDataSource Name="Customers" Enabled="true">
@@ -571,7 +646,7 @@ fn checkbox_objects_lower_to_boolean_leaves() {
 fn barcode_objects_lower_to_symbol_leaves() {
     // D014 / WP10 (docs/FORMAT.md §Barcode): a plain data token keeps the
     // fieldPath binding, a literal value lowers to the constant script, an
-    // out-of-set symbology keeps the honest Open row, and a component without
+    // out-of-set symbology keeps the Open row, and a component without
     // a value source is an unbound placement (no row).
     let xml = wrap(
         r#"<Dictionary>
@@ -618,7 +693,7 @@ fn barcode_objects_lower_to_symbol_leaves() {
             .source,
         "\"4006381333931\""
     );
-    // BAR3: a postal symbology is outside the closed set — honest Open row.
+    // BAR3: a postal symbology is outside the closed set — Open row.
     let rows = losses_of(&out, "loss.kind.barcode");
     assert!(
         messages(&rows).iter().any(|m| m

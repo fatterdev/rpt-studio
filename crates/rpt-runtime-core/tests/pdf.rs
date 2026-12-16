@@ -1,6 +1,6 @@
 use rpt_core::*;
 use rpt_runtime_core::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn fixture_ir() -> ProjectIr {
     let raw = include_str!("../../../samples/blank/report.rpts");
@@ -9,6 +9,13 @@ fn fixture_ir() -> ProjectIr {
 
 fn pdf(ir: &ProjectIr, data: Value) -> PdfRenderResult {
     render_to_pdf(ir, &data, &RenderOptions::default()).expect("renders")
+}
+
+fn data() -> Value {
+    json!({
+        "customer": { "name": "Ada", "country": "UK" },
+        "items": [{ "sku": "A-1", "qty": 3 }]
+    })
 }
 
 fn stream_text(result: &PdfRenderResult) -> String {
@@ -21,8 +28,53 @@ fn page_count(result: &PdfRenderResult) -> usize {
 }
 
 #[test]
+fn pdf_outline_and_metadata_are_deterministic() {
+    // D020 / WP41: three labelled sections → three bookmarks; `meta.author`/
+    // `meta.description` reach `/Info`; no timestamp, byte-stable.
+    let raw = include_str!("../../../extension/templates/starters/invoice.rpts");
+    let mut value: Value = serde_json::from_str(raw).expect("starter fixture parses");
+    value["meta"]["author"] = json!("Ada Lovelace");
+    value["meta"]["description"] = json!("Quarterly statement");
+    value["document"]["children"] = json!([
+        { "id": "s1", "kind": "section", "label": "Summary",
+          "children": [{ "id": "t1", "kind": "text", "text": "Hello" }] },
+        { "id": "s2", "kind": "section", "label": "Details",
+          "children": [{ "id": "t2", "kind": "text", "text": "World" }] },
+        { "id": "s3", "kind": "section", "label": "Totals",
+          "children": [{ "id": "t3", "kind": "text", "text": "42" }] }
+    ]);
+    let template = RuntimeTemplate::from_json_value(value, &std::collections::BTreeMap::new())
+        .expect("v2 template loads");
+    let out =
+        render_template_to_pdf(&template, &json!({}), &RenderOptions::default()).expect("renders");
+    assert!(out.ok, "{:?}", out.errors);
+    let text = stream_text(&out);
+    assert!(text.contains("/Outlines"), "missing outline root");
+    assert!(
+        text.contains("/Title (Summary)"),
+        "missing Summary bookmark"
+    );
+    assert!(
+        text.contains("/Title (Details)"),
+        "missing Details bookmark"
+    );
+    assert!(text.contains("/Title (Totals)"), "missing Totals bookmark");
+    assert!(text.contains("/Author (Ada Lovelace)"), "missing author");
+    assert!(
+        text.contains("/Subject (Quarterly statement)"),
+        "missing subject"
+    );
+    assert!(text.contains("/Keywords (rpt-studio)"), "missing keywords");
+    assert!(!text.contains("/CreationDate"), "no timestamp");
+    assert_eq!(page_count(&out), 1);
+    let again = render_template_to_pdf(&template, &json!({}), &RenderOptions::default())
+        .expect("renders again");
+    assert_eq!(out.bytes, again.bytes, "the PDF is byte-stable");
+}
+
+#[test]
 fn output_is_a_complete_pdf() {
-    let out = pdf(&fixture_ir(), json!({}));
+    let out = pdf(&fixture_ir(), data());
     let text = stream_text(&out);
     assert!(text.starts_with("%PDF-1.4"));
     assert!(text.ends_with("%%EOF\n"));
@@ -43,7 +95,7 @@ fn rendering_is_deterministic() {
 
 #[test]
 fn a4_page_setup_becomes_a_mediabox_in_points() {
-    let out = pdf(&fixture_ir(), json!({}));
+    let out = pdf(&fixture_ir(), data());
     assert!(
         stream_text(&out).contains("/MediaBox [ 0 0 595.28 841.89 ]"),
         "A4 = 210x297mm in points"
@@ -76,13 +128,145 @@ fn warnings_match_the_html_pipeline() {
 }
 
 #[test]
-fn unbound_repeat_renders_children_once() {
+fn missing_repeat_source_fails_the_render() {
     let out = pdf(&fixture_ir(), json!({}));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::RepeatWithoutCollection));
-    assert!(stream_text(&out).contains("(Invoice)"));
+    assert!(!out.ok);
+    assert!(out.bytes.is_empty());
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::REPEAT_SOURCE)
+    );
+}
+
+// PR2 (docs/FORMAT.md §Runs): the PDF applies the paragraph line spacing and
+// indents and resolves inline dynamic runs. `Tm` is the text matrix line the
+// PDF writer emits (`1 0 0 1 <x> <pageH-y> Tm`).
+fn tm_of(stream: &str, text: &str) -> (f64, f64) {
+    let needle = format!("Tm ({text}) Tj");
+    let line = stream
+        .lines()
+        .find(|line| line.contains(&needle))
+        .unwrap_or_else(|| panic!("no text op for {text:?}"));
+    let before = line.split(" Tm ").next().expect("matrix prefix");
+    let mut parts = before.rsplit(' ');
+    let y: f64 = parts.next().unwrap().parse().expect("y");
+    let x: f64 = parts.next().unwrap().parse().expect("x");
+    (x, y)
+}
+
+#[test]
+fn rich_paragraph_metrics_and_inline_fields_reach_the_pdf() {
+    // A positioned text frame is narrow (18 mm): every word takes its own
+    // line, so the baseline deltas expose the paragraph pitch exactly.
+    let mut ir = ProjectIr {
+        schema_version: IR_SCHEMA_VERSION_POSITIONED.to_string(),
+        meta: Meta {
+            importer: None,
+            name: "rich-pdf".to_string(),
+            description: None,
+        },
+        page_setup: PageSetup {
+            size: PageSize::Preset(PresetSize::A4),
+            margins: Margins {
+                top: Mm::from_i64(10).unwrap(),
+                right: Mm::from_i64(10).unwrap(),
+                bottom: Mm::from_i64(10).unwrap(),
+                left: Mm::from_i64(10).unwrap(),
+            },
+            columns: None,
+            running_header: None,
+            running_footer: None,
+            show_page_numbers: None,
+        },
+        layout: Layout::Positioned,
+        fields: Vec::new(),
+        document: Node::section("root", Vec::new())
+            .unwrap()
+            .framed(Frame::new(
+                MmSigned::from_i64(0),
+                MmSigned::from_i64(0),
+                Mm::from_i64(100).unwrap(),
+                Mm::from_i64(100).unwrap(),
+            )),
+        bindings: Vec::new(),
+        repeats: Vec::new(),
+        conditions: Vec::new(),
+        visibilities: Vec::new(),
+        losses: Vec::new(),
+        decisions: Vec::new(),
+        totals: Vec::new(),
+        assets: Vec::new(),
+    };
+    let rich = Node::rich(
+        "rich",
+        vec![
+            TextRun::plain("alpha").with_paragraph(rpt_core::ParagraphStyle {
+                line_spacing: Some(rpt_core::LineSpacing {
+                    multiple: Some(1.5),
+                    exact: None,
+                }),
+                indent: Some(rpt_core::ParagraphIndent {
+                    left: Some(Mm::from_i64(5).unwrap()),
+                    right: None,
+                    first_line: Some(rpt_core::MmSigned::from_i64(3)),
+                }),
+            }),
+            TextRun::plain(" beta gamma delta"),
+            TextRun::plain("\n"),
+            TextRun::plain("Second"),
+            TextRun::plain("\n"),
+            TextRun::plain("exact").with_paragraph(rpt_core::ParagraphStyle {
+                line_spacing: Some(rpt_core::LineSpacing {
+                    multiple: None,
+                    exact: Some(Mm::from_i64(6).unwrap()),
+                }),
+                indent: None,
+            }),
+            TextRun::plain(" pitch words"),
+            TextRun::plain("\n"),
+            TextRun::plain("Total "),
+            TextRun::field("customer.name"),
+        ],
+    )
+    .unwrap()
+    .framed(Frame::new(
+        MmSigned::from_i64(10),
+        MmSigned::from_i64(10),
+        Mm::from_i64(18).unwrap(),
+        Mm::from_i64(70).unwrap(),
+    ));
+    ir.document.children = Some(vec![rich]);
+    let out = pdf(&ir, data());
+    assert!(out.ok, "{:?}", out.errors);
+    let text = stream_text(&out);
+    // The inline field resolves in the run's slot.
+    assert!(text.contains("(Ada)"), "{text}");
+    let pt = 72.0 / 25.4;
+    // First line: box (10mm margin + 10mm frame x) + left indent 5mm +
+    // first-line 3mm = 28mm; continuation lines carry the left indent only.
+    let (x1, y1) = tm_of(&text, "alpha");
+    let (x2, y2) = tm_of(&text, "beta");
+    assert!((x1 - 28.0 * pt).abs() < 0.1, "first line x = {x1}");
+    assert!((x2 - 25.0 * pt).abs() < 0.1, "continuation x = {x2}");
+    // Same paragraph → same line box metrics: the delta is the 1.5 × 12pt
+    // line advance exactly.
+    assert!(
+        (y1 - y2 - 18.0).abs() < 0.1,
+        "multiple spacing: {}",
+        y1 - y2
+    );
+    // The exact paragraph uses the fixed 6mm pitch.
+    let (_, y3) = tm_of(&text, "exact");
+    let (_, y4) = tm_of(&text, "pitch");
+    assert!(
+        (y3 - y4 - 6.0 * pt).abs() < 0.1,
+        "exact spacing: {}",
+        y3 - y4
+    );
+    // The paragraph after the exact one carries no indent.
+    let (x5, _) = tm_of(&text, "Second");
+    assert!((x5 - 20.0 * pt).abs() < 0.1, "paragraph x = {x5}");
 }
 
 #[test]
@@ -121,7 +305,7 @@ fn long_content_flows_across_pages_with_page_numbers() {
         .map(|i| Node::text(format!("line{i}"), format!("Line {i}")).unwrap())
         .collect();
     ir.document.children.as_mut().unwrap().extend(children);
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let pages = page_count(&out);
     assert!(pages > 1, "content must paginate");
     let text = stream_text(&out);
@@ -147,10 +331,11 @@ fn accented_text_is_winansi_encoded() {
         text.contains("\\340\\350\\351\\371"),
         "WinAnsi octal escapes"
     );
-    assert!(!out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnsupportedGlyphs));
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::PDF_GLYPHS)
+    );
 }
 
 #[test]
@@ -161,12 +346,13 @@ fn unsupported_glyphs_become_question_marks_with_a_warning() {
         .as_mut()
         .unwrap()
         .push(Node::text("cjk", "中").unwrap());
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     assert!(stream_text(&out).contains("(?)"));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnsupportedGlyphs && w.node_id == "cjk"));
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::PDF_GLYPHS && w.node_id == "cjk")
+    );
 }
 
 #[test]
@@ -180,7 +366,7 @@ fn style_hints_shape_the_output() {
         barcode: None,
         crosstab: None,
         chart: None,
-        
+
         kind: NodeKind::Text,
         text: Some("Hello".to_string()),
         children: None,
@@ -197,7 +383,7 @@ fn style_hints_shape_the_output() {
             .unwrap(),
         ),
     });
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let text = stream_text(&out);
     assert!(
         text.contains("/BaseFont /Helvetica-Bold"),
@@ -210,9 +396,15 @@ fn style_hints_shape_the_output() {
 
 #[test]
 fn running_header_resolves_the_report_name_convention() {
-    let out = pdf(&fixture_ir(), json!({}));
+    let out = pdf(&fixture_ir(), data());
     assert!(stream_text(&out).contains("(Blank report)"));
-    let out = pdf(&fixture_ir(), json!({ "reportName": "Monthly statement" }));
+    let out = pdf(
+        &fixture_ir(),
+        json!({
+            "reportName": "Monthly statement",
+            "items": [{ "sku": "A-1", "qty": 3 }]
+        }),
+    );
     assert!(stream_text(&out).contains("(Monthly statement)"));
 }
 
@@ -220,7 +412,7 @@ fn running_header_resolves_the_report_name_convention() {
 fn wrong_schema_version_fails_loudly() {
     let mut ir = fixture_ir();
     ir.schema_version = "9".to_string();
-    let err = render_to_pdf(&ir, &json!({}), &RenderOptions::default()).unwrap_err();
+    let err = render_to_pdf(&ir, &data(), &RenderOptions::default()).unwrap_err();
     assert_eq!(err, RenderError::UnsupportedFormatVersion("9".to_string()));
 }
 
@@ -231,7 +423,7 @@ fn custom_page_sizes_are_honored() {
         width: Mm::from_f64(100.0).unwrap(),
         height: Mm::from_f64(50.0).unwrap(),
     });
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     assert!(stream_text(&out).contains("/MediaBox [ 0 0 283.46 141.73 ]"));
 }
 
@@ -239,7 +431,7 @@ fn custom_page_sizes_are_honored() {
 fn empty_document_still_produces_one_page() {
     let mut ir = fixture_ir();
     ir.document.children = Some(Vec::new());
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     assert_eq!(page_count(&out), 1);
 }
 
@@ -278,10 +470,7 @@ fn formatted_fields_reach_the_pdf_stream() {
     let mut ir = fixture_ir();
     // fixture fields[3] = item.qty (the itemQty node's binding path).
     assert_eq!(ir.fields[3].path, "item.qty");
-    ir.fields[3].format = Some(FieldFormat {
-        kind: FormatKind::Number,
-        pattern: "#,##0.00".to_string(),
-    });
+    ir.fields[3].format = Some(FieldFormat::new(FormatKind::Number, "#,##0.00"));
     let out = pdf(
         &ir,
         json!({
@@ -303,20 +492,14 @@ fn date_and_boolean_formats_reach_the_pdf_stream() {
         "whenNode",
         "customer.since",
         FieldType::Date,
-        Some(FieldFormat {
-            kind: FormatKind::Date,
-            pattern: "dd/MM/yyyy".to_string(),
-        }),
+        Some(FieldFormat::new(FormatKind::Date, "dd/MM/yyyy")),
     );
     push_field(
         &mut ir,
         "activeNode",
         "customer.active",
         FieldType::Boolean,
-        Some(FieldFormat {
-            kind: FormatKind::Boolean,
-            pattern: "yesNo".to_string(),
-        }),
+        Some(FieldFormat::new(FormatKind::Boolean, "yesNo")),
     );
     let out = pdf(
         &ir,
@@ -339,7 +522,7 @@ fn running_footer_resolves_the_page_token_template() {
         .map(|i| Node::text(format!("line{i}"), format!("Line {i}")).unwrap())
         .collect();
     ir.document.children.as_mut().unwrap().extend(children);
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let pages = page_count(&out);
     let text = stream_text(&out);
     // The footer template renders the same counter text as the page-number
@@ -382,7 +565,7 @@ fn flow_pdf_hides_where_the_guard_holds() {
     assert!(
         !out.warnings
             .iter()
-            .any(|w| w.code == WarningCode::VisibilityFailed),
+            .any(|w| w.code == rpt_runtime_core::codes::VISIBILITY_FAILED),
         "{:?}",
         out.warnings
     );
@@ -564,8 +747,8 @@ fn tiny_png() -> Vec<u8> {
 
 fn positioned_image_ir(jpeg: &[u8], png: &[u8]) -> ProjectIr {
     use rpt_core::{
-        Binding, CustomSize, Field, FieldType, Frame, Layout, Margins, Meta, Mm, MmSigned, Node,
-        NodeId, PageSetup, PageSize,
+        CustomSize, Field, FieldType, Frame, Layout, Margins, Meta, Mm, MmSigned, Node, PageSetup,
+        PageSize,
     };
     let frame = |x: f64, y: f64, w: f64, h: f64| {
         Frame::new(
@@ -646,7 +829,7 @@ fn positioned_image_ir(jpeg: &[u8], png: &[u8]) -> ProjectIr {
 #[test]
 fn images_embed_as_xobjects() {
     let ir = positioned_image_ir(&tiny_jpeg(), &tiny_png());
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let text = stream_text(&out);
     // First-use order: the JPEG is /Im1, the PNG /Im2.
     assert!(text.contains("/Im1 "), "{text}");
@@ -704,7 +887,7 @@ fn text_transform_cases_the_rendered_words() {
     let mut block = Node::text("shout", "quiet words").unwrap();
     block.style_hints = Some(style.clone());
     flow.document.children.as_mut().unwrap().push(block);
-    let out = pdf(&flow, json!({}));
+    let out = pdf(&flow, data());
     let text = stream_text(&out);
     assert!(
         text.contains("(QUIET)") && text.contains("(WORDS)"),
@@ -726,7 +909,7 @@ fn text_transform_cases_the_rendered_words() {
     ));
     positioned.document.children.as_mut().unwrap().push(leaf);
     positioned.validate().expect("positioned fixture validates");
-    let out = pdf(&positioned, json!({}));
+    let out = pdf(&positioned, data());
     let text = stream_text(&out);
     assert!(
         text.contains("(SHOUT)") && text.contains("(HERE)"),
@@ -744,7 +927,7 @@ fn text_transform_cases_the_rendered_words() {
 #[test]
 fn png_alpha_smask_reference_points_at_the_mask_object() {
     let ir = positioned_image_ir(&tiny_jpeg(), &tiny_png());
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let objects = image_object_headers(&stream_text(&out));
     let (image_num, image_header) = objects
         .iter()
@@ -808,7 +991,7 @@ fn rich_runs_switch_faces_in_the_pdf() {
             ),
             TextRun::plain("and plain"),
         ]));
-    let out = pdf(&ir, json!({}));
+    let out = pdf(&ir, data());
     let text = stream_text(&out);
     // Both faces are embedded: the run's style switches the face inside one
     // text node (the default body face is Times-Roman; bold → Times-Bold).
@@ -818,6 +1001,218 @@ fn rich_runs_switch_faces_in_the_pdf() {
     assert!(
         text.contains("(and)") && text.contains("(plain)"),
         "the plain run's bytes (split into words): {text}"
+    );
+}
+
+// PR3 (docs/FORMAT.md §Layout behavior tokens): the PDF executes grow-to-fit
+// (the following baseline shifts), the rotation matrix, the shadow preset and
+// the rounded path.
+fn token_layout_ir() -> ProjectIr {
+    use rpt_core::{Frame, Layout, Margins, Meta, Mm, MmSigned, PageSetup, PageSize, PresetSize};
+    let frame = |x: f64, y: f64, w: f64, h: f64| {
+        Frame::new(
+            MmSigned::from_f64(x).unwrap(),
+            MmSigned::from_f64(y).unwrap(),
+            Mm::from_f64(w).unwrap(),
+            Mm::from_f64(h).unwrap(),
+        )
+    };
+    let style = |value: serde_json::Value| Some(serde_json::from_value(value).unwrap());
+    let mut grow = Node::text(
+        "grow",
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu",
+    )
+    .unwrap()
+    .framed(frame(10.0, 10.0, 30.0, 8.0));
+    grow.style_hints = style(json!({ "fontSize": 10, "canGrow": true }));
+    let mut after = Node::text("after", "AFTER")
+        .unwrap()
+        .framed(frame(10.0, 50.0, 30.0, 8.0));
+    after.style_hints = style(json!({ "fontSize": 10 }));
+    let mut rotated = Node::text("rotated", "SIDE")
+        .unwrap()
+        .framed(frame(100.0, 10.0, 10.0, 40.0));
+    rotated.style_hints = style(json!({ "fontSize": 10, "textRotation": 90 }));
+    let mut shadow = Node::text("shadow", "SHADOW")
+        .unwrap()
+        .framed(frame(10.0, 120.0, 40.0, 10.0));
+    shadow.style_hints = style(json!({
+        "fontSize": 10,
+        "background": "#eef",
+        "dropShadow": true,
+        "cornerRadius": 3
+    }));
+    let root = Node::section("root", vec![grow, after, rotated, shadow])
+        .unwrap()
+        .framed(frame(0.0, 0.0, 190.0, 277.0));
+    ProjectIr {
+        schema_version: IR_SCHEMA_VERSION_POSITIONED.to_string(),
+        meta: Meta {
+            name: "tokens".to_string(),
+            description: None,
+            importer: None,
+        },
+        page_setup: PageSetup {
+            size: PageSize::Preset(PresetSize::A4),
+            margins: Margins {
+                top: Mm::from_i64(10).unwrap(),
+                right: Mm::from_i64(10).unwrap(),
+                bottom: Mm::from_i64(10).unwrap(),
+                left: Mm::from_i64(10).unwrap(),
+            },
+            columns: None,
+            running_header: None,
+            running_footer: None,
+            show_page_numbers: None,
+        },
+        layout: Layout::Positioned,
+        fields: Vec::new(),
+        document: root,
+        bindings: Vec::new(),
+        repeats: Vec::new(),
+        conditions: Vec::new(),
+        visibilities: Vec::new(),
+        losses: Vec::new(),
+        decisions: Vec::new(),
+        totals: Vec::new(),
+        assets: Vec::new(),
+    }
+}
+
+#[test]
+fn layout_behavior_tokens_render_in_the_pdf() {
+    let out = pdf(&token_layout_ir(), json!({}));
+    let text = stream_text(&out);
+    assert!(out.ok, "{:?}", out.errors);
+
+    // Grow-to-fit: the following "AFTER" baseline sits lower than in the
+    // control render (PDF y grows upward, so a larger top means a smaller y).
+    let mut control = token_layout_ir();
+    control.document.children.as_mut().unwrap()[0]
+        .style_hints
+        .as_mut()
+        .unwrap()
+        .can_grow = None;
+    let control = pdf(&control, json!({}));
+    let (_, grown_y) = tm_of(&text, "AFTER");
+    let (_, control_y) = tm_of(&stream_text(&control), "AFTER");
+    assert!(
+        grown_y < control_y - 1.0,
+        "grown {grown_y} vs authored {control_y}"
+    );
+
+    // Rotation: the 90° CCW text matrix (baseline up, glyph up left).
+    assert!(text.contains("0 1 -1 0"), "rotation matrix: {text}");
+    assert!(text.contains("(SIDE)"));
+
+    // Drop shadow: the translucent ExtGState fill behind the box.
+    assert!(
+        text.contains("/ExtGState << /GS1 << /ca 0.35 >> >>"),
+        "{text}"
+    );
+    assert!(text.contains("q /GS1 gs"), "{text}");
+
+    // Corner radius: the rounded path (cubic curves) and the leaf's own
+    // background fill (a text leaf paints its box in the positioned PDF).
+    assert!(text.contains(" c "), "rounded path: {text}");
+    assert!(text.contains("0.93 0.93 1 rg"), "leaf background: {text}");
+}
+
+#[test]
+fn can_grow_grows_repeat_rows_in_the_pdf() {
+    use rpt_core::{
+        Binding, Frame, Layout, Margins, Meta, Mm, MmSigned, Node, NodeId, PageSetup, PageSize,
+        PresetSize, Repeat,
+    };
+    let frame = |x: f64, y: f64, w: f64, h: f64| {
+        Frame::new(
+            MmSigned::from_f64(x).unwrap(),
+            MmSigned::from_f64(y).unwrap(),
+            Mm::from_f64(w).unwrap(),
+            Mm::from_f64(h).unwrap(),
+        )
+    };
+    let mut child = Node::field("note")
+        .unwrap()
+        .framed(frame(0.0, 0.0, 20.0, 4.0));
+    child.style_hints =
+        Some(serde_json::from_value(json!({ "fontSize": 10, "canGrow": true })).unwrap());
+    let repeat = Node::repeat("rows", vec![child])
+        .unwrap()
+        .framed(frame(0.0, 0.0, 60.0, 10.0));
+    let root = Node::section("root", vec![repeat])
+        .unwrap()
+        .framed(frame(0.0, 0.0, 190.0, 277.0));
+    let ir = ProjectIr {
+        schema_version: IR_SCHEMA_VERSION_POSITIONED.to_string(),
+        meta: Meta {
+            name: "row-grow".to_string(),
+            description: None,
+            importer: None,
+        },
+        page_setup: PageSetup {
+            size: PageSize::Preset(PresetSize::A4),
+            margins: Margins {
+                top: Mm::from_i64(10).unwrap(),
+                right: Mm::from_i64(10).unwrap(),
+                bottom: Mm::from_i64(10).unwrap(),
+                left: Mm::from_i64(10).unwrap(),
+            },
+            columns: None,
+            running_header: None,
+            running_footer: None,
+            show_page_numbers: None,
+        },
+        layout: Layout::Positioned,
+        fields: Vec::new(),
+        document: root,
+        bindings: vec![Binding {
+            node_id: NodeId::new("note").unwrap(),
+            field_path: "item.note".to_string(),
+            expr: None,
+        }],
+        repeats: vec![Repeat {
+            node_id: NodeId::new("rows").unwrap(),
+            collection_path: "items".to_string(),
+            alias: "item".to_string(),
+            groups: Vec::new(),
+            filter: None,
+        }],
+        conditions: Vec::new(),
+        visibilities: Vec::new(),
+        losses: Vec::new(),
+        decisions: Vec::new(),
+        totals: Vec::new(),
+        assets: Vec::new(),
+    };
+    let out = pdf(
+        &ir,
+        json!({
+            "items": [
+                { "note": "alpha beta gamma delta epsilon zeta eta theta iota kappa" },
+                { "note": "second" },
+                { "note": "third" }
+            ]
+        }),
+    );
+    assert!(out.ok, "{:?}", out.errors);
+    let text = stream_text(&out);
+    let (_, alpha) = tm_of(&text, "alpha");
+    let (_, second) = tm_of(&text, "second");
+    let (_, third) = tm_of(&text, "third");
+    let ten_mm = 10.0 * 72.0 / 25.4;
+    // PDF y grows upward: the later row is lower (smaller y). The first row's
+    // long note grew past the authored 10 mm, so the second row sits below it
+    // by the grown height; the short rows keep the authored stride.
+    assert!(
+        alpha - second > ten_mm,
+        "the grown row shifts the next one: {} vs {ten_mm}",
+        alpha - second
+    );
+    assert!(
+        ((second - third) - ten_mm).abs() < 0.5,
+        "a short row keeps the authored stride: {}",
+        second - third
     );
 }
 
@@ -884,40 +1279,46 @@ fn positioned_tables_draw_borders_and_backgrounds() {
         totals: Vec::new(),
         assets: Vec::new(),
     };
-    ir.document.children = Some(vec![Node::table(
-        "grid",
-        TableDef {
-            columns: vec![Mm::from_f64(30.0).unwrap(), Mm::from_f64(30.0).unwrap()],
-            rows: vec![TableRow {
-                cells: vec![
-                    TableCell {
-                        children: vec![Node::field("cellField")
-                            .unwrap()
-                            .framed(frame(0.0, 0.0, 10.0, 5.0))],
-                        col_span: None,
-                        row_span: None,
-                        style_hints: Some(
-                            serde_json::from_value(json!({
-                                "backgroundColor": "#eef",
-                                "borderTop": {"style": "solid", "width": 1.0}
-                            }))
-                            .unwrap(),
-                        ),
-                    },
-                    TableCell {
-                        children: vec![Node::text("noteCell", "note")
-                            .unwrap()
-                            .framed(frame(0.0, 0.0, 10.0, 5.0))],
-                        col_span: None,
-                        row_span: None,
-                        style_hints: None,
-                    },
-                ],
-            }],
-        },
-    )
-    .unwrap()
-    .framed(frame(10.0, 10.0, 60.0, 10.0))]);
+    ir.document.children = Some(vec![
+        Node::table(
+            "grid",
+            TableDef {
+                columns: vec![Mm::from_f64(30.0).unwrap(), Mm::from_f64(30.0).unwrap()],
+                rows: vec![TableRow {
+                    cells: vec![
+                        TableCell {
+                            children: vec![
+                                Node::field("cellField")
+                                    .unwrap()
+                                    .framed(frame(0.0, 0.0, 10.0, 5.0)),
+                            ],
+                            col_span: None,
+                            row_span: None,
+                            style_hints: Some(
+                                serde_json::from_value(json!({
+                                    "backgroundColor": "#eef",
+                                    "borderTop": {"style": "solid", "width": 1.0}
+                                }))
+                                .unwrap(),
+                            ),
+                        },
+                        TableCell {
+                            children: vec![
+                                Node::text("noteCell", "note")
+                                    .unwrap()
+                                    .framed(frame(0.0, 0.0, 10.0, 5.0)),
+                            ],
+                            col_span: None,
+                            row_span: None,
+                            style_hints: None,
+                        },
+                    ],
+                }],
+            },
+        )
+        .unwrap()
+        .framed(frame(10.0, 10.0, 60.0, 10.0)),
+    ]);
     ir.validate().expect("table fixture validates");
     let out = pdf(&ir, json!({ "name": "Ada" }));
     let text = stream_text(&out);

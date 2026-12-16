@@ -135,6 +135,12 @@ function iconForKind(node: OutlineNode): string {
       return "table";
     case "chart":
       return "graph-line";
+    case "gauge":
+      return "dashboard";
+    case "sparkline":
+      return "pulse";
+    case "map":
+      return "globe";
   }
 }
 
@@ -365,6 +371,20 @@ function buildOutline(ir: ProjectIR): OutlineTree {
         };
         break;
       }
+      default:
+        // The CE3 visual kinds (gauge/sparkline/map) and any additive kind:
+        // the outline shows the node's own label (never invented content).
+        outline = {
+          id: node.id,
+          kind: node.kind,
+          label: node.label ?? node.kind,
+          detail,
+          parentId,
+          contextValue,
+          container,
+          root: false,
+        };
+        break;
     }
     outline.customLabel = node.label;
     add(outline, parentId);

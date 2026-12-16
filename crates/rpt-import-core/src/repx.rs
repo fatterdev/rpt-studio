@@ -29,13 +29,13 @@
 //! - Expressions: `[Field]`/`[Source.Field]` → bindings (the column carries
 //!   the repeat's loop alias inside a detail band); every other token lowers
 //!   to whole Rhai (criteria/.NET dialect) and compiles on the engine without
-//!   evaluating (D014 / WP5); failures keep the honest Open rows. `StyleSheet`
+//!   evaluating (D014 / WP5); failures keep the Open rows. `StyleSheet`
 //!   entries resolve via `StyleName`/`OddStyleName`/`EvenStyleName` into
 //!   `styleHints`; `StylePriority` and padding are ignored.
 
 use std::collections::HashMap;
 
-use rpt_core::v2::{Field, GroupDef, Node, PageSetup, Role};
+use rpt_core::v2::{Field, FieldType as V2FieldType, GroupDef, Node, PageSetup, Role};
 use rpt_core::{
     CheckboxDef, FieldType, Margins, NodeId, NodeKind, SortDir, TotalKind, TotalScope, units,
 };
@@ -57,13 +57,14 @@ const DOTNET_DIALECT: crate::expr::parser::Dialect = crate::expr::parser::Dialec
     token_dotnet: true,
 };
 
+use crate::source::{self, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_height_um, band_role_section, band_section, content_box_mm, decode_text,
-    frame_um, mm, non_empty, page_size, round1, sanitize_alias,
+    ensure_xml_nesting, frame_um, mm, non_empty, page_size, round1,
 };
 use crate::v2build;
-use crate::{ImportedProject, LossLedger, out_of_scope};
+use crate::{ImportError, ImportedProject, LossLedger, out_of_scope};
 
 /// DevExpress criteria-language aggregate function → the fixed WP4 kind list.
 /// Count is absent on purpose: the criteria `Count()` semantics over
@@ -86,15 +87,26 @@ pub struct RepxImportOptions {
 /// Probe: `Ok(())` when the bytes parse as a DevExpress report layout; `Err(reason)` otherwise.
 pub fn probe_repx(bytes: &[u8]) -> Result<(), String> {
     let text = decode_text(bytes)?;
+    ensure_xml_nesting(&text).map_err(|error| error.message)?;
     let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
     check_root(doc.root_element())
 }
 
-pub fn import_repx(bytes: &[u8], options: &RepxImportOptions) -> Result<ImportedProject, String> {
+pub fn import_repx(
+    bytes: &[u8],
+    options: &RepxImportOptions,
+) -> Result<ImportedProject, ImportError> {
     let text = decode_text(bytes)?;
-    let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
+    ensure_xml_nesting(&text)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|err| {
+        ImportError::new(
+            ImportError::INVALID_SOURCE,
+            "source",
+            format!("XML parse error: {err}"),
+        )
+    })?;
     check_root(doc.root_element())?;
-    Ok(import_root(doc.root_element(), &options.source_name))
+    import_root(doc.root_element(), &options.source_name)
 }
 
 fn check_root(root: X<'_, '_>) -> Result<(), String> {
@@ -186,6 +198,18 @@ impl FieldCatalog {
         ));
         true
     }
+
+    /// Registers a fully built field (source/model projection); the path key
+    /// decides duplicates.
+    fn push_field(&mut self, field: Field) -> bool {
+        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+            return false;
+        }
+        self.by_path
+            .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+        self.fields.push(field);
+        true
+    }
 }
 
 #[derive(Default, Clone)]
@@ -205,23 +229,24 @@ struct RepxStyle {
 impl RepxStyle {
     /// The closed `NodeStyle` projection of a merged attribute set (WP6).
     fn into_node_style(self) -> rpt_core::NodeStyle {
-        let mut style = rpt_core::NodeStyle::default();
-        style.font_family = self.font;
-        style.font_size = self.size.filter(|s| *s > 0.0).map(round1);
-        style.bold = self.bold.filter(|b| *b);
-        style.italic = self.italic.filter(|b| *b);
-        style.underline = self.underline.filter(|b| *b);
-        style.strike = self.strike.filter(|b| *b);
-        style.h_align = self.align.as_deref().map(|a| match a {
-            "left" => rpt_core::HAlign::Left,
-            "center" => rpt_core::HAlign::Center,
-            "right" => rpt_core::HAlign::Right,
-            _ => rpt_core::HAlign::Justify,
-        });
-        style.v_align = self.v_align;
-        style.color = self.color;
-        style.background = self.background;
-        style
+        rpt_core::NodeStyle {
+            font_family: self.font,
+            font_size: self.size.filter(|s| *s > 0.0).map(round1),
+            bold: self.bold.filter(|b| *b),
+            italic: self.italic.filter(|b| *b),
+            underline: self.underline.filter(|b| *b),
+            strike: self.strike.filter(|b| *b),
+            h_align: self.align.as_deref().map(|a| match a {
+                "left" => rpt_core::HAlign::Left,
+                "center" => rpt_core::HAlign::Center,
+                "right" => rpt_core::HAlign::Right,
+                _ => rpt_core::HAlign::Justify,
+            }),
+            v_align: self.v_align,
+            color: self.color,
+            background: self.background,
+            ..rpt_core::NodeStyle::default()
+        }
     }
 }
 
@@ -247,6 +272,8 @@ struct Ctx {
     /// Declarative, inert data contract (rpts-v2 §9): the report data source
     /// query text, never executed (D006/D010).
     data_sources: v2build::DataSources,
+    /// The declared sources and their columns (CE2, D019).
+    sources: Sources,
     /// Page content box in µm (frames are relative to it).
     content_w_um: i64,
     content_h_um: i64,
@@ -257,6 +284,9 @@ struct Ctx {
     /// noted (`loss.style.map`, one row per distinct attribute — WP6).
     style_map_noted: std::collections::HashSet<String>,
     field_prefix: Option<String>,
+    /// The data source the loop alias belongs to while the band lowers: the
+    /// column type and the model path resolve against it (CE2).
+    field_source: Option<String>,
     /// Group shells (WP8): bands collected around a data band, paired to the
     /// band's repeat by `attach_groups` after the band walk. Each shell
     /// carries its `GroupFields` levels (one key per level) and the
@@ -268,6 +298,8 @@ struct Ctx {
     /// Embedded media (D014 / WP9, docs/FORMAT.md §Images): `XRPictureBox`
     /// payloads carrying bytes become self-contained `data:` image sources.
     asset_index: HashMap<String, String>,
+    /// Constructs the import cannot lower (D018: fail loudly, never drop).
+    errors: Vec<ImportError>,
 }
 
 /// One collected group band (header or footer): its `GroupFields` keys in
@@ -279,6 +311,9 @@ struct GroupShell {
     keys: Vec<(String, SortDir)>,
     band: Option<Node>,
     repeat_header: bool,
+    union: rpt_core::v2::GroupUnion,
+    keep_together: bool,
+    start_new_page: bool,
     band_index: usize,
 }
 
@@ -289,7 +324,7 @@ impl Ctx {
     /// order are the band levels, each band's `GroupFields` expand one level
     /// per key (the band content anchors on the outermost); footers pair by
     /// name key with the innermost-first fallback. Shells without a detail
-    /// band keep honest rows (their band drops with the group).
+    /// band keep rows (their band drops with the group).
     fn attach_groups(&mut self, out: &mut [Node]) {
         let shells = std::mem::take(&mut self.group_shells);
         if shells.is_empty() {
@@ -377,8 +412,15 @@ impl Ctx {
                     defs.push(GroupDef {
                         id: crate::totals::sanitize_total_id(&format!("group{seq}")),
                         key_path: key_path.clone(),
+                        period: None,
                         sort_dir: sort_dir.clone(),
                         repeat_header: header.repeat_header,
+                        keep_together: Some(header.keep_together),
+                        visible_groups_per_page: None,
+                        start_new_page: Some(header.start_new_page),
+                        union: Some(header.union),
+                        min_height_to_start_new_page: None,
+                        reset_page_number: None,
                         // The band content anchors on the outermost level of
                         // its band (one band box, not one per key).
                         header: if is_anchor { header.band.clone() } else { None },
@@ -391,10 +433,10 @@ impl Ctx {
                 }
             }
             let target_id = &self.data_band_ids[target];
-            if let Some(node) = out.iter_mut().find(|node| &node.id == target_id) {
-                if let Some(repeat) = &mut node.repeat {
-                    repeat.groups = defs;
-                }
+            if let Some(node) = out.iter_mut().find(|node| &node.id == target_id)
+                && let Some(repeat) = &mut node.repeat
+            {
+                repeat.groups = defs;
             }
         }
     }
@@ -409,8 +451,10 @@ impl Ctx {
                 continue;
             }
             if self.styles.contains_key(&name) {
-                self.ledger.decode(
-                    "loss.style.refs",
+                // Duplicate declaration: the deterministic resolution is the
+                // first declaration (typed warning, not a coverage row).
+                self.ledger.diagnostic(
+                    "style.duplicate",
                     name.clone(),
                     format!("style '{name}' is declared more than once; using the first"),
                 );
@@ -431,7 +475,7 @@ impl Ctx {
             a.color = Some(v);
         }
         if let Some(v) =
-            argb_color(attr(el, "BackColor")).filter(|c| c.to_ascii_lowercase() != "transparent")
+            argb_color(attr(el, "BackColor")).filter(|c| !c.eq_ignore_ascii_case("transparent"))
         {
             a.background = Some(v);
         }
@@ -469,11 +513,11 @@ impl Ctx {
             && !self.style_missing_noted.iter().any(|n| n == name)
         {
             self.style_missing_noted.push(name.to_string());
-            self.ledger.decode(
-                "loss.style.refs",
+            self.errors.push(ImportError::new(
+                "style.reference-unknown",
                 name,
-                format!("style '{name}' is not declared; ignored"),
-            );
+                format!("style '{name}' is not declared by the report"),
+            ));
         }
         a = merge_style(a, self.style_attrs(el));
         // Style attributes outside the struct: loud `Open` rows (WP6).
@@ -501,7 +545,7 @@ impl Ctx {
 
     /// The `TextFormatString` attribute of a control (WP6 Formato): a
     /// recognized .NET token translates to a closed `FieldFormat`; anything
-    /// else keeps the honest `Open` row and the raw value renders.
+    /// else keeps the `Open` row and the raw value renders.
     fn control_format(&mut self, el: X<'_, '_>, owner: &str) -> Option<rpt_core::FieldFormat> {
         let raw = attr(el, "TextFormatString")
             .map(|v| v.trim().to_string())
@@ -547,48 +591,96 @@ impl Ctx {
         }
     }
 
-    fn ensure_field(&mut self, name: &str) -> String {
-        let path = name.trim().to_string();
-        if !self.catalog.contains(&path) {
-            self.ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!(
-                    "field '{path}' is not declared in the report schema; added from its usage"
-                ),
-            );
-            self.catalog.add(path.clone(), FieldType::String, None);
-        }
-        path
-    }
-
-    // Bind a field: inside a detail band the path carries the loop alias
-    // (`{alias}.{column}`), matching the evaluation/sample-data contract.
+    /// Bind a field: inside a detail band the path carries the loop alias
+    /// (`{alias}.{column}`), matching the evaluation/sample-data contract. A
+    /// declared column keeps its kind and model path (CE2); a column the
+    /// source uses without declaring joins the source model (string).
     fn bind_field(&mut self, column: &str) -> String {
         let column = column.trim().to_string();
         let path = match &self.field_prefix {
             Some(alias) => format!("{alias}.{column}"),
-            None => column,
+            None => column.clone(),
         };
-        self.ensure_field(&path)
+        if !self.catalog.contains(&path) {
+            match self.field_source.clone() {
+                Some(source_id) => {
+                    let kind = match self.sources.kind_of_source(&source_id, &column) {
+                        Some(kind) => kind,
+                        None => {
+                            if let Some(index) = self.sources.index_of(&source_id) {
+                                self.sources.add_column(index, &column, V2FieldType::String);
+                            }
+                            V2FieldType::String
+                        }
+                    };
+                    let alias = self.field_prefix.clone().unwrap_or_default();
+                    self.catalog
+                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
+                }
+                None => {
+                    let kind = self
+                        .sources
+                        .unique_kind(&column)
+                        .map(|kind| v2build::legacy_field_type(&kind))
+                        .unwrap_or(FieldType::String);
+                    self.catalog.add(path.clone(), kind, None);
+                }
+            }
+        }
+        path
     }
 
-    // Dotted DevExpress expressions approximate to the last segment (noted
-    // when they hop more than once); plain names bind verbatim.
-    fn dequalify(&mut self, reference: &str) -> String {
-        let Some((head, tail)) = reference.split_once('.') else {
-            return reference.to_string();
+    /// The (source id, alias) pair a detail band binds (CE2): its
+    /// `DataMember`, else the first declared source, else a source declared
+    /// from the band's own columns.
+    fn detail_scope(&mut self, band: X<'_, '_>) -> (String, String) {
+        let index = match attr_non_empty(band, "DataMember") {
+            Some(member) => match self.sources.index_of(member) {
+                Some(index) => index,
+                None => self.sources.declare(
+                    &mut self.data_sources,
+                    member,
+                    "dataset",
+                    Some(format!("DevExpress data member '{member}'")),
+                    None,
+                ),
+            },
+            None => match self.sources.first_index() {
+                Some(index) => index,
+                None => {
+                    let name = attr_non_empty(band, "Name").unwrap_or("detail");
+                    let hint = format!("{name}-rows");
+                    self.sources.declare(
+                        &mut self.data_sources,
+                        &hint,
+                        "dataset",
+                        Some(format!("rows of band '{name}'")),
+                        None,
+                    )
+                }
+            },
         };
-        let last = tail.rsplit('.').next().unwrap_or(tail);
-        self.ledger
-            .decode(
-                "loss.data.relations",
-                reference,
-                format!("reference '[{reference}]' approximated as field '{last}'"),
-            )
-            .with_payload(reference.to_string());
-        let _ = head;
-        last.to_string()
+        (
+            self.sources.id(index).to_string(),
+            self.sources.alias(index).to_string(),
+        )
+    }
+
+    /// Projects the declared sources into the IR (CE2, D019): one model per
+    /// source and the bindable `fields[]` entries with `sourceId`/`modelPath`.
+    fn finish_sources(&mut self) {
+        self.sources.finish(&mut self.data_sources);
+        for field in self.sources.fields() {
+            self.catalog.push_field(field);
+        }
+        self.sources.stamp_model_paths(&mut self.catalog.fields);
+    }
+
+    // Dotted DevExpress expressions keep the full relation path (CE2): the
+    // field binds `Person.Office` row-relative and the model nests the
+    // relation object; plain names bind verbatim.
+    fn relation_path(&mut self, reference: &str) -> String {
+        reference.trim().to_string()
     }
 
     fn map_token(&mut self, token: &str, owner: &str) -> Expr {
@@ -613,18 +705,18 @@ impl Ctx {
         if refs.len() == 1 && !token.contains('?') {
             // A plain single data reference keeps the fieldPath binding —
             // no script for a bare `[Field]` (docs/FORMAT.md §Expressions).
-            let column = self.dequalify(&refs[0]);
+            let column = self.relation_path(&refs[0]);
             let path = self.bind_field(&column);
             return Expr::Field(path);
         }
         // D014 / WP5: every other token lowers to whole Rhai and compiles on
-        // the engine without evaluating; failures keep the honest Open row —
+        // the engine without evaluating; failures keep the Open row —
         // never silent, never a shortened formula.
         self.lower_formula(token, owner)
     }
 
     /// Lower one `[token]` formula (criteria/.NET dialect) and compile it on
-    /// the engine; the ledger keeps failures honest (compound/fieldless Open,
+    /// the engine; the ledger records failures (compound/fieldless Open,
     /// or ring-3 OutOfScope).
     fn lower_formula(&mut self, source: &str, owner: &str) -> Expr {
         let refs = scan_field_refs(source);
@@ -781,19 +873,18 @@ impl Ctx {
             for item in bindings.children().filter(|c| c.is_element()) {
                 if attr(item, "PropertyName") == Some("Text")
                     && attr(item, "EventName").is_none_or(|e| e.eq_ignore_ascii_case("BeforePrint"))
+                    && let Some(expression) = attr_non_empty(item, "Expression")
                 {
-                    if let Some(expression) = attr_non_empty(item, "Expression") {
-                        return Some(expression.to_string());
-                    }
+                    return Some(expression.to_string());
                 }
             }
         }
         if let Some(bindings) = child(el, "DataBindings") {
             for item in bindings.children().filter(|c| c.is_element()) {
-                if attr(item, "PropertyName") == Some("Text") {
-                    if let Some(member) = attr_non_empty(item, "DataMember") {
-                        return Some(format!("[{member}]"));
-                    }
+                if attr(item, "PropertyName") == Some("Text")
+                    && let Some(member) = attr_non_empty(item, "DataMember")
+                {
+                    return Some(format!("[{member}]"));
                 }
             }
         }
@@ -1000,8 +1091,28 @@ impl Ctx {
             }
             "XRPictureBox" => self.picture_nodes(el, name),
             "XRCheckBox" => self.checkbox_node(el, name, refs),
-            "XRChart" | "XRLine" | "XRShape" | "XRCrossTab" | "XRPivotGrid" | "XRSparkline"
-            | "XRGauge" => {
+            "XRPivotGrid" => self.pivot_grid(el, name),
+            "XRGauge" => self.gauge_control(el, name),
+            "XRSparkline" => self.sparkline_control(el, name),
+            "XRChart" | "XRLine" | "XRShape" | "XRCrossTab" => {
+                if kind == "XRChart" && !el.children().any(|c| c.is_element()) {
+                    // An XRChart with no serialized control tree is the
+                    // explicit empty chart (D018 / CE6): the placement renders
+                    // the bare axes and warns `chart.empty`; the typed
+                    // diagnostic names the source gap.
+                    let owner = non_empty(name).unwrap_or("chart").to_string();
+                    self.ledger.diagnostic(
+                        "decode.chart-empty",
+                        owner.clone(),
+                        format!(
+                            "chart '{owner}' carries no chart control tree; lowered as an explicit empty chart"
+                        ),
+                    );
+                    let id = self.ids.alloc(name);
+                    let mut node = v2build::node(id, NodeKind::Chart).with_frame(control_frame(el));
+                    node.chart = Some(v2build::chart_empty());
+                    return vec![node];
+                }
                 // LOSS-MAP splits this call-site per construct family.
                 let catalog = match kind {
                     "XRChart" => "loss.kind.chart",
@@ -1017,21 +1128,178 @@ impl Ctx {
                 Vec::new()
             }
             other => {
-                self.ledger.decode(
-                    "loss.decode.fallback",
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or(other),
                     format!("object '{name}' (unsupported control '{other}') dropped"),
-                );
+                ));
                 Vec::new()
             }
         }
     }
 
-    // -- images (D014 / WP9, docs/FORMAT.md §Images) -------------------------
+    // -- CE3 visual kinds (D018, docs/FORMAT.md §Gauge/§Sparkline/§Crosstab) --
 
-    /// The self-contained `data:` source of imported image bytes (v2 §5.6).
-    /// Identical bytes share one source string; the ledger never carries the
-    /// payload (hash only).
+    /// A pivot grid (D018 / CE3): its `XRPivotGridField` entries split by
+    /// `Area` into row levels, column levels and one data measure. The closed
+    /// shape is one measure; a multi-measure or empty grid fails the import.
+    fn pivot_grid(&mut self, el: X<'_, '_>, name: &str) -> Vec<Node> {
+        let frame = control_frame(el);
+        let mut row_keys: Vec<String> = Vec::new();
+        let mut col_keys: Vec<String> = Vec::new();
+        let mut measures: Vec<(String, rpt_core::TotalKind)> = Vec::new();
+        for field in el.descendants().filter(|node| {
+            node.is_element()
+                && (node.tag_name().name() == "XRPivotGridField"
+                    || (attr(*node, "FieldName").is_some() && attr(*node, "Area").is_some()))
+        }) {
+            let field_name = attr(field, "FieldName")
+                .or_else(|| attr(field, "DataField"))
+                .unwrap_or("")
+                .trim();
+            if field_name.is_empty() {
+                continue;
+            }
+            let column = field_name.to_string();
+            let path = self.bind_field(&column);
+            match attr(field, "Area").unwrap_or("") {
+                "RowArea" => row_keys.push(path),
+                "ColumnArea" => col_keys.push(path),
+                "DataArea" => {
+                    let agg = match attr(field, "SummaryType").unwrap_or("") {
+                        "Average" | "Avg" => rpt_core::TotalKind::Avg,
+                        "Min" => rpt_core::TotalKind::Min,
+                        "Max" => rpt_core::TotalKind::Max,
+                        "Count" => rpt_core::TotalKind::Count,
+                        "CountDistinct" => rpt_core::TotalKind::CountDistinct,
+                        _ => rpt_core::TotalKind::Sum,
+                    };
+                    measures.push((path, agg));
+                }
+                other => {
+                    self.errors.push(ImportError::new(
+                        "decode.value-unsupported",
+                        name,
+                        format!(
+                            "pivot grid '{name}' field '{field_name}' has unsupported Area {other:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if row_keys.is_empty() || col_keys.is_empty() || measures.len() != 1 {
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
+                name,
+                format!(
+                    "pivot grid '{name}' is outside the closed shape (rows {}, columns {}, measures {})",
+                    row_keys.len(),
+                    col_keys.len(),
+                    measures.len()
+                ),
+            ));
+            return Vec::new();
+        }
+        let (measure_path, agg) = measures.remove(0);
+        let row_key_path = row_keys[0].clone();
+        let col_key_path = col_keys[0].clone();
+        let id = self.ids.alloc(non_empty(name).unwrap_or("pivot"));
+        let mut node = v2build::node(id, NodeKind::Crosstab).with_frame(frame);
+        node.crosstab = Some(rpt_core::CrosstabDef {
+            row_key_path,
+            col_key_path,
+            measure_path,
+            agg,
+            totals: None,
+            grid: false,
+            suppress_empty_rows: false,
+            suppress_empty_columns: false,
+            row_keys,
+            col_keys,
+        });
+        vec![node]
+    }
+
+    /// A gauge control (D018 / CE3): one value expression, one declared scale.
+    fn gauge_control(&mut self, el: X<'_, '_>, name: &str) -> Vec<Node> {
+        let frame = control_frame(el);
+        let expression = attr(el, "Expression")
+            .or_else(|| attr(el, "Value"))
+            .unwrap_or("")
+            .trim();
+        let Some(column) = bracket_ref(expression) else {
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
+                name,
+                format!("gauge '{name}' value {expression:?} does not lower to a field reference"),
+            ));
+            return Vec::new();
+        };
+        let value_path = self.bind_field(&column);
+        let min = attr(el, "MinValue")
+            .or_else(|| attr(el, "Minimum"))
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let max = attr(el, "MaxValue")
+            .or_else(|| attr(el, "Maximum"))
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .unwrap_or(100.0);
+        let id = self.ids.alloc(non_empty(name).unwrap_or("gauge"));
+        let mut node = v2build::node(id, NodeKind::Gauge).with_frame(frame);
+        node.gauge = Some(rpt_core::v2::GaugeDef {
+            kind: rpt_core::v2::GaugeKind::Arc,
+            value_path,
+            min,
+            max,
+            bands: Vec::new(),
+            label: None,
+        });
+        vec![node]
+    }
+
+    /// A sparkline control (D018 / CE3): the argument and value data members
+    /// over the row source.
+    fn sparkline_control(&mut self, el: X<'_, '_>, name: &str) -> Vec<Node> {
+        let frame = control_frame(el);
+        let category = attr(el, "ArgumentDataMember")
+            .or_else(|| attr(el, "Argument"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let value = attr(el, "ValueDataMember")
+            .or_else(|| attr(el, "Value"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if category.is_empty() || value.is_empty() {
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
+                name,
+                format!("sparkline '{name}' carries no argument/value data member"),
+            ));
+            return Vec::new();
+        }
+        let category_path = self.bind_field(&category);
+        let value_path = self.bind_field(&value);
+        let agg = match attr(el, "SummaryType").unwrap_or("") {
+            "Average" | "Avg" => rpt_core::TotalKind::Avg,
+            "Min" => rpt_core::TotalKind::Min,
+            "Max" => rpt_core::TotalKind::Max,
+            "Count" => rpt_core::TotalKind::Count,
+            _ => rpt_core::TotalKind::Sum,
+        };
+        let id = self.ids.alloc(non_empty(name).unwrap_or("sparkline"));
+        let mut node = v2build::node(id, NodeKind::Sparkline).with_frame(frame);
+        node.sparkline = Some(rpt_core::v2::SparklineDef {
+            kind: rpt_core::v2::SparklineKind::Line,
+            category_path,
+            value_path,
+            agg,
+            markers: None,
+        });
+        vec![node]
+    }
+
     fn asset_for(&mut self, bytes: &[u8], media_type: &str) -> String {
         let hash = rpt_core::sha256_hex(bytes);
         if let Some(source) = self.asset_index.get(&hash) {
@@ -1045,8 +1313,8 @@ impl Ctx {
     /// An `XRPictureBox` → an image leaf (D014 / WP9, docs/FORMAT.md
     /// §Images): an `Image` property carrying bytes sniffs as an image and
     /// joins `assets[]`; a picture box without the property is a placement
-    /// without data (honest empty box — no row); a payload that is not an
-    /// image keeps its honest row.
+    /// without data (empty box — no row); a payload that is not an
+    /// image keeps its row.
     fn picture_nodes(&mut self, el: X<'_, '_>, name: &str) -> Vec<Node> {
         let owner = non_empty(name).unwrap_or("XRPictureBox").to_string();
         let raw = attr_non_empty(el, "Image")
@@ -1102,7 +1370,7 @@ impl Ctx {
 
     /// The three checkbox placements (D014 / WP10, docs/FORMAT.md §Checkbox):
     /// the boolean value resolves through the bindings registry — path,
-    /// lowered script, or nothing (honest unchecked placement).
+    /// lowered script, or nothing (unchecked placement).
     fn unbound_checkbox(
         &mut self,
         base: &str,
@@ -1160,19 +1428,18 @@ impl Ctx {
             for item in bindings.children().filter(|c| c.is_element()) {
                 if attr(item, "PropertyName") == Some("CheckState")
                     && attr(item, "EventName").is_none_or(|e| e.eq_ignore_ascii_case("BeforePrint"))
+                    && let Some(expression) = attr_non_empty(item, "Expression")
                 {
-                    if let Some(expression) = attr_non_empty(item, "Expression") {
-                        return Some(expression.to_string());
-                    }
+                    return Some(expression.to_string());
                 }
             }
         }
         if let Some(bindings) = child(el, "DataBindings") {
             for item in bindings.children().filter(|c| c.is_element()) {
-                if attr(item, "PropertyName") == Some("CheckState") {
-                    if let Some(member) = attr_non_empty(item, "DataMember") {
-                        return Some(format!("[{member}]"));
-                    }
+                if attr(item, "PropertyName") == Some("CheckState")
+                    && let Some(member) = attr_non_empty(item, "DataMember")
+                {
+                    return Some(format!("[{member}]"));
                 }
             }
         }
@@ -1204,21 +1471,21 @@ impl Ctx {
             _ => {}
         }
         let parts = split_parts(&source);
-        if parts.len() == 1 {
-            if let TextPart::Token(token) = &parts[0] {
-                match self.map_token(token, &owner) {
-                    Expr::Field(path) => {
-                        refs.push(path.clone());
-                        return vec![self.bound_checkbox(&owner, &path, hints, frame)];
-                    }
-                    // A whole-formula expression binds the lowered script; the
-                    // checkbox expects a boolean result (docs/FORMAT.md
-                    // §Checkbox).
-                    Expr::Script(script) => {
-                        return vec![self.script_checkbox(&owner, &script, hints, frame)];
-                    }
-                    _ => {}
+        if parts.len() == 1
+            && let TextPart::Token(token) = &parts[0]
+        {
+            match self.map_token(token, &owner) {
+                Expr::Field(path) => {
+                    refs.push(path.clone());
+                    return vec![self.bound_checkbox(&owner, &path, hints, frame)];
                 }
+                // A whole-formula expression binds the lowered script; the
+                // checkbox expects a boolean result (docs/FORMAT.md
+                // §Checkbox).
+                Expr::Script(script) => {
+                    return vec![self.script_checkbox(&owner, &script, hints, frame)];
+                }
+                _ => {}
             }
         }
         // The value is not a boolean: the placement stays unchecked and the
@@ -1270,12 +1537,13 @@ impl Ctx {
     }
 }
 
-fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
+fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, ImportError> {
     let mut ctx = Ctx {
         ledger: LossLedger::new(),
         catalog: FieldCatalog::default(),
         totals: TotalRegistry::new(),
         data_sources: v2build::DataSources::default(),
+        sources: Sources::default(),
         content_w_um: 0,
         content_h_um: 0,
         ids: IdAlloc::default(),
@@ -1283,7 +1551,9 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         style_missing_noted: Vec::new(),
         style_map_noted: std::collections::HashSet::new(),
         field_prefix: None,
+        field_source: None,
         group_shells: Vec::new(),
+        errors: Vec::new(),
         data_band_ids: Vec::new(),
         asset_index: HashMap::new(),
     };
@@ -1308,31 +1578,34 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         );
     }
 
-    let page_setup = page_setup(root, &mut ctx.ledger);
+    let page_setup = page_setup(root, &mut ctx.ledger)?;
     let (content_w_mm, content_h_mm) = content_box_mm(&page_setup);
     ctx.content_w_um = units::mm_to_um(content_w_mm);
     ctx.content_h_um = units::mm_to_um(content_h_mm);
 
     let mut out: Vec<Node> = Vec::new();
-    if let Some(bands) = child(root, "Bands") {
-        for band in bands.children().filter(|c| c.is_element()) {
-            out.extend(ctx.band(band));
-        }
-        // WP8: the collected group shells pair to their detail-band repeat.
-        ctx.attach_groups(&mut out);
-    } else {
-        ctx.ledger.decode(
-            "loss.decode.no-body",
+    let Some(bands) = child(root, "Bands") else {
+        return Err(ImportError::new(
+            "import.no-body",
             "Report",
-            "no <Bands> found; nothing mapped to the document body",
-        );
+            "no <Bands> found; the source is not a printable report",
+        ));
+    };
+    for band in bands.children().filter(|c| c.is_element()) {
+        out.extend(ctx.band(band));
     }
+    // WP8: the collected group shells pair to their detail-band repeat.
+    ctx.attach_groups(&mut out);
 
     let mut document = v2build::node(NodeId::new("root").expect("literal id"), NodeKind::Section)
         .with_frame(frame_um(0, 0, ctx.content_w_um, 0));
     if !out.is_empty() {
         document.children = Some(out);
     }
+
+    // CE2 (D019): the declared data member projects into the IR after the band
+    // walk — usage-added columns (relation paths included) join the model.
+    ctx.finish_sources();
 
     let meta = v2build::meta(
         "repx",
@@ -1351,30 +1624,36 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     };
 
     let Ctx {
-        mut ledger,
+        ledger,
         catalog,
         totals,
         data_sources,
+        errors,
         ..
     } = ctx;
 
-    if document.children.is_none() {
-        ledger.decode(
-            "loss.meta.empty-body",
-            "document",
-            "no body content was mapped; check the page-band roles or the dropped-object notes",
-        );
+    if let Some(first) = errors.into_iter().next() {
+        return Err(first);
     }
 
-    let ir = v2build::project(
+    if document.children.is_none() {
+        return Err(ImportError::new(
+            "import.empty-body",
+            "document",
+            "the report body mapped no content; the source carries no printable body",
+        ));
+    }
+
+    let ir = v2build::project(v2build::ProjectParts {
         meta,
         page_setup,
-        catalog.fields,
+        fields: catalog.fields,
         document,
-        totals.finish(),
-        data_sources.into_vec(),
-        Vec::new(),
-    );
+        totals: totals.finish(),
+        data_sources: data_sources.into_vec(),
+        variables: Vec::new(),
+        decisions: Vec::new(),
+    });
     v2build::finish(ir, ledger, source_name)
 }
 
@@ -1426,22 +1705,26 @@ impl Ctx {
                             .collect()
                     })
                     .unwrap_or_default();
-                // A band's `GroupUnion` beyond the mapped shapes stays visible:
-                // WithFirstDetail is the natural emission (the header prints
-                // once per group, kept with the first row); OnEveryPage maps
-                // to the header reprint.
-                let repeat_header = match attr(band, "GroupUnion").unwrap_or("") {
-                    "OnEveryPage" => true,
-                    "" | "WithFirstDetail" => false,
+                // A band's `GroupUnion` is first-class (D018 / CE3): the union
+                // rides the group def; `OnEveryPage` also reprints the header.
+                let (union, repeat_header) = match attr(band, "GroupUnion").unwrap_or("") {
+                    "OnEveryPage" => (rpt_core::v2::GroupUnion::OnEveryPage, true),
+                    "WithFirstDetail" => (rpt_core::v2::GroupUnion::WithFirstDetail, false),
+                    "None" => (rpt_core::v2::GroupUnion::None, false),
+                    "" => (rpt_core::v2::GroupUnion::None, false),
                     other => {
-                        self.ledger.open(
-                            "loss.group.options",
+                        self.errors.push(ImportError::new(
+                            "decode.value-unsupported",
                             label.clone(),
-                            format!("group '{label}' GroupUnion={other} is not represented"),
-                        );
-                        false
+                            format!("group '{label}' GroupUnion={other} is not a known union"),
+                        ));
+                        (rpt_core::v2::GroupUnion::None, false)
                     }
                 };
+                let keep_together =
+                    attr(band, "KeepTogether").is_some_and(|v| v == "True" || v == "true");
+                let start_new_page =
+                    attr(band, "StartNewPage").is_some_and(|v| v == "True" || v == "true");
                 if fields.is_empty() {
                     self.ledger.open(
                         "loss.group.key",
@@ -1463,12 +1746,34 @@ impl Ctx {
                 // nesting level (the band content anchors on the outermost).
                 // WP23 (D014): the content binds with that band's loop alias,
                 // so row-shaped data resolves the header/footer fields like
-                // the detail band's.
-                let previous_prefix =
-                    std::mem::replace(&mut self.field_prefix, group_band_alias(band, is_header));
+                // the detail band's. CE2: the alias belongs to the paired
+                // detail band's declared source.
+                let member = group_band_member(band, is_header);
+                let (prefix, source) = match member {
+                    Some(member) => {
+                        let index = match self.sources.index_of(&member) {
+                            Some(index) => index,
+                            None => self.sources.declare(
+                                &mut self.data_sources,
+                                &member,
+                                "dataset",
+                                Some(format!("DevExpress data member '{member}'")),
+                                None,
+                            ),
+                        };
+                        (
+                            Some(self.sources.alias(index).to_string()),
+                            Some(self.sources.id(index).to_string()),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let previous_prefix = std::mem::replace(&mut self.field_prefix, prefix);
+                let previous_source = std::mem::replace(&mut self.field_source, source);
                 let mut refs = Vec::new();
                 let nodes = self.controls(band, &mut refs);
                 self.field_prefix = previous_prefix;
+                self.field_source = previous_source;
                 let band_node = if nodes.is_empty() {
                     None
                 } else {
@@ -1481,28 +1786,25 @@ impl Ctx {
                     keys: fields,
                     band: band_node,
                     repeat_header,
+                    union,
+                    keep_together,
+                    start_new_page,
                     band_index: self.data_band_ids.len(),
                 });
                 Vec::new()
             }
             "DetailBand" => {
                 let mut refs = Vec::new();
-                let collection = attr_non_empty(band, "DataMember")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        self.ledger
-                            .decode(
-                                "loss.data.inference",
-                                "repeat-collection",
-                                "detail band has no DataMember; repeat bound to placeholder collection 'data'",
-                            )
-                            .with_payload("data");
-                        "data".to_string()
-                    });
-                let alias = sanitize_alias(&collection);
+                // CE2 (D019): the band's `DataMember` is the declared source;
+                // a band without one binds the first declared source, else a
+                // source declared from the band's own columns. Never a
+                // placeholder collection.
+                let (collection, alias) = self.detail_scope(band);
                 let previous_prefix = self.field_prefix.replace(alias.clone());
+                let previous_source = self.field_source.replace(collection.clone());
                 let nodes = self.controls(band, &mut refs);
                 self.field_prefix = previous_prefix;
+                self.field_source = previous_source;
                 if nodes.is_empty() {
                     return Vec::new();
                 }
@@ -1519,11 +1821,11 @@ impl Ctx {
                 vec![node]
             }
             other => {
-                self.ledger.decode(
-                    "loss.decode.fallback",
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or(other),
                     format!("band '{name}' (unsupported band '{other}') dropped"),
-                );
+                ));
                 Vec::new()
             }
         }
@@ -1554,7 +1856,10 @@ impl Ctx {
     }
 }
 
-fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageSetup {
+fn page_setup<'a, 'input>(
+    root: X<'a, 'input>,
+    ledger: &mut LossLedger,
+) -> Result<PageSetup, ImportError> {
     let (mut w, mut h) = (215.9_f64, 279.4_f64);
     let (mut top, mut right, mut bottom, mut left) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for (name, slot, default_in) in [
@@ -1562,19 +1867,19 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
         ("PageHeight", &mut h, 11.0_f64),
     ] {
         match attr(root, name) {
-            Some(raw) => match raw.trim().parse::<f64>() {
-                Ok(v) => *slot = hundredths_to_mm(v),
-                Err(_) => {
-                    ledger.decode(
-                        "loss.decode.fallback",
+            Some(raw) => {
+                let value = raw.trim().parse::<f64>().map_err(|_| {
+                    ImportError::new(
+                        "decode.value-unparseable",
                         name,
-                        format!("{name} '{raw}' unparseable; letter default used"),
-                    );
-                }
-            },
+                        format!("{name} '{raw}' unparseable"),
+                    )
+                })?;
+                *slot = hundredths_to_mm(value);
+            }
             None => {
-                ledger.decode(
-                    "loss.decode.fallback",
+                ledger.diagnostic(
+                    "decode.page-default",
                     name,
                     format!("{name} attribute missing; {default_in}in (letter) assumed"),
                 );
@@ -1591,21 +1896,18 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
             (&mut bottom, 3usize),
         ] {
             if let Some(part) = parts.get(index) {
-                *slot = match part.trim().parse::<f64>() {
-                    Ok(v) => hundredths_to_mm(v),
-                    Err(_) => {
-                        ledger.decode(
-                            "loss.decode.fallback",
-                            "Margins",
-                            format!("Margins '{raw}' unparseable; 0 used"),
-                        );
-                        0.0
-                    }
-                };
+                let value = part.trim().parse::<f64>().map_err(|_| {
+                    ImportError::new(
+                        "decode.value-unparseable",
+                        "Margins",
+                        format!("Margins '{raw}' unparseable"),
+                    )
+                })?;
+                *slot = hundredths_to_mm(value);
             }
         }
     }
-    PageSetup {
+    Ok(PageSetup {
         size: page_size(w, h),
         margins: Margins {
             top: mm(top),
@@ -1618,7 +1920,7 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
         show_page_numbers: None,
         columns: None,
         grid: None,
-    }
+    })
 }
 
 // Font string: "Arial, 14.25pt, style=Bold".
@@ -1682,45 +1984,6 @@ fn argb_color(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(raw.to_string())
-}
-
-// Split "[token]" sequences out of an expression/text value.
-fn split_tokens(raw: &str) -> (Vec<String>, Vec<String>) {
-    let mut literals = Vec::new();
-    let mut tokens = Vec::new();
-    let mut literal = String::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            let mut depth = 1usize;
-            let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && depth > 0 {
-                match chars[j] {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                if !literal.trim().is_empty() {
-                    literals.push(literal.trim().to_string());
-                }
-                literal = String::new();
-                tokens.push(chars[start..j - 1].iter().collect());
-                i = j;
-                continue;
-            }
-        }
-        literal.push(chars[i]);
-        i += 1;
-    }
-    if !literal.trim().is_empty() {
-        literals.push(literal.trim().to_string());
-    }
-    (literals, tokens)
 }
 
 // Identifier chains inside a token: bare identifiers and dotted chains are
@@ -1835,7 +2098,7 @@ impl RepxExprHost<'_> {
             return Some(Ok(mapped(format!("field(\"{path}\")"), path, end)));
         }
         if candidate.contains('.') {
-            let column = self.ctx.dequalify(candidate);
+            let column = self.ctx.relation_path(candidate);
             let path = self.ctx.bind_field(&column);
             self.refs.push(path.clone());
             return Some(Ok(mapped(format!("field(\"{path}\")"), path, end)));
@@ -1848,7 +2111,7 @@ fn mapped(script: String, path: String, end: usize) -> crate::expr::parser::Mapp
     crate::expr::parser::Mapped { script, path, end }
 }
 
-/// The honest formula-family Open row of a lowering failure: fieldless tokens
+/// The formula-family Open row of a lowering failure: fieldless tokens
 /// have no field reference, compounds do.
 fn formula_catalog(refs: &[String]) -> &'static str {
     if refs.is_empty() {
@@ -1865,7 +2128,7 @@ enum TextPart {
 }
 
 /// Interleaved split of DevExpress control text: literals keep their order
-/// between tokens (the script preserves it; `split_tokens` discards it).
+/// between tokens.
 fn split_parts(raw: &str) -> Vec<TextPart> {
     let mut parts = Vec::new();
     let chars: Vec<char> = raw.chars().collect();
@@ -1918,6 +2181,17 @@ fn escape_script_string(text: &str) -> String {
         }
     }
     out
+}
+
+/// A bracketed field reference (`[Source.Field]` / `[Field]`) from a control
+/// expression; anything compound is no field reference.
+fn bracket_ref(expression: &str) -> Option<String> {
+    let text = expression.trim();
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains('[') || inner.contains(']') || inner.contains('(') {
+        return None;
+    }
+    Some(inner.trim().to_string())
 }
 
 fn control_kind(kind: &str) -> &'static str {
@@ -1973,7 +2247,7 @@ fn attr_non_empty<'a, 'input>(n: X<'a, 'input>, name: &str) -> Option<&'a str> {
 
 /// A DevExpress XRPageInfo `TextFormatString` to the WP6 page template: the
 /// .NET placeholders `{0}` (page number) and `{1}` (page count) map onto
-/// `{page}`/`{pages}`; any other placeholder keeps the honest `Open` row and
+/// `{page}`/`{pages}`; any other placeholder keeps the `Open` row and
 /// the default template renders.
 fn xr_page_format(raw: &str, ledger: &mut crate::LossLedger) -> String {
     if raw.contains("{2}") || raw.contains("{3}") {
@@ -2008,10 +2282,13 @@ fn group_area_key(name: &str, token: &str) -> String {
 /// fallback for serializers that store the header after the detail band).
 /// `None` when no detail-band sibling exists — the content stays unqualified
 /// like any other static band.
-fn group_band_alias(band: X<'_, '_>, header: bool) -> Option<String> {
+fn group_band_member(band: X<'_, '_>, header: bool) -> Option<String> {
     let detail_band = nearest_detail_band(band, header)?;
-    let collection = attr_non_empty(detail_band, "DataMember").unwrap_or("data");
-    Some(sanitize_alias(collection))
+    Some(
+        attr_non_empty(detail_band, "DataMember")
+            .unwrap_or("detail-rows")
+            .to_string(),
+    )
 }
 
 /// The nearest sibling `DetailBand` a group shell pairs with (WP23):

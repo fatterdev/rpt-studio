@@ -1,14 +1,10 @@
 import * as vscode from "vscode";
 import { DesignerPanel, HostCommand, SelectionInfo } from "./designerPanel";
 import { uiLocale, uiText } from "./locale";
+import { parsePropsMessage } from "./webviewMessages";
+import { panelHtml } from "./webviewHtml";
 
 const VIEW_TYPE = "rptStudio.props";
-
-interface PropsMessage {
-  type: "ready" | "applyProps" | "focus";
-  id?: string;
-  props?: Record<string, unknown>;
-}
 
 // WebviewView in the rpt-studio sidebar (activity bar): edits the props of the
 // block selected in the canvas. Selection arrives from DesignerPanel; edits
@@ -31,11 +27,35 @@ export class PropsPanel implements vscode.WebviewViewProvider {
     };
     view.webview.html = this.html(view.webview);
     view.webview.onDidReceiveMessage(
-      (msg: PropsMessage) => {
+      (raw: unknown) => {
+        const parsed = parsePropsMessage(raw);
+        if (!parsed.ok) {
+          return;
+        }
+        const msg = parsed.value;
         if (msg.type === "ready") {
           this.push(this.pending);
-        } else if (msg.type === "applyProps" && msg.id && msg.props) {
-          DesignerPanel.current?.forward({ type: "applyProps", id: msg.id, props: msg.props });
+        } else if (msg.type === "applyProps") {
+          DesignerPanel.current?.forward({
+            type: "applyProps",
+            id: msg.id,
+            props: msg.props,
+          });
+        } else if (msg.type === "assetCommand") {
+          // D020 / WP33: the asset picker routes through the same host
+          // commands as the palette, so the canvas stays the single IR mutator.
+          const command =
+            msg.command === "add"
+              ? "rpt-studio.addImageAsset"
+              : msg.command === "replace"
+                ? "rpt-studio.replaceImageAsset"
+                : msg.command === "reveal"
+                  ? "rpt-studio.revealImageAsset"
+                  : "rpt-studio.deleteImageAsset";
+          void vscode.commands.executeCommand(command, {
+            id: msg.id,
+            source: msg.source,
+          });
         }
       },
       null,
@@ -85,19 +105,13 @@ export class PropsPanel implements vscode.WebviewViewProvider {
   private html(webview: vscode.Webview): string {
     const js = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "webview", "dist", "props.js"));
     const css = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "webview", "dist", "props.css"));
-    const csp = webview.cspSource;
-    return `<!DOCTYPE html>
-<html lang="${uiLocale()}">
-<head>
-  <meta charset="UTF-8">
-  <title>${uiText("rpt-studio Props", "Proprietà rpt-studio")}</title>
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${csp} data:; style-src ${csp} 'unsafe-inline'; script-src ${csp}; font-src ${csp} data:;">
-  <link rel="stylesheet" href="${css}">
-</head>
-<body>
-  <div id="root"></div>
-  <script src="${js}"></script>
-</body>
-</html>`;
+    return panelHtml({
+      title: uiText("rpt-studio Props", "Proprietà rpt-studio"),
+      locale: uiLocale(),
+      cspSource: webview.cspSource,
+      scriptUri: js.toString(),
+      styleUri: css.toString(),
+      wasm: false,
+    });
   }
 }

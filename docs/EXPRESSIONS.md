@@ -1,10 +1,17 @@
 # Expression engine — alias tables (D014 / WP5)
 
-> **Status:** WP5 deliverable (three rings).
+> **Status:** WP5 deliverable of `EXECUTIVE-PLAN.md` §3.2 (three rings; internal).
 > The evaluator is Rhai 1.27 (crate `rhai`, feature `decimal`): Rust puro, WASM
 > documentato, statement, cicli, `switch`, array, range, stringhe, math, decimal,
 > funzioni native. Factory in `crates/rpt-expr`. No VM, no grammar cut to fit a
 > template engine (§4 sink ban).
+>
+> **PR6 size profile.** The build enables the documented subset only: `decimal`,
+> `no_closure`, `no_custom_syntax`, `no_module`, `no_position`, `no_time`,
+> `only_i64`. Modules/imports, custom syntax, closures, integer widths other
+> than i64 and Rhai's `timestamp()` were never part of the expression language;
+> `no_position` keeps the error message and the typed diagnostic code but drops
+> the line/column suffix from Rhai's own error text.
 >
 > Three rings:
 > 1. **Ring 1** — already in Rhai 1.27 language + stdlib: the lowerers translate
@@ -16,11 +23,11 @@
 > A ring-2 function **without an alias yet is `Open`** (the formula keeps its
 > source payload in the ledger): it is a table hole, never an `OutOfScope` — that
 > mislabel is a §4 sink (`OutOfScope-misuse`). Sandbox: no file `import`, no
-> string `eval`, no `unchecked`, `set_max_operations(10_000)`, depth 32; looping
+> string `eval`, no `unchecked`, `set_max_operations(10_000)`, depth 64; looping
 > stays enabled (`set_allow_looping(false)` is never used). Value growth is not
 > charged against the operation budget, so the sandbox also caps value sizes:
 > strings ≤ 1M chars, arrays ≤ 100k elements, maps ≤ 10k entries — a script
-> that hits a ceiling gets an honest engine error, never a host crash. Native
+> that hits a ceiling gets an engine error, never a host crash. Native
 > ring-2 functions respect the same spirit (`space(n)` clamps at the string
 > ceiling, `network_days` is arithmetic, `like_match` is iterative).
 
@@ -83,11 +90,12 @@ closed reason).
 | `CDate(s)` / `DateValue(s)` / `ToDate(s)` / `ParseDate` | alias | `c_date(s)` |
 | `TimeValue(s)` / `ToTime(s)` | alias | `c_time(s)` |
 | `Now()` / `NOW` / `Now` | alias | `now()` (host clock, UTC; no value if unreadable — never an invented epoch; breaks byte-determinism by construction, docs/RUNTIME.md) |
-| `Today` / `TODAY` / `Date` (no args, .NET) | alias | `today()` |
+| `Today` / `TODAY` / `Date` (no args, .NET) / `Date(value)` (one arg) | alias | `today()` / `c_date(value)` |
 | `CurrentDateTime` / `Timestamp` (Jasper) | alias | `now()` |
 | `Date in a to b` (Crystal date-range operator) | alias | lowered to `date_in_range(v, a, b)` |
 | date comparison (`>`/`<`/`=` on dates) | alias | registered comparison ops on the date type |
-| `WeekdayName` / `MonthName` / date formatting (`ToText(date, pattern)`, `Format(date, …)`) | **Open** | format strings are the WP6 golden (`loss.format.patterns`); the formula stays Open with payload |
+| `WeekdayName` / `MonthName` | **Open** | dedicated name functions stay Open; date formatting goes through the `ToText`/`CStr` pattern lowering below |
+| `ToText(date, pattern)` / `CStr(x, pattern)` / `Format(date, …)` | alias | `format_value(x, pattern)` — the pattern validates against the closed grammar at import time (`docs/FORMAT.md` §Formatting); an invalid literal keeps the `Open` row |
 
 ### 2.2 Print state & passes (Crystal "Print State" / "Evaluation Time" / "Document Properties" / "Programming Shortcuts", RDL `Globals!`, Jasper built-in counters, FRX/MRT/REPX tokens)
 
@@ -135,7 +143,7 @@ binding).
 
 | Name (per family) | Outcome | Registered as |
 |---|---|---|
-| `CStr(x[, pattern])` / `ToString` / `Str(x)` | alias | `c_str(x)` (pattern arity → **Open**, WP6 format) |
+| `CStr(x[, pattern])` / `ToText(x[, pattern])` / `ToString` / `Str(x)` | alias | `c_str(x)`; with a pattern `format_value(x, pattern)` (PR4: literal patterns validate at import, the value dispatches by type). The numeric `ToText(x, decimals[, thousandsSeparator])` form composes the equivalent closed pattern |
 | `CNum` / `CInt` / `CDbl` / `CCur` / `ToNumber` | alias | `parse_decimal` |
 | `CBool` / `ToBoolean` | alias | `c_bool(x)` |
 | `Val(s)` / `NumericText(s)` | alias | `parse_decimal(s)` / `numeric_text(s)` |
@@ -152,7 +160,7 @@ binding).
 | `FV(rate, nper, pmt[, pv][, due])` / `PV` / `Pmt` / `NPer` / `NPV` / `SLN` / `SYD` / `DDB` (Crystal Financial, SSRS Financial) | alias | `fv` / `pv` / `pmt` / `n_per` / `npv` / `sln` / `syd` / `ddb` (on `Decimal`; non-integer periods → no value) |
 | `Rate` / `IPmt` / `PPmt` (Crystal Financial, SSRS Financial) | **Open** | no alias yet — the formula stays Open with its source payload (never `OutOfScope`) |
 | `Rnd` / `Rand` (Crystal Math) | alias | Rhai stdlib `rand` — documented: breaks PDF byte-determinism when used |
-| Crystal conditional-formatting toolbar functions (font/color attributes) | **Open** | style values are WP6 (`loss.style.conditional`); the formulas themselves lower like any other |
+| Crystal conditional-formatting toolbar functions (font/color attributes) | **styleWhen** (PR5): `Display_String` lowers to the field value expression and the closed literal-color shapes lower to first-match `styleWhen` rules; other formula shapes keep the `loss.style.conditional` row |
 | Crystal alerts (`EnableAlerts`, alert objects) | **Open** | alerts are report metadata without a kind yet; the alert condition formula lowers |
 | `Format(x, pattern)` / `FormatNumber` / `FormatCurrency` / `FormatDateTime` / `FormatPercent` (VB/SSRS) | **Open** | pattern tokens are the WP6 format golden; formula stays Open with payload |
 
@@ -187,6 +195,6 @@ The seven source syntaxes all lower to `field` / `param` on the cursor:
 
 The import lowers, then **compiles on the engine without evaluating** (data is
 absent at import time). Compile failure keeps the whole formula `Open` with the
-source payload — honest, never silent. An unknown token keeps the whole formula
-`Open`. First-commit gate (WP5): the wasm links `decimal`, and
+source payload - an `Open` row, never silent. An unknown token keeps the whole formula
+`Open`. First-commit gate (EXECUTIVE-PLAN §5 WP5): the wasm links `decimal`, and
 a Crystal formula containing `While` and `Trim` compiles.

@@ -14,14 +14,14 @@ fn opts() -> CrystalImportOptions {
 }
 
 fn assert_conformant(out: &rpt_import_core::ImportedProject) {
-    for loss in &out.ir.losses {
-        assert!(
-            loss.catalog_id != "loss.decode.validation",
-            "import produced a non-conformant .rpts: {:?}",
-            loss.message
-        );
-    }
+    // D018 / CE4: the produced document must validate; a validation failure
+    // is an `import.validation` error and never reaches a caller.
     common::validate(&out.ir);
+}
+
+/// A valid fixture must import (D018 / CE4: malformed sources fail loudly).
+fn import(report: &rpt_model::Report) -> rpt_import_core::ImportedProject {
+    import_crystal(report, &opts()).expect("the fixture imports")
 }
 
 fn db_def(alias: &str, name: &str, vt: rpt_model::FieldValueType) -> rpt_model::FieldDef {
@@ -130,7 +130,7 @@ fn flat_document_is_conformant() {
             vec![text_object("Page1", "Page ")],
         ),
     ]);
-    assert_conformant(&import_crystal(&r, &opts()));
+    assert_conformant(&import(&r));
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn mixed_page_band_is_conformant() {
             },
         ],
     )]);
-    assert_conformant(&import_crystal(&r, &opts()));
+    assert_conformant(&import(&r));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn inlined_subreports_are_conformant() {
         report: Box::new(nested),
         links: vec![],
     });
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     assert_conformant(&out);
 
     // The inlined section carries the nested layout; its ids are namespaced and the
@@ -213,7 +213,7 @@ fn dangling_subreport_placeholder_is_conformant() {
             ..rpt_model::ReportObject::default()
         }],
     )]);
-    assert_conformant(&import_crystal(&r, &opts()));
+    assert_conformant(&import(&r));
 }
 
 #[test]
@@ -247,6 +247,7 @@ fn local_real_report_if_present_is_conformant() {
             source_name: "report.rpt".to_string(),
             decode_notes: Vec::new(),
         },
-    );
+    )
+    .expect("the local sample imports");
     assert_conformant(&out);
 }

@@ -46,6 +46,8 @@ const NODES: ActionSpec[] = [
   { group: "forms", command: "rpt-studio.normalizeToEmbedded", title: "actionNormalizeToEmbedded", icon: "symbol-color", detail: "actionNormalizeToEmbeddedDetail" },
   { group: "deploy", command: "rpt-studio.packageReport", title: "actionPackageReport", icon: "archive" },
   { group: "deploy", command: "rpt-studio.bundleRuntime", title: "actionBundleRuntime", icon: "package" },
+  { group: "deploy", command: "rpt-studio.verifyRuntimeBundle", title: "actionVerifyRuntimeBundle", icon: "check" },
+  { group: "deploy", command: "rpt-studio.buildAll", title: "actionBuildAll", icon: "multiple-windows" },
 ];
 
 const GROUP_ICONS: Record<ActionGroup, string> = {

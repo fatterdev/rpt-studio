@@ -72,7 +72,7 @@ check("host data reason is plain", copy.lossOutOfScopeReason("hostData").include
 check("font reason is plain", copy.lossOutOfScopeReason("fontLicense").includes("licensing"));
 check("foreign runtime reason is plain", copy.lossOutOfScopeReason("foreignRuntime").includes(".NET"));
 check("native library reason is plain", copy.lossOutOfScopeReason("nativeLibrary").includes("native library"));
-check("unknown reason stays honest", copy.lossOutOfScopeReason(undefined).includes("cannot be represented"));
+check("unknown reason falls back to the generic text", copy.lossOutOfScopeReason(undefined).includes("cannot be represented"));
 
 check(
   "provenance names the source and the importer",

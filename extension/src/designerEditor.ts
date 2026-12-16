@@ -5,12 +5,14 @@
 // the document model and the existing reportset core.
 import * as vscode from "vscode";
 import { canonicalIrText, loadBytes, migrateReport, validateReport } from "./coreWasm";
-import { DesignerDocument, DesignerDocumentIo } from "./designerDocument";
+import { DesignerDocument, DesignerDocumentIo, reconcileAction } from "./designerDocument";
 import { DesignerPanel } from "./designerPanel";
 import { workspaceRoot } from "./irStore";
 import { writeLossLedgerTo } from "./lossLedgerFile";
 import { displayPath } from "./userCopy";
 import { tHost } from "./hostCopy";
+import { showError } from "./hostErrors";
+import type { HostLogger } from "./hostLog";
 import {
   LoadedReportset,
   ReportsetRef,
@@ -41,6 +43,33 @@ async function exists(uri: vscode.Uri): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+let saveAsSequence = 0;
+
+/** Save As writes the user-chosen destination atomically (temp + rename): a
+ * failed write leaves the previous file intact (PR11: no partial write). */
+async function writeUriAtomic(
+  destination: vscode.Uri,
+  bytes: Uint8Array
+): Promise<void> {
+  saveAsSequence += 1;
+  const name = destination.path.split("/").pop() ?? "report";
+  const temp = vscode.Uri.joinPath(
+    destination,
+    "..",
+    `.${name}.tmp-${process.pid}-${saveAsSequence}`
+  );
+  try {
+    await vscode.workspace.fs.writeFile(temp, bytes);
+    await vscode.workspace.fs.rename(temp, destination, { overwrite: true });
+  } catch (err) {
+    await vscode.workspace.fs.delete(temp, { useTrash: false }).then(
+      () => undefined,
+      () => undefined
+    );
+    throw err;
   }
 }
 
@@ -143,7 +172,10 @@ export class DesignerEditorProvider
   private readonly lastSaveAt = new Map<string, number>();
   private readonly reconciling = new Set<string>();
 
-  public constructor(private readonly extensionUri: vscode.Uri) {
+  public constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly logger?: HostLogger
+  ) {
     DesignerEditorProvider.current = this;
   }
 
@@ -158,6 +190,12 @@ export class DesignerEditorProvider
     return undefined;
   }
 
+  /** Every live document, active or background (DM3 companion files find the
+   * container that owns them). */
+  public liveDocuments(): DesignerDocument[] {
+    return [...this.documents.values()];
+  }
+
   /** The reportset a live document is bound to, by resource URI. */
   public refForUri(uri: vscode.Uri): ReportsetRef | undefined {
     return this.documents.get(uri.toString())?.reportset;
@@ -165,15 +203,50 @@ export class DesignerEditorProvider
 
   /** Save the live document for `ref`, active or background. Used before a
    * destructive conversion reads the source form. */
-  public async saveDocumentFor(ref: ReportsetRef): Promise<boolean> {
+  public async saveDocumentFor(
+    ref: ReportsetRef,
+    force = false,
+    trigger = "conversion",
+    reopen = true
+  ): Promise<boolean> {
     const document = this.documentFor(ref);
     if (!document) {
       return true;
     }
+    if (!(await this.confirmUnknownProperties(document))) {
+      return false;
+    }
     this.assertValid(document);
+    const startedAt = Date.now();
     this.lastSaveAt.set(document.uri.toString(), Date.now());
-    await document.save();
+    let result: Awaited<ReturnType<DesignerDocument["save"]>>;
+    try {
+      result = await document.save(force);
+    } catch (err) {
+      this.logger?.warn("save.failed", () => ({
+        reportset: document.reportset.id,
+        form: document.reportset.form,
+        trigger,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+      throw err;
+    }
     this.lastSaveAt.set(document.uri.toString(), Date.now());
+    this.logger?.info("save", () => ({
+      reportset: document.reportset.id,
+      form: document.reportset.form,
+      trigger,
+      force,
+      ms: Date.now() - startedAt,
+    }));
+    DesignerPanel.onReportsetChanged?.(result.ref);
+    // A legacy save promotes to the canonical file: reopen the new resource
+    // and close the tab bound to the legacy file (same rule as saveCustomDocument).
+    // A background Build All save passes reopen = false: the build re-scans the
+    // canonical file, and reopening would dismiss its pending target QuickPick.
+    if (reopen && reportsetPath(result.ref).toString() !== document.uri.toString()) {
+      await this.reopen(document, result.ref);
+    }
     return true;
   }
 
@@ -188,7 +261,7 @@ export class DesignerEditorProvider
       : await loadReportset(ref);
     const document = new DesignerDocument(uri, ref, loaded, realIo);
     if (openContext.backupId) {
-      // The backup carries unsaved edits: keep the dirty marker honest.
+      // The backup carries unsaved edits: keep the dirty marker accurate.
       document.markRestored();
     }
     document.onDidChangeCustomDocument((event) => this.changeEmitter.fire(event));
@@ -208,7 +281,10 @@ export class DesignerEditorProvider
   ): Promise<void> {
     panel.webview.options = {
       enableScripts: true,
-      localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, "webview", "dist")],
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.extensionUri, "webview", "dist"),
+        vscode.Uri.joinPath(this.extensionUri, "runtime", "dist"),
+      ],
     };
     const view = DesignerPanel.attach(panel, document, this.extensionUri);
     document.attach(view);
@@ -237,12 +313,33 @@ export class DesignerEditorProvider
     document: DesignerDocument,
     _token: vscode.CancellationToken
   ): Promise<void> {
+    if (!(await this.confirmUnknownProperties(document))) {
+      return;
+    }
     this.assertValid(document);
     // Suppress the watcher before the write: the file event may arrive before
     // `document.save()` returns.
+    const startedAt = Date.now();
     this.lastSaveAt.set(document.uri.toString(), Date.now());
-    const result = await document.save();
+    let result: Awaited<ReturnType<DesignerDocument["save"]>>;
+    try {
+      result = await document.save();
+    } catch (err) {
+      this.logger?.warn("save.failed", () => ({
+        reportset: document.reportset.id,
+        form: document.reportset.form,
+        trigger: "save",
+        error: err instanceof Error ? err.message : String(err),
+      }));
+      throw err;
+    }
     this.lastSaveAt.set(document.uri.toString(), Date.now());
+    this.logger?.info("save", () => ({
+      reportset: document.reportset.id,
+      form: document.reportset.form,
+      trigger: "save",
+      ms: Date.now() - startedAt,
+    }));
     DesignerPanel.onReportsetChanged?.(result.ref);
     if (reportsetPath(result.ref).toString() !== document.uri.toString()) {
       // A legacy save promoted the canonical form: reopen the new resource and
@@ -256,29 +353,77 @@ export class DesignerEditorProvider
     destination: vscode.Uri,
     _token: vscode.CancellationToken
   ): Promise<void> {
+    if (!(await this.confirmUnknownProperties(document))) {
+      return;
+    }
     this.assertValid(document);
     const lower = destination.path.toLowerCase();
-    if (lower.endsWith(".rpts")) {
-      await vscode.workspace.fs.writeFile(
-        destination,
-        Buffer.from(realIo.canonical(document.ir), "utf8")
-      );
-      await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), document.ir);
-      return;
+    const name = destination.path.split("/").pop() ?? "report";
+    const startedAt = Date.now();
+    try {
+      if (lower.endsWith(".rpts")) {
+        await writeUriAtomic(
+          destination,
+          Buffer.from(realIo.canonical(document.ir), "utf8")
+        );
+        await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), document.ir);
+      } else if (lower.endsWith(".rptz")) {
+        const bytes = await packReportsetToBytes(
+          document.reportset,
+          document.ir,
+          document.assets,
+          document.sampleData,
+          realIo.canonical(document.ir)
+        );
+        await writeUriAtomic(destination, bytes);
+        await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), document.ir);
+      } else {
+        throw new Error(tHost("editorSaveAsUnsupported"));
+      }
+    } catch (err) {
+      this.logger?.warn("save.failed", () => ({
+        reportset: document.reportset.id,
+        form: document.reportset.form,
+        trigger: "save-as",
+        file: name,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+      throw err;
     }
-    if (lower.endsWith(".rptz")) {
-      const bytes = await packReportsetToBytes(
-        document.reportset,
-        document.ir,
-        document.assets,
-        document.sampleData,
-        realIo.canonical(document.ir)
-      );
-      await vscode.workspace.fs.writeFile(destination, bytes);
-      await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), document.ir);
-      return;
+    this.logger?.info("save", () => ({
+      reportset: document.reportset.id,
+      form: lower.endsWith(".rptz") ? "sealed" : "file",
+      trigger: "save-as",
+      file: name,
+      ms: Date.now() - startedAt,
+    }));
+  }
+
+  /**
+   * D020 / WP40: a document loaded with unknown properties is saved only after
+   * an explicit confirmation. The core writer drops them (the canonical v2
+   * shape), so silence here would be data loss; the acceptance is per document
+   * and the next reload re-checks the file.
+   */
+  private async confirmUnknownProperties(
+    document: DesignerDocument
+  ): Promise<boolean> {
+    if (document.unknownProperties.length === 0) {
+      return true;
     }
-    throw new Error(tHost("editorSaveAsUnsupported"));
+    const detail = document.unknownProperties.slice(0, 8).join("\n");
+    const choice = await vscode.window.showWarningMessage(
+      tHost("editorUnknownProperties", {
+        count: document.unknownProperties.length,
+      }),
+      { modal: true, detail },
+      tHost("actionSaveAnyway")
+    );
+    if (choice !== tHost("actionSaveAnyway")) {
+      return false;
+    }
+    document.acknowledgeUnknownProperties();
+    return true;
   }
 
   private assertValid(document: DesignerDocument): void {
@@ -293,8 +438,9 @@ export class DesignerEditorProvider
         return `${finding.code}: ${finding.message}${path}`;
       })
       .join("\n");
-    void vscode.window.showErrorMessage(
-      tHost("editorValidationFailed", { count: report.errors.length }),
+    void showError(
+      "editorValidationFailed",
+      { count: report.errors.length },
       { modal: true, detail }
     );
     throw new Error(tHost("editorValidationThrown"));
@@ -405,7 +551,8 @@ export class DesignerEditorProvider
     }
     this.reconciling.add(key);
     try {
-      if (!document.dirty) {
+      const first = reconcileAction(document.dirty);
+      if (first === "reload") {
         await document.reload();
         return;
       }
@@ -416,7 +563,11 @@ export class DesignerEditorProvider
         tHost("actionRevert"),
         tHost("actionKeepMyChanges")
       );
-      if (choice !== tHost("actionRevert")) {
+      const action = reconcileAction(
+        true,
+        choice === tHost("actionRevert") ? "revert" : "keep"
+      );
+      if (action !== "reload") {
         return;
       }
       const view = [...(this.views.get(document) ?? [])][0];

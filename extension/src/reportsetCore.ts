@@ -14,6 +14,14 @@
 import { createHash } from "node:crypto";
 import { ProjectIR, walkNodes } from "./ir";
 import {
+  ImageFormat,
+  assetFileName,
+  assetHash,
+  isPdfSafeFormat,
+  sha256Hex,
+  validateAsset,
+} from "./assets";
+import {
   CoreFinding,
   canonicalIrText,
   embedImages,
@@ -98,7 +106,85 @@ export function sha256OfBytes(bytes: Uint8Array): string {
 }
 
 function joinPath(root: string, relative: string): string {
-  return `${normalizePath(root)}/${relative}`;
+  const base = normalizePath(root);
+  if (base === "/") {
+    return `/${relative}`;
+  }
+  if (/^[A-Za-z]:\/$/.test(base)) {
+    return `${base}${relative}`;
+  }
+  return `${base}/${relative}`;
+}
+
+// ── atomic writes (PR11: no partial write, no data loss) ─────────────────────
+// Every reportset file is written beside its target and renamed into place.
+// The temp name is hidden, unique per process, and never a reportset extension
+// (`.<name>.tmp-<pid>-<n>`), so a leftover after a hard kill is inert: the
+// scanner ignores it and no loader ever reads it.
+
+/** The stage of an atomic write that failed. */
+export type ReportsetWriteStage = "write" | "rename";
+
+/** A typed write failure: the target path, the temp path and the stage. */
+export class ReportsetWriteError extends Error {
+  constructor(
+    public readonly stage: ReportsetWriteStage,
+    public readonly path: string,
+    public readonly tempPath: string | undefined,
+    cause: unknown
+  ) {
+    super(
+      `cannot ${stage === "write" ? "write" : "replace"} ${path}` +
+        `${tempPath ? ` (temp ${tempPath})` : ""}: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}`
+    );
+    this.name = "ReportsetWriteError";
+    this.cause = cause;
+  }
+}
+
+let tempSequence = 0;
+
+/** The hidden sibling temp path of one atomic write (unique per process). */
+export function tempPathFor(path: string): string {
+  tempSequence += 1;
+  return `${parentPath(path)}/.${basename(path)}.tmp-${process.pid}-${tempSequence}`;
+}
+
+/**
+ * Writes `bytes` to `path` atomically: create the parent, write a hidden temp
+ * sibling, then rename it over the target. A failed write or rename removes
+ * the temp and throws [`ReportsetWriteError`]; the previous file is untouched.
+ */
+export async function writeFileAtomic(
+  fs: ReportsetFs,
+  path: string,
+  bytes: Uint8Array
+): Promise<void> {
+  try {
+    await fs.mkdir(parentPath(path));
+  } catch (err) {
+    throw new ReportsetWriteError("write", path, undefined, err);
+  }
+  const temp = tempPathFor(path);
+  try {
+    await fs.writeFile(temp, bytes);
+  } catch (err) {
+    await fs.delete(temp, { recursive: false }).then(
+      () => undefined,
+      () => undefined
+    );
+    throw new ReportsetWriteError("write", path, temp, err);
+  }
+  try {
+    await fs.rename(temp, path);
+  } catch (err) {
+    await fs.delete(temp, { recursive: false }).then(
+      () => undefined,
+      () => undefined
+    );
+    throw new ReportsetWriteError("rename", path, temp, err);
+  }
 }
 
 function base64(bytes: Uint8Array): string {
@@ -251,8 +337,7 @@ export async function loadReportsetCore(
 }
 
 async function writeText(fs: ReportsetFs, path: string, text: string): Promise<void> {
-  await fs.mkdir(parentPath(path));
-  await fs.writeFile(path, Buffer.from(text, "utf8"));
+  await writeFileAtomic(fs, path, Buffer.from(text, "utf8"));
 }
 
 async function writeSealed(
@@ -260,21 +345,10 @@ async function writeSealed(
   target: string,
   bytes: Uint8Array
 ): Promise<void> {
-  // Atomic-ish: write beside the target, then rename over it. No temp file is
-  // left visible on failure (rptz §9 editing loop).
-  const parent = parentPath(target);
-  const temp = `${parent}/.${basename(target)}.tmp-${Date.now()}`;
-  await fs.mkdir(parent);
-  try {
-    await fs.writeFile(temp, bytes);
-    await fs.rename(temp, target);
-  } catch (err) {
-    await fs.delete(temp, { recursive: false }).then(
-      () => undefined,
-      () => undefined
-    );
-    throw err;
-  }
+  // Atomic: write beside the target, then rename over it (rptz §9 editing
+  // loop). A failure removes the temp and leaves the previous `.rptz` intact;
+  // a hard kill can leave the hidden temp, which no loader or scanner reads.
+  await writeFileAtomic(fs, target, bytes);
 }
 
 async function writeCompanions(
@@ -285,8 +359,7 @@ async function writeCompanions(
 ): Promise<void> {
   for (const [path, encoded] of Object.entries(assets)) {
     const file = joinPath(root, path);
-    await fs.mkdir(parentPath(file));
-    await fs.writeFile(file, Buffer.from(encoded, "base64"));
+    await writeFileAtomic(fs, file, Buffer.from(encoded, "base64"));
   }
   if (sampleData !== undefined) {
     await writeText(fs, joinPath(root, SAMPLE_DATA_FILENAME), sampleDataText(sampleData));
@@ -300,7 +373,8 @@ export async function writeLossLedgerCore(
   ir: ProjectIR
 ): Promise<void> {
   await fs.mkdir(dirPath);
-  await fs.writeFile(
+  await writeFileAtomic(
+    fs,
     joinPath(dirPath, LOSS_LEDGER_FILENAME),
     Buffer.from(lossLedgerMarkdown(ir, sha256OfBase64), "utf8")
   );
@@ -463,32 +537,73 @@ export async function unpackReportsetCore(
 
   if (companions.length === 0) {
     const target = joinPath(targetRoot, `${ref.id}.rpts`);
-    if (await exists(fs, target)) {
-      if (!overwrite) {
-        throw new Error(`${target} already exists`);
-      }
-      await fs.delete(target, { recursive: false });
+    if ((await exists(fs, target)) && !overwrite) {
+      throw new Error(`${target} already exists`);
     }
+    // Atomic replace: no delete-then-write window; a failure leaves the
+    // previous file untouched.
     await writeText(fs, target, manifestText);
     return { id: ref.id, form: "file", rootPath: targetRoot, manifestPath: target };
   }
 
   const folder = joinPath(targetRoot, `${ref.id}.rpts`);
-  if (await exists(fs, folder)) {
-    if (!overwrite) {
-      throw new Error(`${folder} already exists`);
+  const present = await exists(fs, folder);
+  if (present && !overwrite) {
+    throw new Error(`${folder} already exists`);
+  }
+  // Build the complete reportset in a hidden staging folder, then swap it in
+  // (old folder → backup, staging → target). A failure restores the backup;
+  // a hard kill can leave the backup, which holds the previous reportset.
+  const staging = joinPath(
+    targetRoot,
+    `.${ref.id}.rpts.unpack-${process.pid}-${(tempSequence += 1)}`
+  );
+  const backup = joinPath(
+    targetRoot,
+    `.${ref.id}.rpts.backup-${process.pid}-${(tempSequence += 1)}`
+  );
+  let movedOld = false;
+  try {
+    await fs.mkdir(staging);
+    const manifest = joinPath(staging, `${ref.id}.rpts`);
+    await writeText(fs, manifest, manifestText);
+    for (const entry of companions) {
+      const file = joinPath(staging, entry.name);
+      await writeFileAtomic(fs, file, Buffer.from(entry.dataBase64, "base64"));
     }
-    await fs.delete(folder, { recursive: true });
+    if (present) {
+      await fs.rename(folder, backup);
+      movedOld = true;
+    }
+    await fs.rename(staging, folder);
+  } catch (err) {
+    await fs.delete(staging, { recursive: true }).then(
+      () => undefined,
+      () => undefined
+    );
+    if (movedOld) {
+      try {
+        if (!(await exists(fs, folder))) {
+          await fs.rename(backup, folder);
+        }
+      } catch {
+        // The backup stays on disk; the error below is the loud failure.
+      }
+    }
+    throw err;
   }
-  await fs.mkdir(folder);
-  const manifest = joinPath(folder, `${ref.id}.rpts`);
-  await fs.writeFile(manifest, Buffer.from(manifestText, "utf8"));
-  for (const entry of companions) {
-    const file = joinPath(folder, entry.name);
-    await fs.mkdir(parentPath(file));
-    await fs.writeFile(file, Buffer.from(entry.dataBase64, "base64"));
+  if (movedOld) {
+    await fs.delete(backup, { recursive: true }).then(
+      () => undefined,
+      () => undefined
+    );
   }
-  return { id: ref.id, form: "container", rootPath: folder, manifestPath: manifest };
+  return {
+    id: ref.id,
+    form: "container",
+    rootPath: folder,
+    manifestPath: joinPath(folder, `${ref.id}.rpts`),
+  };
 }
 
 /**
@@ -656,6 +771,84 @@ export async function normalizeToEmbeddedCore(
   };
 }
 
+/** One asset added to a reportset (D020 / WP33). */
+export interface AddedAsset {
+  /** The reportset-relative POSIX path (`assets/logo-1a2b3c4d.png`). */
+  path: string;
+  /** The updated asset map (path → base64). */
+  assets: Record<string, string>;
+  /** `false` when an identical payload already existed (dedupe by hash). */
+  created: boolean;
+  format: ImageFormat;
+  pdfSafe: boolean;
+}
+
+/**
+ * Adds an image to a reportset (D020 / WP33): validates the bytes, dedupes by
+ * content hash and writes the file for the container form. The file/legacy
+ * forms carry no external companions — the caller promotes first (explicit
+ * prompt); the sealed form keeps the bytes in memory and repacks on save.
+ */
+export async function addAssetToReportsetCore(
+  fs: ReportsetFs,
+  ref: PathReportsetRef,
+  assets: Record<string, string>,
+  bytes: Uint8Array,
+  originalName: string
+): Promise<AddedAsset> {
+  const sniffed = validateAsset(originalName, bytes);
+  const hash = sha256Hex(bytes);
+  for (const [path, encoded] of Object.entries(assets)) {
+    if (assetHash(encoded) === hash) {
+      return {
+        path,
+        assets,
+        created: false,
+        format: sniffed.format,
+        pdfSafe: isPdfSafeFormat(sniffed.format),
+      };
+    }
+  }
+  if (ref.form === "file" || ref.form === "legacy") {
+    throw new Error(
+      `the file form carries no external assets; promote "${ref.id}" to the container form first`
+    );
+  }
+  const path = assetFileName(originalName, bytes);
+  if (ref.form === "container") {
+    await writeFileAtomic(fs, joinPath(ref.rootPath, path), bytes);
+  }
+  return {
+    path,
+    assets: { ...assets, [path]: base64(bytes) },
+    created: true,
+    format: sniffed.format,
+    pdfSafe: isPdfSafeFormat(sniffed.format),
+  };
+}
+
+/**
+ * Removes one asset from a reportset (D020 / WP33): the map entry and, for the
+ * container form, the file. The caller owns the confirmation and the
+ * referenced-by warning; a still-referenced source becomes `asset.missing`
+ * (a typed problem), never a silent dangling path.
+ */
+export async function removeAssetFromReportsetCore(
+  fs: ReportsetFs,
+  ref: PathReportsetRef,
+  assets: Record<string, string>,
+  path: string
+): Promise<Record<string, string>> {
+  const next = { ...assets };
+  delete next[path];
+  if (ref.form === "container") {
+    await fs.delete(joinPath(ref.rootPath, path), { recursive: false }).catch(
+      () => undefined
+    );
+  }
+  return next;
+}
+
 const IGNORE_DIRS = new Set([
   "node_modules",
   "target",
@@ -691,7 +884,11 @@ export async function scanReportsetPathsCore(
     for (const entry of entries) {
       const path = `${normalized}/${entry.name}`;
       if (entry.directory) {
-        if (IGNORE_DIRS.has(entry.name)) {
+        // Hidden directories are atomic-write staging/backup leftovers
+        // (`.orders.rpts.promote-…`, `.orders.rpts.backup-…`), never a
+        // reportset root: a leftover after a crash must not appear as a
+        // phantom reportset.
+        if (IGNORE_DIRS.has(entry.name) || entry.name.startsWith(".")) {
           continue;
         }
         await walk(path);

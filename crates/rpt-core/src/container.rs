@@ -238,7 +238,7 @@ impl std::error::Error for ContainerError {}
 /// `containerVersion` (the importer `probe` contract, rptz §7).
 pub fn probe(bytes: &[u8]) -> bool {
     bytes.len() >= 6
-        && &bytes[..4] == MAGIC
+        && bytes[..4] == MAGIC
         && u16::from_le_bytes([bytes[4], bytes[5]]) == CONTAINER_VERSION
 }
 
@@ -332,7 +332,7 @@ pub fn encode_with_trailer(entries: &[Entry], trailer: bool) -> Result<Vec<u8>, 
 /// size and sha256 match the table, and the trailer (when present) must match
 /// the file prefix.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Entry>, ContainerError> {
-    if bytes.len() < 4 || &bytes[..4] != MAGIC {
+    if bytes.len() < 4 || bytes[..4] != MAGIC {
         return Err(ContainerError::BadMagic);
     }
     if bytes.len() < 12 {
@@ -642,16 +642,16 @@ fn validate_order(records: &[Record]) -> Result<(), ContainerError> {
                 }
             }
             NameKind::Asset => {
-                if let Some(previous) = last_asset {
-                    if previous.as_bytes() >= record.name.as_bytes() {
-                        return Err(ContainerError::BadEntryOrder {
-                            name: record.name.clone(),
-                            reason: format!(
-                                "assets must be sorted bytewise by UTF-8 name; \
-                                 {previous:?} precedes it"
-                            ),
-                        });
-                    }
+                if let Some(previous) = last_asset
+                    && previous.as_bytes() >= record.name.as_bytes()
+                {
+                    return Err(ContainerError::BadEntryOrder {
+                        name: record.name.clone(),
+                        reason: format!(
+                            "assets must be sorted bytewise by UTF-8 name; \
+                             {previous:?} precedes it"
+                        ),
+                    });
                 }
                 last_asset = Some(&record.name);
             }

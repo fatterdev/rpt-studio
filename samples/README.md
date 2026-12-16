@@ -62,3 +62,23 @@ smoke path end to end - probe, DetailBand  repeat with alias-prefixed
 `ExpressionBindings`/`DataBindings`, hundredths-of-inch page setup, `XRPageInfo`
 page numbers, group fields reported, style resolution (ARGB colors, fonts),
 dropped-object notes. No customer data, no vendor-internal names.
+
+## periods/
+
+Committed neutral fixture for PR5 (`report.rpts` + `sample-data.json`,
+hand-written, generic field names): a positioned report whose repeat carries
+month and quarter period groups and a field with first-match conditional style
+rules. It drives `crates/rpt-runtime-core/tests/periods_styles.rs` (HTML and PDF
+parity) and the designer mirror `extension/scripts/test-periodsStyles.cjs`. No
+customer data, no vendor-internal names.
+
+## models/
+
+Committed neutral fixtures for the neutral data model (D019,
+`docs/formats/data-model.md`): `orders.schema.json` (JSON Schema subset with
+`$ref`/`allOf`/date/nullable), `orders.sample.json` (inference, merged rows,
+empty array), `order.xsd` (typed XSD: sequence, attributes, occurrence,
+simpleType), `order.xml` (attributes, text, repeated siblings), `orders.csv`
+(RFC 4180 quoting, inferred columns) and `orders.dataset.json` (the neutral
+dataset descriptor). They drive `cargo test -p rpt-model-core` and
+`extension/scripts/test-modelImport.cjs`.

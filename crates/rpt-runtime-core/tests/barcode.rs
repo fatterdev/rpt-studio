@@ -4,7 +4,7 @@
 // rect drawing — the bars ship in the same WP as the kind.
 use rpt_core::*;
 use rpt_runtime_core::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn base_ir(layout: Layout) -> ProjectIr {
     let mut ir = ProjectIr {
@@ -66,12 +66,14 @@ fn base_ir(layout: Layout) -> ProjectIr {
                 Mm::from_f64(90.0).unwrap(),
                 Mm::from_f64(40.0).unwrap(),
             ));
-        ir.document.children = Some(vec![Node::barcode("codeBar", BarcodeSymbology::Code128)
-            .unwrap()
-            .framed(frame)]);
+        ir.document.children = Some(vec![
+            Node::barcode("codeBar", BarcodeSymbology::Code128)
+                .unwrap()
+                .framed(frame),
+        ]);
     } else {
         ir.document.children = Some(vec![
-            Node::barcode("codeBar", BarcodeSymbology::Code128).unwrap()
+            Node::barcode("codeBar", BarcodeSymbology::Code128).unwrap(),
         ]);
     }
     ir
@@ -175,9 +177,11 @@ fn code128_c_encodes_digit_pairs() {
 fn code128_rejects_out_of_charset_and_empty() {
     let err = barcode_modules(BarcodeSymbology::Code128, "café").expect_err("rejects é");
     assert!(err.contains("ASCII 32-126"), "{err}");
-    assert!(barcode_modules(BarcodeSymbology::Code128, "")
-        .err()
-        .is_some());
+    assert!(
+        barcode_modules(BarcodeSymbology::Code128, "")
+            .err()
+            .is_some()
+    );
 }
 
 #[test]
@@ -211,7 +215,7 @@ fn ean13_builds_the_95_module_symbol_and_validates_the_check_digit() {
     assert_eq!(&b[10..17], "0100111"); // G0
     assert_eq!(&b[45..50], "01010"); // center
     assert_eq!(&b[92..], "101"); // right guard
-                                 // 12 digits: the check digit is computed, never guessed.
+    // 12 digits: the check digit is computed, never guessed.
     let m12 = barcode_modules(BarcodeSymbology::Ean13, "400638133393").expect("encodes");
     assert_eq!(bits(&m12), b);
     // A wrong check digit is a producer lie, not a silent fix.
@@ -256,43 +260,53 @@ fn flow_html_renders_the_natural_svg() {
 }
 
 #[test]
-fn flow_html_warns_and_renders_empty_on_a_non_text_value() {
+fn flow_html_fails_on_a_non_text_value() {
     let mut ir = base_ir(Layout::Flow);
     bound(&mut ir, "code");
     let out = html(&ir, json!({ "code": true }));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::BarcodeFailed
-            && w.node_id == "codeBar"
-            && w.message.contains("non-text")));
-    assert!(out
-        .html
-        .contains("<span class=\"rs-barcode\" data-node-id=\"codeBar\""));
+    assert!(!out.ok);
+    assert!(out.html.is_empty(), "no partial HTML");
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::BARCODE_FAILED
+                && w.node_id == "codeBar"
+                && w.message.contains("non-text"))
+    );
 }
 
 #[test]
-fn flow_html_warns_on_an_encoder_rejection_and_on_missing_data() {
+fn flow_html_fails_on_an_encoder_rejection_and_on_missing_data() {
     let mut ir = base_ir(Layout::Flow);
     // The symbology is Code 128; an out-of-charset value is an encoder
-    // rejection (honest warning), never a guessed symbol.
+    // rejection (structured error), never a guessed symbol.
     bound(&mut ir, "code");
     let out = html(&ir, json!({ "code": "café" }));
-    assert!(out.warnings.iter().any(
-        |w| w.code == WarningCode::BarcodeFailed && w.message.contains("could not be encoded")
-    ));
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::BARCODE_FAILED
+                && w.message.contains("could not be encoded"))
+    );
     let out = html(&ir, json!({}));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::BarcodeFailed && w.message.contains("no value there")));
-    // A fresh unbound node: the honest "no bindings entry" warning.
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::BARCODE_FAILED
+                && w.message.contains("no value there"))
+    );
+    // A fresh unbound node: the structured "no binding" error.
     let ir = base_ir(Layout::Flow);
     let out = html(&ir, json!({}));
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::BarcodeFailed && w.message.contains("no bindings entry")));
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::BARCODE_FAILED
+                && w.message.contains("no binding"))
+    );
 }
 
 #[test]

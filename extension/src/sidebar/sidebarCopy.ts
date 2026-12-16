@@ -293,6 +293,51 @@ export const SIDEBAR_COPY = {
     en: "Bundle Runtime (deployable client HTML)",
     it: "Crea bundle runtime (HTML client distribuibile)",
   },
+  actionVerifyRuntimeBundle: {
+    en: "Verify Runtime Bundle",
+    it: "Verifica il bundle runtime",
+  },
+  actionBuildAll: {
+    en: "Build All Reportsets",
+    it: "Compila tutti i reportset",
+  },
+
+  // ── Data model explorer (D019 / DM3) ────────────────────────────────────
+  emptyDataModel: {
+    en: "No data model yet. Import a JSON Schema, JSON sample, XSD/XML, CSV or dataset descriptor.",
+    it: "Nessun modello dati. Importa un JSON Schema, un esempio JSON, un XSD/XML, un CSV o un descrittore di dataset.",
+  },
+  dataModelBadge: {
+    en: "Data model sources",
+    it: "Origini del modello dati",
+  },
+  modelSourceTooltip: {
+    en: "**{id}** ({kind})\n\n{description}\n\nThe model is declarative: it describes the shape and never runs a query.",
+    it: "**{id}** ({kind})\n\n{description}\n\nIl modello è dichiarativo: descrive la forma e non esegue mai una query.",
+  },
+  modelSourceInertTooltip: {
+    en: "**{id}** ({kind})\n\nDeclarative model (inert: never executed).",
+    it: "**{id}** ({kind})\n\nModello dichiarativo (inerte: mai eseguito).",
+  },
+  modelKindObject: { en: "object", it: "oggetto" },
+  modelKindArray: { en: "array", it: "elenco" },
+  modelKindString: { en: "string", it: "testo" },
+  modelKindNumber: { en: "number", it: "numero" },
+  modelKindDate: { en: "date", it: "data" },
+  modelKindBoolean: { en: "boolean", it: "booleano" },
+  modelKindMixed: { en: "mixed", it: "misto" },
+  modelNullable: { en: "optional", it: "facoltativo" },
+  modelInsertField: { en: "Insert field", it: "Inserisci campo" },
+  modelInsertCollection: { en: "Insert repeat", it: "Inserisci ripetizione" },
+  modelBindField: {
+    en: "Bind to selected block",
+    it: "Associa al blocco selezionato",
+  },
+  modelGenerateSample: {
+    en: "Generate sample data",
+    it: "Genera dati di esempio",
+  },
+  modelEditModel: { en: "Edit data model", it: "Modifica modello dati" },
 } satisfies Catalog;
 
 export type SidebarKey = keyof typeof SIDEBAR_COPY;

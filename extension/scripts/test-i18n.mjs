@@ -96,8 +96,7 @@ losses.setLossesLocale("it");
 check("losses: Italian status filter", losses.t("statusOpen") === "Da controllare");
 
 const copy = await load("src/userCopy.ts", "userCopy");
-copy.setUserCopyLocale("it-IT");
-check("user copy: Italian form name", copy.formName("container").includes("cartella"));
+copy.setUserCopyLocale("it-IT");check("user copy: Italian form name", copy.formName("container").includes("cartella"));
 check(
   "user copy: Italian package copy uses the relative path",
   copy.packageDoneText("C:\\workspace\\orders\\orders.rptz", 12, "C:\\workspace").includes(
@@ -110,6 +109,33 @@ check(
 );
 copy.setUserCopyLocale("en-US");
 check("user copy: English fallback", copy.actionOpenFile() === "Open file");
+
+// ── host, sidebar and recovery catalogs (PR10 completeness) ─────────────────
+const hostCopy = await load("src/hostCopy.ts", "hostCopy");
+const sidebarCopy = await load("src/sidebar/sidebarCopy.ts", "sidebarCopy");
+const errorActions = await load("src/errorActions.ts", "errorActions");
+for (const [name, catalog] of [
+  ["host", hostCopy.HOST_COPY],
+  ["sidebar", sidebarCopy.SIDEBAR_COPY],
+  ["recovery", errorActions.RECOVERY_LABELS],
+]) {
+  check(`${name}: catalog exists`, !!catalog);
+  if (catalog) {
+    const gaps = i18n.catalogGaps(catalog);
+    check(`${name}: zero missing en/it keys`, gaps.length === 0, gaps.slice(0, 8).join(", "));
+  }
+}
+check(
+  "recovery labels: every action has a label",
+  Object.values(errorActions.ERROR_RECOVERY)
+    .flat()
+    .every((action) => typeof errorActions.RECOVERY_LABELS[action]?.en === "string")
+);
+check(
+  "diagnostics copy: both languages",
+  typeof hostCopy.HOST_COPY.diagnosticsCopied?.en === "string" &&
+    typeof hostCopy.HOST_COPY.diagnosticsCopied?.it === "string"
+);
 
 // ── shared craft tokens ─────────────────────────────────────────────────────
 const tokens = fs.readFileSync(

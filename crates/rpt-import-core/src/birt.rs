@@ -31,21 +31,24 @@
 
 use std::collections::HashMap;
 
-use rpt_core::v2::{ChartKind, ChartSeries, Field, GroupDef, Node, PageSetup, Role};
+use rpt_core::v2::{
+    ChartKind, ChartSeries, Field, FieldType as V2FieldType, GroupDef, Node, PageSetup, Role,
+};
 use rpt_core::{
     FieldType, Margins, NodeId, NodeKind, PageSize, PresetSize, SortDir, TotalKind, TotalScope,
     units,
 };
 type X<'a, 'input> = roxmltree::Node<'a, 'input>;
 
+use crate::source::{self, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
-    IdAlloc, band_height_um, band_role_section, content_box_mm, decode_text, frame_um,
-    framed_section, js_string_literal, mm, non_empty, page_size, parse_size_mm, round1,
-    sanitize_alias,
+    IdAlloc, band_height_um, band_role_section, content_box_mm, decode_text, ensure_xml_nesting,
+    frame_um, framed_section, js_string_literal, mm, non_empty, page_size, paper_size_mm,
+    parse_size_mm, round1,
 };
 use crate::v2build;
-use crate::{ImportedProject, LossLedger, out_of_scope};
+use crate::{ImportError, ImportedProject, LossLedger, out_of_scope};
 
 /// BIRT `Total.*` aggregate function → the fixed WP4 kind list (exact
 /// semantics only). `Total.count` (non-null value count), `Total.stdDev`/
@@ -70,15 +73,26 @@ pub struct BirtImportOptions {
 /// Probe: `Ok(())` when the bytes parse as a BIRT design; `Err(reason)` otherwise.
 pub fn probe_birt(bytes: &[u8]) -> Result<(), String> {
     let text = decode_text(bytes)?;
+    ensure_xml_nesting(&text).map_err(|error| error.message)?;
     let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
     check_root(doc.root_element())
 }
 
-pub fn import_birt(bytes: &[u8], options: &BirtImportOptions) -> Result<ImportedProject, String> {
+pub fn import_birt(
+    bytes: &[u8],
+    options: &BirtImportOptions,
+) -> Result<ImportedProject, ImportError> {
     let text = decode_text(bytes)?;
-    let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
+    ensure_xml_nesting(&text)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|err| {
+        ImportError::new(
+            ImportError::INVALID_SOURCE,
+            "source",
+            format!("XML parse error: {err}"),
+        )
+    })?;
     check_root(doc.root_element())?;
-    Ok(import_root(doc.root_element(), &options.source_name))
+    import_root(doc.root_element(), &options.source_name)
 }
 
 fn check_root(root: X<'_, '_>) -> Result<(), String> {
@@ -146,11 +160,6 @@ impl FieldCatalog {
         self.by_path.contains_key(path)
     }
 
-    /// The declared kind of a path (`None` = not declared).
-    fn kind_of(&self, path: &str) -> Option<FieldType> {
-        self.by_path.get(path).copied()
-    }
-
     /// Returns whether the path was newly registered (false = duplicate).
     fn add(
         &mut self,
@@ -175,6 +184,18 @@ impl FieldCatalog {
         ));
         true
     }
+
+    /// Registers a fully built field (source/model projection or parameter
+    /// declaration); the path key decides duplicates.
+    fn push_field(&mut self, field: Field) -> bool {
+        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+            return false;
+        }
+        self.by_path
+            .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+        self.fields.push(field);
+        true
+    }
 }
 
 struct Ctx {
@@ -184,6 +205,8 @@ struct Ctx {
     /// Declarative, inert data contract (rpts-v2 §9): the data-set query text
     /// the design declares, never executed (D006/D010).
     data_sources: v2build::DataSources,
+    /// The declared data sets and their columns (CE2, D019).
+    sources: Sources,
     /// Page content box in µm (frames are relative to it).
     content_w_um: i64,
     content_h_um: i64,
@@ -200,6 +223,9 @@ struct Ctx {
     /// resolves loop-alias-first (docs/FORMAT.md "Evaluation semantics").
     /// Nested regions save and restore the outer prefix.
     field_prefix: Option<String>,
+    /// The data source the loop alias belongs to while the region lowers: the
+    /// column type and the model path resolve against it (CE2).
+    field_source: Option<String>,
     region_stack: Vec<String>,
     html_text_noted: bool,
     highlight_rules_noted: bool,
@@ -209,10 +235,24 @@ struct Ctx {
     /// through `embedded_names`.
     asset_index: HashMap<String, String>,
     embedded_names: HashMap<String, String>,
+    /// Structured failures collected during the walk (D018 / CE4): the import
+    /// aborts after the walk and produces nothing.
+    errors: Vec<ImportError>,
+    /// `true` when the source declares an external style provider (`<theme>`):
+    /// a style reference that misses the local sheet may resolve there.
+    external_styles: bool,
+}
+
+/// Where a band starts inside its parent content box (µm) and the extent it
+/// reports back to the flow cursor.
+struct BandPlacement<'a> {
+    left: i64,
+    base_y: i64,
+    total_out: &'a mut i64,
 }
 
 impl Ctx {
-    fn collect_definitions(&mut self, root: X<'_, '_>) {
+    fn collect_definitions(&mut self, root: X<'_, '_>) -> Result<(), ImportError> {
         if child(root, "data-sources").is_some_and(|ds| {
             ds.children()
                 .any(|c| c.is_element() && c.tag_name().name().ends_with("data-source"))
@@ -234,13 +274,19 @@ impl Ctx {
             );
         }
         if child(root, "libraries").is_some() {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            // A `.rptlibrary` reference names definitions outside the file; the
+            // importer receives one byte buffer and cannot resolve it, so the
+            // import fails loudly instead of producing a partial report.
+            return Err(ImportError::new(
+                "import.external-library",
                 "libraries",
-                "library references dropped",
-            );
+                "library references cannot be resolved from a single file; inline the library or import the flattened report",
+            ));
         }
         if child(root, "theme").is_some() {
+            // A theme supplies named styles the file does not declare: style
+            // references that miss the local sheet may resolve there.
+            self.external_styles = true;
             self.ledger
                 .open("loss.style.templates", "theme", "theme reference dropped");
         }
@@ -249,6 +295,7 @@ impl Ctx {
         self.collect_parameters(root);
         self.collect_datasets(root);
         self.collect_embedded_images(root);
+        Ok(())
     }
 
     // -- images (D014 / WP9, docs/FORMAT.md §Images) -------------------------
@@ -269,7 +316,7 @@ impl Ctx {
     /// `<embedded-images><image name= type= data=>` payloads join `assets[]`
     /// (base64 lives in the XML); the names resolve the `image` report items
     /// through `embedded_names`. A payload that is not an embeddable image
-    /// keeps the honest `Open` row with the hash as the payload.
+    /// keeps the `Open` row with the hash as the payload.
     fn collect_embedded_images(&mut self, root: X<'_, '_>) {
         let Some(images) = child(root, "embedded-images") else {
             return;
@@ -277,7 +324,7 @@ impl Ctx {
         for image in children(images, "image") {
             let name = attr(image, "name").unwrap_or("").trim().to_string();
             let Some(name) = non_empty(&name) else {
-                self.ledger.decode(
+                self.ledger.open(
                     "loss.kind.image",
                     "embedded-images",
                     "embedded image without a name dropped",
@@ -333,7 +380,7 @@ impl Ctx {
     /// An `image` report item → an image leaf (D014 / WP9, docs/FORMAT.md
     /// §Images): the `imageName` property resolves through the embedded-image
     /// registry into `assets[]`; URL/dynamic sources carry no bytes in the
-    /// file — the node is a placement without data (honest empty box, no row).
+    /// file — the node is a placement without data (empty box, no row).
     fn image_nodes(&mut self, el: X<'_, '_>, name: &str, frame: rpt_core::Frame) -> Vec<Node> {
         let source = prop(el, "imageName")
             .map(str::trim)
@@ -361,8 +408,10 @@ impl Ctx {
                 continue;
             }
             if self.styles.contains_key(&name) {
-                self.ledger.decode(
-                    "loss.style.refs",
+                // Duplicate declaration: the deterministic resolution is the
+                // first declaration (typed warning, not a coverage row).
+                self.ledger.diagnostic(
+                    "style.duplicate",
                     name.clone(),
                     format!("style '{name}' is declared more than once; using the first"),
                 );
@@ -396,7 +445,7 @@ impl Ctx {
                     }
                     // WP6 Parametri: the literal `defaultValue` property is the
                     // scalar default (typed by `dataType`); a non-literal
-                    // expression keeps its honest `Open` row. `paramType`
+                    // expression keeps its `Open` row. `paramType`
                     // "multi-value" marks the multi prompt.
                     let multi = prop(p, "paramType")
                         .map(|v| v.trim().eq_ignore_ascii_case("multi-value"))
@@ -459,8 +508,13 @@ impl Ctx {
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
                 .map(str::to_string);
-            self.data_sources
-                .declare(&name, "sql", Some(format!("BIRT data set '{name}'")), query);
+            let index = self.sources.declare(
+                &mut self.data_sources,
+                &name,
+                "sql",
+                Some(format!("BIRT data set '{name}'")),
+                query,
+            );
             if !query_noted {
                 query_noted = true;
                 // Execution stays with the host (D010); the query text itself
@@ -473,25 +527,30 @@ impl Ctx {
                 );
             }
             for structure in structures(ds, "resultSet") {
-                let Some(column) = structure_prop(structure, "columnName") else {
+                let Some(column_name) = structure_prop(structure, "columnName") else {
                     continue;
                 };
-                let column = column.trim().to_string();
-                if column.is_empty() {
+                let column_name = column_name.trim();
+                if column_name.is_empty() {
                     continue;
                 }
+                // BIRT's result-set column may declare an `alias`; the alias is
+                // the row property expressions read (`dataSetRow["X"]`), so it
+                // is the bindable name and the model segment. The column keeps
+                // its declared type under the alias.
+                let alias = structure_prop(structure, "alias")
+                    .map(str::trim)
+                    .filter(|alias| !alias.is_empty());
+                let column = alias.unwrap_or(column_name);
                 let data_type = structure_prop(structure, "dataType").unwrap_or("");
                 let (kind, approx) = birt_data_type(data_type);
                 if approx {
                     missing_types += 1;
                 }
-                if !self.catalog.add(column.clone(), kind, None, None) {
-                    self.ledger.decode(
-                        "loss.format.dup-fields",
-                        column.clone(),
-                        format!("column '{column}' is declared in more than one data set; using the first"),
-                    );
-                }
+                // Columns are namespaced per data set (CE2): the same name in
+                // two data sets stays two declarations.
+                self.sources
+                    .add_column(index, column, v2build::field_type(kind));
             }
         }
         if missing_types > 0 {
@@ -653,13 +712,25 @@ impl Ctx {
             match self.styles.get(name) {
                 Some(named) => style = named.clone(),
                 None => {
-                    if !self.style_missing_noted.iter().any(|n| n == name) {
-                        self.style_missing_noted.push(name.to_string());
-                        self.ledger.decode(
-                            "loss.style.refs",
+                    if self.external_styles {
+                        // The theme may declare the style: a typed warning names
+                        // the unresolved reference (never a coverage row).
+                        if !self.style_missing_noted.iter().any(|n| n == name) {
+                            self.style_missing_noted.push(name.to_string());
+                            self.ledger.diagnostic(
+                                "style.external",
+                                name,
+                                format!(
+                                    "style '{name}' is not declared in the file; the theme reference may supply it"
+                                ),
+                            );
+                        }
+                    } else {
+                        self.errors.push(ImportError::new(
+                            "style.reference-unknown",
                             name,
-                            format!("style '{name}' is not declared; ignored"),
-                        );
+                            format!("style '{name}' is not declared by the report"),
+                        ));
                     }
                 }
             }
@@ -684,7 +755,7 @@ impl Ctx {
         merge(inline.break_before, &mut style.break_before);
         merge(inline.break_after, &mut style.break_after);
         merge(inline.padding, &mut style.padding);
-        if structures(el, "highlightRules").len() > 0 && !self.highlight_rules_noted {
+        if !structures(el, "highlightRules").is_empty() && !self.highlight_rules_noted {
             self.highlight_rules_noted = true;
             self.ledger.open(
                 "loss.style.conditional",
@@ -697,7 +768,7 @@ impl Ctx {
 
     /// The `format` property of a data item (WP6 Formato): a recognized
     /// pattern translates to a closed `FieldFormat`; anything else keeps the
-    /// honest `Open` row and the raw value renders.
+    /// `Open` row and the raw value renders.
     fn data_item_format(&mut self, el: X<'_, '_>, owner: &str) -> Option<rpt_core::FieldFormat> {
         let raw = prop(el, "format")
             .map(|v| v.trim().to_string())
@@ -779,22 +850,23 @@ impl Ctx {
     fn ensure_field(&mut self, name: &str) -> String {
         let path = name.trim().to_string();
         if !self.catalog.contains(&path) {
-            self.ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!("field '{path}' is not declared in any data set; added from its usage"),
-            );
-            self.catalog
-                .add(path.clone(), FieldType::String, None, None);
+            // A reference to an undeclared field: the usage declares it (CE2);
+            // the source column types it when one declares it, else string.
+            let kind = self
+                .sources
+                .unique_kind(&path)
+                .map(|kind| v2build::legacy_field_type(&kind))
+                .unwrap_or(FieldType::String);
+            self.catalog.add(path.clone(), kind, None, None);
         }
         path
     }
 
     /// Bind a data-set column: inside a data region the path carries the loop
     /// alias (`{alias}.{column}`), the FORMAT convention the runtime and the
-    /// sample-data generator resolve row-relative. The declared bare column
-    /// keeps its kind: the qualified path adopts the declared type instead of
-    /// an inference row (WP4 follow-up).
+    /// sample-data generator resolve row-relative. A declared column keeps its
+    /// kind and model path (CE2); a column the data set uses without declaring
+    /// joins the source model (string).
     fn bind_field(&mut self, name: &str) -> String {
         let column = name.trim().to_string();
         let path = match &self.field_prefix {
@@ -802,39 +874,47 @@ impl Ctx {
             None => column.clone(),
         };
         if !self.catalog.contains(&path) {
-            match self.catalog.kind_of(&column) {
-                Some(kind) => {
-                    self.catalog.add(path.clone(), kind, None, None);
+            match self.field_source.clone() {
+                Some(source_id) => {
+                    let kind = match self.sources.kind_of_source(&source_id, &column) {
+                        Some(kind) => kind,
+                        None => {
+                            if let Some(index) = self.sources.index_of(&source_id) {
+                                self.sources.add_column(index, &column, V2FieldType::String);
+                            }
+                            V2FieldType::String
+                        }
+                    };
+                    let alias = self.field_prefix.clone().unwrap_or_default();
+                    self.catalog
+                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
                 }
                 None => {
-                    self.ledger.decode(
-                        "loss.param.inference",
-                        path.clone(),
-                        format!(
-                            "field '{path}' is not declared in any data set; added from its usage"
-                        ),
-                    );
-                    self.catalog
-                        .add(path.clone(), FieldType::String, None, None);
+                    let kind = self
+                        .sources
+                        .unique_kind(&column)
+                        .map(|kind| v2build::legacy_field_type(&kind))
+                        .unwrap_or(FieldType::String);
+                    self.catalog.add(path.clone(), kind, None, None);
                 }
             }
         }
         path
     }
 
+    /// A parameter used without a declaration (CE2): the usage declares it as
+    /// a real catalog entry with its prompt, so the host prompts for it.
     fn ensure_param(&mut self, name: &str) -> String {
-        let path = format!("?{}", name.trim());
+        let name = name.trim();
+        let path = format!("?{name}");
         if !self.catalog.contains(&path) {
-            self.ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!(
-                    "parameter '{}' is not declared; added from its usage",
-                    name.trim()
-                ),
-            );
-            self.catalog
-                .add(path.clone(), FieldType::String, None, None);
+            self.catalog.push_field(source::parameter_field(
+                name,
+                V2FieldType::String,
+                None,
+                None,
+                None,
+            ));
         }
         path
     }
@@ -842,11 +922,11 @@ impl Ctx {
     fn map_expression(&mut self, raw: &str, owner: &str, refs: &mut Vec<String>) -> Expr {
         let expr = raw.trim();
         if expr.is_empty() {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
                 owner,
-                format!("empty expression dropped by object '{owner}'"),
-            );
+                format!("empty expression on object '{owner}'"),
+            ));
             return Expr::Dropped;
         }
         if let Some(literal) = js_string_literal(expr) {
@@ -872,7 +952,6 @@ impl Ctx {
         let (outcome, host_refs) = {
             let mut host = BirtExprHost {
                 ctx: self,
-                owner: owner.to_string(),
                 refs: Vec::new(),
             };
             let lowered = crate::expr::parser::lower_expression(expr, JS_DIALECT, &mut host);
@@ -884,7 +963,7 @@ impl Ctx {
         match outcome {
             Ok(Some(script)) => {
                 *refs = host_refs;
-                return Expr::Script(script);
+                Expr::Script(script)
             }
             Ok(None) => {
                 self.birt_expr_failure(
@@ -893,11 +972,11 @@ impl Ctx {
                     "the lowered script does not compile on the Rhai engine",
                     &scanned,
                 );
-                return Expr::Dropped;
+                Expr::Dropped
             }
             Err(failure) => {
                 self.birt_expr_failure(owner, raw, &failure.reason_message(), &scanned);
-                return Expr::Dropped;
+                Expr::Dropped
             }
         }
     }
@@ -1199,20 +1278,24 @@ impl Ctx {
                     return self.chart_item(el, name, Self::item_frame(el, cursor));
                 }
                 let _ = Self::item_frame(el, cursor);
-                self.ledger.open(
-                    "loss.kind.chart",
+                // D018 / CE4: an extension outside the supported set is an
+                // unknown construct, not a chart capability gap - a mutated or
+                // hand-edited `extensionName` fails the import loudly instead
+                // of landing in the ledger as a chart row.
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or("extended-item"),
-                    format!("object '{name}' (extended item '{kind}') dropped"),
-                );
+                    format!("object '{name}' (extended item '{kind}') is not supported"),
+                ));
                 Vec::new()
             }
             other => {
                 let _ = Self::item_frame(el, cursor);
-                self.ledger.decode(
-                    "loss.decode.fallback",
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or(other),
                     format!("object '{name}' (unsupported item '{other}') dropped"),
-                );
+                ));
                 Vec::new()
             }
         }
@@ -1226,10 +1309,14 @@ impl Ctx {
     /// the value series (one plain `row["Y"]` definition with an aggregate
     /// function in the closed finalizable list), or `ChartWithoutAxes` → pie
     /// (the series' `Grouping/GroupKey` is the category, its `Series` data
-    /// definition the value). The corpus's shell (no xmlRepresentation at
-    /// all) has nothing to lower without inventing a definition: the honest
-    /// `Open` row keeps the name. Anything the model shows outside the
-    /// closed shape keeps its `Open` row with the payload.
+    /// definition the value). A chart item with **no model at all** (the
+    /// corpus carries one) lowers to the explicit empty chart (`chart:
+    /// {empty: true}`, D018 / CE6): the runtime draws the bare axes and warns
+    /// `chart.empty`, and a typed `decode.chart-empty` diagnostic names the
+    /// source gap - never a coverage row. A model that does not parse is a
+    /// malformed source and fails the import with a typed `ImportError`.
+    /// Anything the model shows outside the closed shape keeps its `Open` row
+    /// with the payload.
     fn chart_item(&mut self, el: X<'_, '_>, name: &str, frame: rpt_core::Frame) -> Vec<Node> {
         let owner = non_empty(name).unwrap_or("extended-item").to_string();
         let model_raw = prop(el, "xmlRepresentation")
@@ -1237,19 +1324,20 @@ impl Ctx {
             .filter(|t| !t.is_empty())
             .map(str::to_string);
         let Some(model_raw) = model_raw else {
-            self.ledger
-                .open(
-                    "loss.kind.chart",
-                    owner.clone(),
-                    format!(
-                        "chart '{owner}' carries no chart model (no xmlRepresentation); nothing renders without inventing one"
-                    ),
-                )
-                .with_payload("no xmlRepresentation");
-            return Vec::new();
+            self.ledger.diagnostic(
+                "decode.chart-empty",
+                owner.clone(),
+                format!(
+                    "chart '{owner}' carries no chart model (no xmlRepresentation); lowered as an explicit empty chart"
+                ),
+            );
+            let id = self.ids.alloc(name);
+            let mut node = v2build::node(id, NodeKind::Chart).with_frame(frame);
+            node.chart = Some(v2build::chart_empty());
+            return vec![node];
         };
         // The model is an XML document inside the CDATA (it may open with an
-        // XML declaration — strip it before parsing).
+        // XML declaration - strip it before parsing).
         let model_xml = match model_raw.find("?>") {
             Some(idx) => model_raw[idx + 2..].trim_start(),
             None => model_raw.as_str(),
@@ -1257,13 +1345,11 @@ impl Ctx {
         let doc = match roxmltree::Document::parse(model_xml) {
             Ok(doc) => doc,
             Err(err) => {
-                self.ledger
-                    .open(
-                        "loss.kind.chart",
-                        owner.clone(),
-                        format!("chart '{owner}' chart model does not parse ({err})"),
-                    )
-                    .with_payload(model_raw.clone());
+                self.errors.push(ImportError::new(
+                    "decode.chart-model",
+                    owner.clone(),
+                    format!("chart '{owner}' chart model does not parse: {err}"),
+                ));
                 return Vec::new();
             }
         };
@@ -1281,13 +1367,6 @@ impl Ctx {
         }
         fn first<'a, 'input>(n: X<'a, 'input>, tag: &str) -> Option<X<'a, 'input>> {
             kids(n, tag).into_iter().next()
-        }
-        fn deep_first<'a, 'input>(n: X<'a, 'input>, path: &[&'static str]) -> Option<String> {
-            let mut cursor = n;
-            for tag in path {
-                cursor = first(cursor, tag)?;
-            }
-            Some(cursor.text().map(str::trim).unwrap_or_default().to_string())
         }
         let kind = match root.tag_name().name() {
             "ChartWithAxes" => {
@@ -1440,23 +1519,31 @@ impl Ctx {
         let top = units::mm_to_um(Self::size_mm(t, "y"));
         let delta = top - *cursor;
         let mut total = 0_i64;
-        let nodes = self.table_at(t, name, &label, left, delta, &mut total, &shells);
+        let nodes = self.table_at(
+            t,
+            name,
+            &label,
+            BandPlacement {
+                left,
+                base_y: delta,
+                total_out: &mut total,
+            },
+            &shells,
+        );
         *cursor = top + total;
         self.pop_bindings();
         self.pop_region();
         nodes
     }
 
-    /// Table core: `left`/`base_y` place the emitted nodes relative to the
-    /// parent content box; `total_out` receives the table extent.
+    /// Table core: the placement anchors the emitted nodes inside the parent
+    /// content box and receives the table extent.
     fn table_at(
         &mut self,
         t: X<'_, '_>,
         name: &str,
         label: &str,
-        left: i64,
-        base_y: i64,
-        total_out: &mut i64,
+        place: BandPlacement<'_>,
         group_shells: &[(String, Option<String>, SortDir)],
     ) -> Vec<Node> {
         // Column widths / row heights in µm.
@@ -1500,13 +1587,16 @@ impl Ctx {
         // the bindings. A nested region replaces the prefix while it lowers
         // and restores it after. Header/footer rows stay outside the scope:
         // they hoist to static sections that render once.
-        let outer_prefix = self.field_prefix.replace(self.region_scope(t).1);
+        let (outer_source_id, outer_alias) = self.region_scope(t);
+        let outer_prefix = self.field_prefix.replace(outer_alias);
+        let outer_source = self.field_source.replace(outer_source_id);
         let (static_detail, dynamic, static_h, dyn_h, first_dyn) =
             self.detail_rows(t, &col_x, &col_mm);
         self.field_prefix = outer_prefix;
+        self.field_source = outer_source;
         let footer = self.map_rows(child(t, "footer"), &col_x, &col_mm);
 
-        *total_out = header_h + static_h + dyn_h + footer_h;
+        *place.total_out = header_h + static_h + dyn_h + footer_h;
 
         if dynamic.is_empty() {
             if header.is_empty() && static_detail.is_empty() && footer.is_empty() {
@@ -1522,7 +1612,7 @@ impl Ctx {
             return vec![framed_section(
                 self.ids.alloc(non_empty(name).unwrap_or("table")),
                 nodes,
-                frame_um(left, base_y, total_w, height),
+                frame_um(place.left, place.base_y, total_w, height),
             )];
         }
         let mut out = Vec::new();
@@ -1533,7 +1623,7 @@ impl Ctx {
             out.push(framed_section(
                 self.ids.alloc(&format!("{label}-header")),
                 header,
-                frame_um(left, base_y, total_w, height),
+                frame_um(place.left, place.base_y, total_w, height),
             ));
         }
         if !static_detail.is_empty() {
@@ -1541,7 +1631,7 @@ impl Ctx {
             out.push(framed_section(
                 self.ids.alloc(&format!("{label}-static")),
                 static_detail,
-                frame_um(left, base_y + header_h, total_w, height),
+                frame_um(place.left, place.base_y + header_h, total_w, height),
             ));
         }
         let groups = self.build_group_defs(t, label, group_shells, &col_x, &col_mm, true);
@@ -1551,8 +1641,8 @@ impl Ctx {
             dynamic,
             t,
             frame_um(
-                left,
-                base_y + header_h + static_h + first_dyn,
+                place.left,
+                place.base_y + header_h + static_h + first_dyn,
                 total_w,
                 dyn_h,
             ),
@@ -1565,7 +1655,12 @@ impl Ctx {
             out.push(framed_section(
                 self.ids.alloc(&format!("{label}-footer")),
                 footer,
-                frame_um(left, base_y + header_h + static_h + dyn_h, total_w, height),
+                frame_um(
+                    place.left,
+                    place.base_y + header_h + static_h + dyn_h,
+                    total_w,
+                    height,
+                ),
             ));
         }
         out
@@ -1581,7 +1676,18 @@ impl Ctx {
         let delta = top - *cursor;
         let width = units::mm_to_um(Self::size_mm(l, "width"));
         let mut total = 0_i64;
-        let nodes = self.list_at(l, name, &label, left, delta, width, &mut total, &shells);
+        let nodes = self.list_at(
+            l,
+            name,
+            &label,
+            BandPlacement {
+                left,
+                base_y: delta,
+                total_out: &mut total,
+            },
+            width,
+            &shells,
+        );
         *cursor = top + total;
         self.pop_bindings();
         self.pop_region();
@@ -1596,10 +1702,8 @@ impl Ctx {
         l: X<'_, '_>,
         name: &str,
         label: &str,
-        left: i64,
-        base_y: i64,
+        place: BandPlacement<'_>,
         width: i64,
-        total_out: &mut i64,
         group_shells: &[(String, Option<String>, SortDir)],
     ) -> Vec<Node> {
         let mut header_refs = Vec::new();
@@ -1610,13 +1714,16 @@ impl Ctx {
         // The detail block binds under the loop alias (WP4 follow-up): the
         // repeat built below carries the same alias — `sanitize_alias` of the
         // region scope. Header/footer blocks stay outside the scope.
-        let outer_prefix = self.field_prefix.replace(self.region_scope(l).1);
+        let (outer_source_id, outer_alias) = self.region_scope(l);
+        let outer_prefix = self.field_prefix.replace(outer_alias);
+        let outer_source = self.field_source.replace(outer_source_id);
         let mut detail_refs = Vec::new();
         let mut detail_cursor = 0_i64;
         let detail = child(l, "detail")
             .map(|b| self.report_items(b, &mut detail_refs, &mut detail_cursor))
             .unwrap_or_default();
         self.field_prefix = outer_prefix;
+        self.field_source = outer_source;
         let mut footer_refs = Vec::new();
         let mut footer_cursor = 0_i64;
         let footer = child(l, "footer")
@@ -1632,7 +1739,7 @@ impl Ctx {
         let header_h = block_extent(&header);
         let detail_h = block_extent(&detail);
         let footer_h = block_extent(&footer);
-        *total_out = header_h + detail_h + footer_h;
+        *place.total_out = header_h + detail_h + footer_h;
 
         if detail_refs.is_empty() {
             if header.is_empty() && detail.is_empty() && footer.is_empty() {
@@ -1648,7 +1755,7 @@ impl Ctx {
             return vec![framed_section(
                 self.ids.alloc(non_empty(name).unwrap_or("list")),
                 nodes,
-                frame_um(left, base_y, width, height),
+                frame_um(place.left, place.base_y, width, height),
             )];
         }
         let mut out = Vec::new();
@@ -1657,7 +1764,7 @@ impl Ctx {
             out.push(framed_section(
                 self.ids.alloc(&format!("{label}-header")),
                 header,
-                frame_um(left, base_y, width, height),
+                frame_um(place.left, place.base_y, width, height),
             ));
         }
         let groups = self.build_group_defs(l, label, group_shells, &[], &[], false);
@@ -1666,7 +1773,7 @@ impl Ctx {
             label,
             detail,
             l,
-            frame_um(left, base_y + header_h, width, detail_h),
+            frame_um(place.left, place.base_y + header_h, width, detail_h),
             groups,
         ));
         if !footer.is_empty() {
@@ -1674,7 +1781,12 @@ impl Ctx {
             out.push(framed_section(
                 self.ids.alloc(&format!("{label}-footer")),
                 footer,
-                frame_um(left, base_y + header_h + detail_h, width, height),
+                frame_um(
+                    place.left,
+                    place.base_y + header_h + detail_h,
+                    width,
+                    height,
+                ),
             ));
         }
         out
@@ -1735,7 +1847,7 @@ impl Ctx {
                     w: units::mm_to_um(col_mm.get(j).copied().unwrap_or(0.0)),
                     h: row_h[i],
                 };
-                for item in cell.children().filter(|c| c.is_element() && is_item(&c)) {
+                for item in cell.children().filter(|c| c.is_element() && is_item(c)) {
                     nodes.extend(self.cell_item(item, &box_, &mut cell_refs, &mut cell_cursor));
                 }
                 let _ = cell_refs;
@@ -1889,19 +2001,21 @@ impl Ctx {
                     // the cell context (prop-driven geometry, local origin).
                     return self.chart_item(el, name, frame);
                 }
-                self.ledger.open(
-                    "loss.kind.chart",
+                // D018 / CE4: unknown extension, typed failure (see the body
+                // walk above).
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or("extended-item"),
-                    format!("object '{name}' (extended item '{kind}') dropped"),
-                );
+                    format!("object '{name}' (extended item '{kind}') is not supported"),
+                ));
                 Vec::new()
             }
             other => {
-                self.ledger.decode(
-                    "loss.decode.fallback",
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(name).unwrap_or(other),
                     format!("object '{name}' (unsupported item '{other}') dropped"),
-                );
+                ));
                 Vec::new()
             }
         }
@@ -1917,16 +2031,53 @@ impl Ctx {
 
     /// The (collection, alias) pair a data region binds, without ledger rows:
     /// the container's `dataSet` property, else the `data` placeholder.
-    /// [`Self::repeat_node`] derives the same pair and adds the honest row
+    /// [`Self::repeat_node`] derives the same pair and adds the row
     /// where the repeat is actually built; the detail-scope pass needs the
     /// alias before the region lowers (WP4 follow-up).
-    fn region_scope(&self, container: X<'_, '_>) -> (String, String) {
-        let collection = match prop(container, "dataSet").filter(|v| !v.trim().is_empty()) {
-            Some(ds) => ds.to_string(),
-            None => "data".to_string(),
+    /// The (source id, alias) pair a data region binds (CE2, D019): the
+    /// container's `dataSet` property (declared on demand), else the first
+    /// declared data set, else a source declared from the region's own
+    /// columns. Never a placeholder.
+    fn region_scope(&mut self, container: X<'_, '_>) -> (String, String) {
+        let index = match prop(container, "dataSet").filter(|v| !v.trim().is_empty()) {
+            Some(ds) => match self.sources.index_of(ds.trim()) {
+                Some(index) => index,
+                None => self.sources.declare(
+                    &mut self.data_sources,
+                    ds.trim(),
+                    "dataset",
+                    Some(format!(
+                        "BIRT data set '{}' referenced by a region",
+                        ds.trim()
+                    )),
+                    None,
+                ),
+            },
+            None => match self.sources.first_index() {
+                Some(index) => index,
+                None => self.sources.declare(
+                    &mut self.data_sources,
+                    "region-rows",
+                    "dataset",
+                    Some("rows of a data region".to_string()),
+                    None,
+                ),
+            },
         };
-        let alias = sanitize_alias(&collection);
-        (collection, alias)
+        (
+            self.sources.id(index).to_string(),
+            self.sources.alias(index).to_string(),
+        )
+    }
+
+    /// Projects the declared sources into the IR (CE2, D019): one model per
+    /// source and the bindable `fields[]` entries with `sourceId`/`modelPath`.
+    fn finish_sources(&mut self) {
+        self.sources.finish(&mut self.data_sources);
+        for field in self.sources.fields() {
+            self.catalog.push_field(field);
+        }
+        self.sources.stamp_model_paths(&mut self.catalog.fields);
     }
 
     fn repeat_node(
@@ -1945,20 +2096,7 @@ impl Ctx {
             // entry.
         }
         let (collection, alias) = self.region_scope(container);
-        if prop(container, "dataSet")
-            .filter(|v| !v.trim().is_empty())
-            .is_none()
-        {
-            self.ledger
-                .decode(
-                    "loss.data.inference",
-                    label,
-                    format!(
-                        "data region '{label}' has no dataSet; bound to placeholder collection 'data'"
-                    ),
-                )
-                .with_payload("data");
-        }
+        let _ = label;
         let id = self.ids.alloc(non_empty(name).unwrap_or(label));
         let node = v2build::node(id, NodeKind::Repeat)
             .with_children(children)
@@ -1986,7 +2124,7 @@ impl Ctx {
                     w: units::mm_to_um(col_mm.get(j).copied().unwrap_or(0.0)),
                     h: row_h,
                 };
-                for item in cell.children().filter(|c| c.is_element() && is_item(&c)) {
+                for item in cell.children().filter(|c| c.is_element() && is_item(c)) {
                     out.extend(self.cell_item(item, &box_, &mut cell_refs, &mut cell_cursor));
                 }
             }
@@ -2026,7 +2164,7 @@ impl Ctx {
                     w: units::mm_to_um(col_mm.get(j).copied().unwrap_or(0.0)),
                     h: row_h,
                 };
-                for item in cell.children().filter(|c| c.is_element() && is_item(&c)) {
+                for item in cell.children().filter(|c| c.is_element() && is_item(c)) {
                     row_nodes.extend(self.cell_item(item, &box_, &mut cell_refs, &mut cell_cursor));
                 }
                 row_refs.extend(cell_refs);
@@ -2103,7 +2241,7 @@ impl Ctx {
 
     /// Build the IR groups of one data region (WP8): the group `<header>` /
     /// `<footer>` rows map with the column geometry into the bands; group
-    /// bands on a list (no columns) keep an honest row.
+    /// bands on a list (no columns) keep an row.
     fn build_group_defs(
         &mut self,
         container: X<'_, '_>,
@@ -2132,10 +2270,13 @@ impl Ctx {
                 // Group bands render inside the repeat with the boundary row
                 // active: their `dataSetRow`/`row` refs bind the same loop
                 // alias as the detail content (WP4 follow-up).
-                let outer_prefix = self.field_prefix.replace(self.region_scope(container).1);
+                let (outer_source_id, outer_alias) = self.region_scope(container);
+                let outer_prefix = self.field_prefix.replace(outer_alias);
+                let outer_source = self.field_source.replace(outer_source_id);
                 let header = self.map_rows(child(*group, "header"), col_x, col_mm);
                 let footer = self.map_rows(child(*group, "footer"), col_x, col_mm);
                 self.field_prefix = outer_prefix;
+                self.field_source = outer_source;
                 (header, footer)
             } else {
                 (Vec::new(), Vec::new())
@@ -2177,6 +2318,14 @@ impl Ctx {
                     ),
                 ))
             };
+            // D018 / CE3: BIRT group pagination properties.
+            let repeat_header = prop(*group, "repeatHeader")
+                .map(|value| value.trim() != "false")
+                .unwrap_or(true);
+            let start_new_page = matches!(
+                prop(*group, "pageBreakBefore").map(str::trim),
+                Some("always" | "before" | "true")
+            );
             out.push(GroupDef {
                 id: crate::totals::sanitize_total_id(&format!(
                     "{}-{}",
@@ -2184,9 +2333,16 @@ impl Ctx {
                     crate::totals::sanitize_total_id(&shell.0)
                 )),
                 key_path: key_path.clone(),
+                period: None,
                 sort_dir: shell.2.clone(),
                 // BIRT re-prints a spanning group's header by default.
-                repeat_header: true,
+                repeat_header,
+                keep_together: None,
+                visible_groups_per_page: None,
+                start_new_page: Some(start_new_page),
+                union: None,
+                min_height_to_start_new_page: None,
+                reset_page_number: None,
                 header,
                 footer,
             });
@@ -2227,12 +2383,13 @@ impl Ctx {
     }
 }
 
-fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
+fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, ImportError> {
     let mut ctx = Ctx {
         ledger: LossLedger::new(),
         catalog: FieldCatalog::default(),
         totals: TotalRegistry::new(),
         data_sources: v2build::DataSources::default(),
+        sources: Sources::default(),
         content_w_um: 0,
         content_h_um: 0,
         ids: IdAlloc::default(),
@@ -2241,15 +2398,18 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         style_missing_noted: Vec::new(),
         binding_scopes: Vec::new(),
         field_prefix: None,
+        field_source: None,
         region_stack: Vec::new(),
         html_text_noted: false,
         highlight_rules_noted: false,
         nested_region_noted: false,
         asset_index: HashMap::new(),
         embedded_names: HashMap::new(),
+        errors: Vec::new(),
+        external_styles: false,
     };
 
-    ctx.collect_definitions(root);
+    ctx.collect_definitions(root)?;
 
     let (header_band, footer_band) = {
         let setup = child(root, "page-setup");
@@ -2274,7 +2434,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         )
     };
 
-    let page_setup = page_setup(root, &mut ctx.ledger);
+    let page_setup = page_setup(root, &mut ctx.ledger)?;
     let (content_w_mm, content_h_mm) = content_box_mm(&page_setup);
     ctx.content_w_um = units::mm_to_um(content_w_mm);
     ctx.content_h_um = units::mm_to_um(content_h_mm);
@@ -2283,18 +2443,23 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     // Page bands are stamped on every page by the paginator (role sections);
     // body items keep their absolute positions as stack shifts.
     ctx.page_band(header_band, Running::Header, &mut out);
-    if let Some(body) = child(root, "body") {
+    let Some(body) = child(root, "body") else {
+        return Err(ImportError::new(
+            "import.no-body",
+            "report",
+            "no <body> found; the source is not a printable report",
+        ));
+    };
+    {
         let mut refs = Vec::new();
         let mut cursor = 0_i64;
         out.extend(ctx.report_items(body, &mut refs, &mut cursor));
-    } else {
-        ctx.ledger.decode(
-            "loss.decode.no-body",
-            "report",
-            "no <body> found; nothing mapped to the document body",
-        );
     }
     ctx.page_band(footer_band, Running::Footer, &mut out);
+
+    // CE2 (D019): the declared data sets project into the IR after the region
+    // walk — usage-added columns included.
+    ctx.finish_sources();
 
     let mut document = v2build::node(NodeId::new("root").expect("literal id"), NodeKind::Section)
         .with_frame(frame_um(0, 0, ctx.content_w_um, 0));
@@ -2319,59 +2484,61 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     };
 
     let Ctx {
-        mut ledger,
+        ledger,
         catalog,
         totals,
         data_sources,
+        errors,
         ..
     } = ctx;
 
-    if document.children.is_none() {
-        ledger.decode(
-            "loss.meta.empty-body",
-            "document",
-            "no body content was mapped; check the page-band roles or the dropped-object notes",
-        );
+    if let Some(first) = errors.into_iter().next() {
+        return Err(first);
     }
 
-    let ir = v2build::project(
+    if document.children.is_none() {
+        return Err(ImportError::new(
+            "import.empty-body",
+            "document",
+            "the report body mapped no content; the source carries no printable body",
+        ));
+    }
+
+    let ir = v2build::project(v2build::ProjectParts {
         meta,
         page_setup,
-        catalog.fields,
+        fields: catalog.fields,
         document,
-        totals.finish(),
-        data_sources.into_vec(),
-        Vec::new(),
-    );
+        totals: totals.finish(),
+        data_sources: data_sources.into_vec(),
+        variables: Vec::new(),
+        decisions: Vec::new(),
+    });
     v2build::finish(ir, ledger, source_name)
 }
 
-fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageSetup {
+fn page_setup<'a, 'input>(
+    root: X<'a, 'input>,
+    ledger: &mut LossLedger,
+) -> Result<PageSetup, ImportError> {
     let (mut w, mut h) = (215.9_f64, 279.4_f64);
     let (mut top, mut right, mut bottom, mut left) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let Some(master) = child(root, "page-setup").and_then(|p| child(p, "simple-master-page"))
     else {
-        ledger.decode(
-            "loss.decode.fallback",
+        // `<page-setup>` is optional in BIRT: the documented importer default
+        // is Letter (typed warning, not a coverage row).
+        ledger.diagnostic(
+            "decode.page-default",
             "page-setup",
             "no page setup found; letter (BIRT default) assumed",
         );
-        return default_page_setup();
+        return Ok(default_page_setup());
     };
     let page_type = prop(master, "type")
         .map(str::trim)
         .unwrap_or("")
         .to_string();
     match page_type.as_str() {
-        "letter" => {}
-        "legal" => {
-            w = 215.9;
-            h = 355.6;
-        }
-        "a4" => {
-            w = 210.0;
-            h = 297.0;
-        }
         "" | "custom" => {
             let width = prop(master, "width").and_then(parse_size_mm);
             let height = prop(master, "height").and_then(parse_size_mm);
@@ -2381,8 +2548,8 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
                     h = hv;
                 }
                 _ => {
-                    ledger.decode(
-                        "loss.decode.fallback",
+                    ledger.diagnostic(
+                        "decode.page-default",
                         "simple-master-page",
                         "master page has neither a page type nor a custom size; letter assumed",
                     );
@@ -2390,11 +2557,15 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
             }
         }
         other => {
-            ledger.decode(
-                "loss.decode.fallback",
-                "simple-master-page",
-                format!("page type '{other}' unsupported; letter assumed"),
-            );
+            let Some((wv, hv)) = paper_size_mm(other) else {
+                return Err(ImportError::new(
+                    "decode.value-unsupported",
+                    "simple-master-page",
+                    format!("page type '{other}' is not a supported paper size"),
+                ));
+            };
+            w = wv;
+            h = hv;
         }
     }
     if let Some(margins) = prop_el(master, "margins") {
@@ -2405,21 +2576,20 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
             ("left", &mut left),
         ] {
             if let Some(v) = prop(margins, name) {
-                *slot = parse_size_mm(v).unwrap_or_else(|| {
-                    ledger.decode(
-                        "loss.decode.fallback",
+                *slot = parse_size_mm(v).ok_or_else(|| {
+                    ImportError::new(
+                        "decode.value-unparseable",
                         format!("margins.{name}"),
-                        format!("margins/{name} '{v}' unparseable; 0 used"),
-                    );
-                    0.0
-                });
+                        format!("margins/{name} '{v}' unparseable"),
+                    )
+                })?;
             }
         }
     }
     let columns: Option<u32> = prop(master, "columns")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|c| *c > 1);
-    PageSetup {
+    Ok(PageSetup {
         size: page_size(w, h),
         margins: Margins {
             top: mm(top),
@@ -2432,7 +2602,7 @@ fn page_setup<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageS
         show_page_numbers: None,
         columns,
         grid: None,
-    }
+    })
 }
 
 fn default_page_setup() -> PageSetup {
@@ -2688,7 +2858,6 @@ const JS_DIALECT: crate::expr::parser::Dialect = crate::expr::parser::Dialect {
 /// and `Total.fn(...)` registers the WP4 aggregate.
 struct BirtExprHost<'a> {
     ctx: &'a mut Ctx,
-    owner: String,
     refs: Vec<String>,
 }
 
@@ -2774,7 +2943,7 @@ impl crate::expr::Host for BirtExprHost<'_> {
 }
 
 /// A BIRT literal default typed by the declared `FieldType`; non-literals
-/// return `None` (the caller keeps the honest `Open` row).
+/// return `None` (the caller keeps the `Open` row).
 fn birt_default_literal(raw: &str, kind: FieldType) -> Option<serde_json::Value> {
     match kind {
         FieldType::Number => raw.parse::<f64>().ok().map(|v| {
@@ -2806,7 +2975,7 @@ fn birt_row_key(expr: &str) -> Option<String> {
 /// FORMAT.md §Chart): the category reads one plain `row["X"]` definition and
 /// every value series one plain `row["Y"]` definition with an aggregate
 /// function in the closed finalizable kind list — anything else keeps the
-/// honest `Open` row with the payload.
+/// `Open` row with the payload.
 fn birt_chart_leaf(
     ctx: &mut Ctx,
     owner: &str,
@@ -2838,8 +3007,7 @@ fn birt_chart_leaf(
             .collect();
         category = series_defs.first().and_then(|sd| {
             sd.descendants()
-                .filter(|d| d.is_element() && d.tag_name().name() == "Definition")
-                .next()
+                .find(|d| d.is_element() && d.tag_name().name() == "Definition")
                 .map(text_of)
         });
     } else {
@@ -2848,8 +3016,7 @@ fn birt_chart_leaf(
         let axes: Vec<X<'_, '_>> = kids(root, "Axis");
         category = axes.first().and_then(|axis| {
             axis.descendants()
-                .filter(|d| d.is_element() && d.tag_name().name() == "Definition")
-                .next()
+                .find(|d| d.is_element() && d.tag_name().name() == "Definition")
                 .map(text_of)
         });
         series_defs = axes
@@ -2883,8 +3050,7 @@ fn birt_chart_leaf(
     for def in &series_defs {
         let Some(data_definition) = def
             .descendants()
-            .filter(|d| d.is_element() && d.tag_name().name() == "DataDefinition")
-            .next()
+            .find(|d| d.is_element() && d.tag_name().name() == "DataDefinition")
         else {
             return open(
                 format!(
@@ -2895,14 +3061,12 @@ fn birt_chart_leaf(
         };
         let value_raw = data_definition
             .children()
-            .filter(|c| c.is_element() && c.tag_name().name() == "Definition")
-            .next()
+            .find(|c| c.is_element() && c.tag_name().name() == "Definition")
             .map(text_of)
             .unwrap_or_default();
         let agg_raw = data_definition
             .children()
-            .filter(|c| c.is_element() && c.tag_name().name() == "AggregateFunction")
-            .next()
+            .find(|c| c.is_element() && c.tag_name().name() == "AggregateFunction")
             .map(text_of);
         let Some(path) = bracket_ref(value_raw.trim(), "row[")
             .or_else(|| bracket_ref(value_raw.trim(), "dataSetRow["))

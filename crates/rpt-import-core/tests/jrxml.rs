@@ -142,27 +142,27 @@ fn imports_end_to_end() {
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Qty" && f.kind == FieldType::Number)
+            .any(|f| f.path == "orderlines.Qty" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Price" && f.kind == FieldType::Number)
+            .any(|f| f.path == "orderlines.Price" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "OrderedOn" && f.kind == FieldType::Date)
+            .any(|f| f.path == "orderlines.OrderedOn" && f.kind == FieldType::Date)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Flag" && f.kind == FieldType::Boolean)
+            .any(|f| f.path == "orderlines.Flag" && f.kind == FieldType::Boolean)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Blob" && f.kind == FieldType::String)
+            .any(|f| f.path == "orderlines.Blob" && f.kind == FieldType::String)
     );
     assert!(
         ir.fields
@@ -219,7 +219,7 @@ fn imports_end_to_end() {
     assert_eq!(children[0].kind, NodeKind::Section); // title
     // WP9 (docs/FORMAT.md §Images): the Logo `<image>` lowers to an image
     // node; the pinned source references a classpath expression, so it is a
-    // placement without data (honest empty box, no row).
+    // placement without data (empty box, no row).
     assert_eq!(children[0].children.as_ref().unwrap().len(), 2);
     assert_eq!(
         children[0].children.as_ref().unwrap()[1].kind,
@@ -269,7 +269,7 @@ fn imports_end_to_end() {
     let display = common::total_displays(ir, &ir.totals[0].id)[0].id.as_str();
     assert!(common::node_by_id(ir, display).unwrap().data.is_none());
 
-    // Loss ledger honesty.
+    // Loss ledger.
     let connections = losses_of(&out, "loss.data.connections");
     assert!(
         connections.iter().any(|e| e
@@ -279,15 +279,16 @@ fn imports_end_to_end() {
             .contains("queryString execution stays with the host")),
         "{connections:?}"
     );
-    let builtins = losses_of(&out, "loss.param.builtin");
-    assert!(
-        builtins.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("built-in parameters (REPORT_CONNECTION)")),
-        "{builtins:?}"
-    );
+    // CE2: the framework-injected parameter is a first-class declaration (the
+    // prompt is the parameter name), not a skipped construct.
+    assert!(losses_of(&out, "loss.param.builtin").is_empty());
+    let builtin = ir
+        .fields
+        .iter()
+        .find(|f| f.path == "?REPORT_CONNECTION")
+        .expect("built-in parameter declared");
+    assert_eq!(builtin.prompt.as_deref(), Some("REPORT_CONNECTION"));
+    assert_eq!(builtin.kind, FieldType::String);
     // WP4: the sample's only variable (TotalQty, calculation=Sum over $F{Qty})
     // lowers into totals[], so the declarations note retires.
     let variables = losses_of(&out, "loss.formula.variables");
@@ -306,15 +307,14 @@ fn imports_end_to_end() {
             .contains("'$F{Qty} * $F{Price}' dropped")),
         "{compound:?}"
     );
-    let inference = losses_of(&out, "loss.data.inference");
-    assert!(
-        inference.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("repeat collection 'OrderLines' inferred from the queryString")),
-        "{inference:?}"
-    );
+    // CE2: the repeat binds the declared main-dataset source — no inference
+    // row; the source carries the model built from the declared fields.
+    assert!(losses_of(&out, "loss.data.inference").is_empty());
+    let source = &ir.data_sources[0];
+    assert_eq!(source.id, "OrderLines");
+    let model = source.model.as_ref().expect("main dataset model");
+    assert_eq!(model.root.name, "OrderLines");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
     // The TotalQty summary lowers into totals[] (D014 / WP4): no summary row.
     let summaries = losses_of(&out, "loss.total.summary");
     assert!(summaries.is_empty(), "{summaries:?}");
@@ -335,12 +335,14 @@ fn imports_end_to_end() {
 
 #[test]
 fn page_setup_units_and_fallbacks() {
-    let out = import(&wrap("<detail><band/></detail>"));
+    let out = import(&wrap(
+        r#"<detail><band><staticText><text>Body</text></staticText></band></detail>"#,
+    ));
     common::validate(&out.ir);
     assert_eq!(out.ir.page_setup.size, PageSize::Preset(PresetSize::Letter));
 
     let custom = import(
-        r#"<jasperReport name="C" pageWidth="500" pageHeight="700" topMargin="20" leftMargin="72"/>"#,
+        r#"<jasperReport name="C" pageWidth="500" pageHeight="700" topMargin="20" leftMargin="72"><detail><band><staticText><text>Body</text></staticText></band></detail></jasperReport>"#,
     );
     let ps = &custom.ir.page_setup;
     match &ps.size {
@@ -354,36 +356,38 @@ fn page_setup_units_and_fallbacks() {
     assert_eq!(ps.margins.left.as_f64(), 25.4);
     assert_eq!(ps.margins.right.as_f64(), 0.0);
 
-    let missing = import("<jasperReport><detail><band/></detail></jasperReport>");
-    let missing_fallback = losses_of(&missing, "loss.decode.fallback");
-    assert!(
-        missing_fallback.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("pageWidth attribute missing")),
-        "{missing_fallback:?}"
+    // The DTD declares A4 defaults: absent attributes are a typed warning.
+    let missing = import(
+        "<jasperReport><detail><band><staticText><text>Body</text></staticText></band></detail></jasperReport>",
     );
     assert!(
-        missing_fallback.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("pageHeight attribute missing")),
-        "{missing_fallback:?}"
+        missing
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "decode.page-default"
+                && d.message.contains("pageWidth attribute missing")),
+        "{:?}",
+        missing.diagnostics
+    );
+    assert!(
+        missing
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "decode.page-default"
+                && d.message.contains("pageHeight attribute missing")),
+        "{:?}",
+        missing.diagnostics
     );
     assert_eq!(missing.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
 
-    let bad = import(r#"<jasperReport pageWidth="wide" pageHeight="700"/>"#);
-    let bad_fallback = losses_of(&bad, "loss.decode.fallback");
-    assert!(
-        bad_fallback.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("pageWidth 'wide' unparseable")),
-        "{bad_fallback:?}"
-    );
+    // A present but unparseable attribute is malformed: the import fails.
+    let bad = import_jrxml(
+        r#"<jasperReport pageWidth="wide" pageHeight="700"/>"#.as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unparseable width fails the import");
+    assert_eq!(bad.code, "decode.value-unparseable");
+    assert_eq!(bad.source_ref, "pageWidth");
 }
 
 #[test]
@@ -425,7 +429,7 @@ fn multi_column_maps_to_columns_and_new_page_flags_are_reported() {
 }
 
 #[test]
-fn expressions_map_honestly() {
+fn expressions_lower_to_scripts() {
     let xml = wrap(&format!(
         r#"{fields}
         <detail>
@@ -541,7 +545,7 @@ fn expressions_map_honestly() {
         .ir
         .fields
         .iter()
-        .find(|f| f.path == "data.Price")
+        .find(|f| f.path == "test.Price")
         .expect("Price field");
     assert_eq!(
         price
@@ -559,13 +563,13 @@ fn expressions_map_honestly() {
     let script = guard.as_ref().expect("the guard lowers to Rhai");
     assert_eq!(script.lang, "rhai");
     assert_eq!(
-        script.source, "!(field(\"data.Flag\"))",
+        script.source, "!(field(\"test.Flag\"))",
         "{:?}",
         script.source
     );
     // WP5: the compound's usages join fields[] from usage (Ghost, ?Extra);
-    // the placeholder collection's alias heads the detail-bound field.
-    assert!(out.ir.fields.iter().any(|f| f.path == "data.Ghost"));
+    // the main dataset's alias heads the detail-bound field.
+    assert!(out.ir.fields.iter().any(|f| f.path == "test.Ghost"));
     assert!(out.ir.fields.iter().any(|f| f.path == "?Extra"));
 }
 
@@ -579,7 +583,6 @@ fn field_copy_variables_bind_to_their_field() {
         <detail><band height="20">
             <textField><textFieldExpression>$F{{Name}}</textFieldExpression></textField>
             <textField><textFieldExpression>"N: " + $V{{Copy}}</textFieldExpression></textField>
-            <textField><textFieldExpression>$V{{Missing}}</textFieldExpression></textField>
         </band></detail>"#,
         fields = fields_catalog()
     ));
@@ -597,7 +600,7 @@ fn field_copy_variables_bind_to_their_field() {
     assert_eq!(
         common::data_paths(&out.ir)
             .iter()
-            .filter(|path| **path == "data.Name")
+            .filter(|path| **path == "test.Name")
             .count(),
         1
     );
@@ -605,15 +608,99 @@ fn field_copy_variables_bind_to_their_field() {
         .into_iter()
         .next()
         .expect("the variable compound lowers to a script");
-    assert!(script.source.contains("field(\"data.Name\")"));
-    // The undeclared variable keeps its decode fallback: the compound drops.
-    let missing = losses_of(&out, "loss.decode.fallback");
-    assert!(
-        missing
-            .iter()
-            .any(|e| e.message.as_deref().unwrap_or("").contains("$V{Missing}")),
-        "{missing:?}"
+    assert!(script.source.contains("field(\"test.Name\")"));
+
+    // D018 / CE4: an undeclared `$V{X}` usage is a dangling reference — the
+    // import fails with a precise code, never a silent drop.
+    let missing = wrap(&format!(
+        r#"{fields}
+        <detail><band height="20">
+            <textField><textFieldExpression>$V{{Missing}}</textFieldExpression></textField>
+        </band></detail>"#,
+        fields = fields_catalog()
+    ));
+    let error =
+        import_jrxml(missing.as_bytes(), &opts()).expect_err("an undeclared variable fails");
+    assert_eq!(error.code, "decode.reference-unknown");
+}
+
+#[test]
+fn builtin_parameters_bind_like_declared_parameters() {
+    let xml = wrap(
+        r#"<parameter name="REPORT_LOCALE" class="java.util.Locale"/>
+        <detail><band height="20">
+            <textField><textFieldExpression>$P{REPORT_LOCALE}</textFieldExpression></textField>
+        </band></detail>"#,
     );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "?REPORT_LOCALE")
+        .expect("built-in parameter declared");
+    assert_eq!(field.prompt.as_deref(), Some("REPORT_LOCALE"));
+    assert!(common::data_paths(&out.ir).contains(&"?REPORT_LOCALE"));
+    assert!(losses_of(&out, "loss.param.builtin").is_empty());
+}
+
+#[test]
+fn unrepresentable_column_names_keep_the_field_without_a_model_path() {
+    // CE2: a column the model grammar cannot name keeps its bindable field
+    // (sourceId) but no modelPath — never a dangling reference.
+    let xml = wrap(
+        r#"<field name="2ndQty" class="java.lang.Integer"/>
+        <detail><band><staticText><text>Body</text></staticText></band></detail>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "test.2ndQty")
+        .expect("declared column");
+    assert_eq!(field.source_id.as_deref(), Some("Test"));
+    assert_eq!(field.model_path, None);
+    assert!(out.ir.data_sources[0].model.is_none());
+}
+
+#[test]
+fn duplicate_field_declarations_in_one_source_merge_to_mixed() {
+    // CE2 (D019): a repeated declaration inside one source is the same column
+    // declared twice; a kind conflict becomes the explicit `mixed` leaf — no
+    // first-wins and no row.
+    let xml = wrap(
+        r#"<field name="Qty" class="java.lang.Integer"/>
+        <field name="Qty" class="java.lang.String"/>
+        <detail><band height="20">
+            <textField><textFieldExpression>$F{Qty}</textFieldExpression></textField>
+        </band></detail>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert!(losses_of(&out, "loss.format.dup-fields").is_empty());
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "test.Qty")
+        .expect("merged column");
+    assert_eq!(field.kind, FieldType::String);
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dataset model");
+    let item = model.root.item.as_ref().expect("row item");
+    let leaf = item
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|node| node.name == "Qty")
+        .expect("Qty leaf");
+    assert_eq!(leaf.kind, rpt_core::v2::ModelKind::Mixed);
 }
 
 #[test]
@@ -633,7 +720,7 @@ fn static_only_detail_maps_to_static_content() {
 }
 
 #[test]
-fn missing_from_table_binds_placeholder() {
+fn missing_from_table_binds_the_report_dataset() {
     let xml = wrap(&format!(
         r#"<queryString><![CDATA[/orders/order[@id]]]></queryString>
         {fields}
@@ -644,23 +731,22 @@ fn missing_from_table_binds_placeholder() {
     ));
     let out = import(&xml);
     common::validate(&out.ir);
+    // CE2: a query without a FROM table binds the report's own dataset (the
+    // declared `<jasperReport name>`), never a placeholder collection.
     assert_eq!(
         common::first_repeat(&out.ir).unwrap().collection_path,
-        "data"
+        "Test"
     );
-    let inference = losses_of(&out, "loss.data.inference");
-    assert!(
-        inference.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("placeholder collection 'data'")),
-        "{inference:?}"
-    );
+    assert!(losses_of(&out, "loss.data.inference").is_empty());
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dataset model");
+    assert_eq!(model.root.name, "Test");
 }
 
 #[test]
-fn no_query_binds_placeholder() {
+fn no_query_binds_the_report_dataset() {
     let xml = wrap(&format!(
         r#"{fields}
         <detail><band height="20">
@@ -672,8 +758,9 @@ fn no_query_binds_placeholder() {
     common::validate(&out.ir);
     assert_eq!(
         common::first_repeat(&out.ir).unwrap().collection_path,
-        "data"
+        "Test"
     );
+    assert!(losses_of(&out, "loss.data.inference").is_empty());
 }
 
 #[test]
@@ -718,7 +805,7 @@ fn groups_lower_with_their_bands() {
     // per group instance.
     assert_eq!(
         common::node_data_path(&out.ir, "GHKey"),
-        Some("data.Category")
+        Some("test.Category")
     );
     assert_eq!(
         group.footer.as_ref().unwrap().children.as_ref().unwrap()[0]
@@ -868,15 +955,10 @@ fn styles_resolve_parent_chain_and_report_problems() {
     let xml = wrap(
         r#"<style name="Base" fontName="Arial" fontSize="10" isBold="true"/>
         <style name="Child" parent="Base" isBold="false" isItalic="true"/>
-        <style name="Cycle" parent="Cycle"/>
-        <style name="Orphan" parent="Ghost"/>
         <style name="Cond"><conditionalStyle><conditionExpression><![CDATA[$F{Flag}]]></conditionExpression><style/></conditionalStyle></style>
         <detail><band height="20">
             <textField style="Child"><textFieldExpression>$F{Name}</textFieldExpression></textField>
-            <textField style="Cycle"><textFieldExpression>$F{Qty}</textFieldExpression></textField>
-            <textField style="Orphan"><textFieldExpression>$F{Price}</textFieldExpression></textField>
             <textField style="Cond"><textFieldExpression>$F{OrderedOn}</textFieldExpression></textField>
-            <textField style="Unknown"><textFieldExpression>$F{Flag}</textFieldExpression></textField>
         </band></detail>"#,
     );
     let out = import(&xml);
@@ -891,39 +973,8 @@ fn styles_resolve_parent_chain_and_report_problems() {
     assert_eq!(hints(0).font_size, Some(10.0));
     assert!(hints(0).bold.is_none());
     assert_eq!(
-        hints(0)
-            .italic
-            .map(|b| if b { "italic" } else { "normal" })
-            .as_deref(),
+        hints(0).italic.map(|b| if b { "italic" } else { "normal" }),
         Some("italic")
-    );
-    // Cycle: parent chain cycle → own attrs only.
-    assert!(hints(1).font_family.is_none());
-    // Orphan: parent missing → note.
-    let refs = losses_of(&out, "loss.style.refs");
-    assert!(
-        refs.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("style 'Orphan': parent 'Ghost' is not declared")),
-        "{refs:?}"
-    );
-    assert!(
-        refs.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("style 'Cycle': parent chain has a cycle")),
-        "{refs:?}"
-    );
-    assert!(
-        refs.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("style 'Unknown' is not declared")),
-        "{refs:?}"
     );
     let conditional = losses_of(&out, "loss.style.conditional");
     assert!(
@@ -933,6 +984,62 @@ fn styles_resolve_parent_chain_and_report_problems() {
             .unwrap_or("")
             .contains("conditional styles ignored")),
         "{conditional:?}"
+    );
+
+    // D018 / CE4: the three style-reference failures are typed errors — a
+    // cyclic parent chain, a dangling parent and an undeclared element style.
+    let cycle = wrap(
+        r#"<style name="Cycle" parent="Cycle"/>
+        <detail><band height="20"><textField style="Cycle"><textFieldExpression>$F{Name}</textFieldExpression></textField></band></detail>"#,
+    );
+    let error = import_jrxml(cycle.as_bytes(), &opts()).expect_err("a cyclic chain fails");
+    assert_eq!(error.code, "style.cycle");
+    assert_eq!(error.source_ref, "Cycle");
+
+    let orphan = wrap(
+        r#"<style name="Orphan" parent="Ghost"/>
+        <detail><band height="20"><textField style="Orphan"><textFieldExpression>$F{Name}</textFieldExpression></textField></band></detail>"#,
+    );
+    let error = import_jrxml(orphan.as_bytes(), &opts()).expect_err("a dangling parent fails");
+    assert_eq!(error.code, "style.parent-unknown");
+    assert_eq!(error.source_ref, "Orphan");
+
+    let unknown = wrap(
+        r#"<detail><band height="20"><textField style="Unknown"><textFieldExpression>$F{Flag}</textFieldExpression></textField></band></detail>"#,
+    );
+    let error = import_jrxml(unknown.as_bytes(), &opts()).expect_err("an undeclared style fails");
+    assert_eq!(error.code, "style.reference-unknown");
+    assert_eq!(error.source_ref, "Unknown");
+
+    // A `<template>` supplies styles the file does not declare: the same
+    // reference becomes a typed warning, never a coverage row.
+    let templated = wrap(
+        r#"<template class="net.sf.jasperreports.engine.design.JRDesignStyle"><style name="FromTemplate"/></template>
+        <detail><band height="20"><textField style="FromTemplate"><textFieldExpression>$F{Flag}</textFieldExpression></textField></band></detail>"#,
+    );
+    let templated_out = import(&templated);
+    assert!(
+        templated_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "style.external" && d.source_ref == "FromTemplate"),
+        "{:?}",
+        templated_out.diagnostics
+    );
+
+    // A duplicate declaration dedupes to the first with a typed warning.
+    let duplicate = wrap(
+        r#"<style name="Base" fontName="Arial"/><style name="Base" fontName="Times"/>
+        <detail><band height="20"><textField style="Base"><textFieldExpression>$F{Name}</textFieldExpression></textField></band></detail>"#,
+    );
+    let duplicate_out = import(&duplicate);
+    assert!(
+        duplicate_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "style.duplicate" && d.source_ref == "Base"),
+        "{:?}",
+        duplicate_out.diagnostics
     );
 }
 
@@ -955,13 +1062,78 @@ fn main_dataset_declarations_merge() {
         out.ir
             .fields
             .iter()
-            .any(|f| f.path == "Qty" && f.kind == FieldType::Number)
+            .any(|f| f.path == "orderlines.Qty" && f.kind == FieldType::Number)
     );
     assert!(out.ir.fields.iter().any(|f| f.path == "?Title"));
     assert_eq!(
         common::first_repeat(&out.ir).unwrap().collection_path,
         "OrderLines"
     );
+}
+
+#[test]
+fn sub_datasets_declare_sources_and_models() {
+    // D019 / DM4: a report-level `<subDataset>` is a declared data contract of
+    // its own — source, fields and model — while the detail repeat keeps
+    // binding the main dataset. A subdataset without fields keeps its source
+    // (query only) and no invented model.
+    let xml = wrap(
+        r#"<queryString><![CDATA[SELECT Name, Qty FROM OrderLines]]></queryString>
+        <field name="Name" class="java.lang.String"/>
+        <field name="Qty" class="java.lang.Integer"/>
+        <subDataset name="Summary">
+            <queryString><![CDATA[SELECT Region, Total FROM RegionTotals]]></queryString>
+            <field name="Region" class="java.lang.String"/>
+            <field name="Total" class="java.math.BigDecimal"/>
+        </subDataset>
+        <subDataset name="Empty"><queryString><![CDATA[SELECT 1]]></queryString></subDataset>
+        <detail><band height="20">
+            <textField><textFieldExpression>$F{Name}</textFieldExpression></textField>
+        </band></detail>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(
+        common::first_repeat(&out.ir).unwrap().collection_path,
+        "OrderLines"
+    );
+    let summary = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Summary")
+        .expect("subdataset source");
+    assert_eq!(
+        summary.query.as_deref(),
+        Some("SELECT Region, Total FROM RegionTotals")
+    );
+    let model = summary.model.as_ref().expect("subdataset model");
+    assert_eq!(model.root.name, "Summary");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
+    let item = model.root.item.as_ref().expect("array item");
+    let children = item.children.as_ref().expect("subdataset columns");
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].name, "Region");
+    assert_eq!(children[0].kind, rpt_core::v2::ModelKind::String);
+    assert_eq!(children[1].name, "Total");
+    assert_eq!(children[1].kind, rpt_core::v2::ModelKind::Number);
+    let total = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "summary.Total")
+        .expect("subdataset field");
+    assert_eq!(total.kind, FieldType::Number);
+    assert_eq!(total.source_id.as_deref(), Some("Summary"));
+    assert_eq!(total.model_path.as_deref(), Some("Summary.Total"));
+    let empty = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Empty")
+        .expect("fieldless subdataset source");
+    assert!(empty.model.is_none());
+    assert!(losses_of(&out, "loss.kind.table-cell").is_empty());
 }
 
 #[test]
@@ -1019,7 +1191,7 @@ fn sweep_reports_dropped_definitions() {
             .message
             .as_deref()
             .unwrap_or("")
-            .contains("sub-dataset declaration(s) dropped")),
+            .contains("component <dataset> declarations dropped")),
         "{datasets:?}"
     );
     let nodata = losses_of(&out, "loss.band.nodata-background");
@@ -1096,28 +1268,22 @@ fn element_group_flattens() {
 
 #[test]
 fn invalid_xml_and_encoding_fail_with_reason() {
-    let err = import_jrxml(b"<jasperReport>", &opts()).unwrap_err();
+    let err = import_jrxml(b"<jasperReport>", &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("XML parse error"), "err: {err}");
-    let err = import_jrxml(&[0x80], &opts()).unwrap_err();
+    let err = import_jrxml(&[0x80], &opts()).unwrap_err().to_string();
     assert!(err.contains("unsupported encoding"), "err: {err}");
-    let err = import_jrxml("<foo/>".as_bytes(), &opts()).unwrap_err();
+    let err = import_jrxml("<foo/>".as_bytes(), &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("expected 'jasperReport'"), "err: {err}");
 }
 
 #[test]
-fn empty_body_is_reported() {
-    let out = import(&wrap(""));
-    common::validate(&out.ir);
-    assert!(out.ir.document.children.is_none());
-    let empty = losses_of(&out, "loss.meta.empty-body");
-    assert!(
-        empty.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("no body content was mapped")),
-        "{empty:?}"
-    );
+fn empty_body_fails_the_import() {
+    let error = import_jrxml(wrap("").as_bytes(), &opts()).expect_err("an empty report fails");
+    assert_eq!(error.code, "import.empty-body");
 }
 
 #[test]
@@ -1128,6 +1294,7 @@ fn jdk_class_calls_are_out_of_scope_not_dropped_formulas() {
     let xml = wrap(
         r#"<field name="Name" class="java.lang.String"/>
         <detail><band height="20">
+            <staticText><text>Body</text></staticText>
             <textField><textFieldExpression>com.acme.Formatting.name($F{Name})</textFieldExpression></textField>
             <textField><textFieldExpression>new java.util.Date()</textFieldExpression></textField>
         </band></detail>"#,
@@ -1227,13 +1394,13 @@ fn image_expressions_lower_to_assets() {
     let pic1 = find_node(&out.ir.document, "Pic1").expect("Pic1 lowers");
     assert_eq!(pic1.kind, NodeKind::Image);
     assert_eq!(
-        pic1.image.as_ref().unwrap().source,
+        pic1.image.as_ref().unwrap().source.as_deref().unwrap(),
         common::image_sources(&out.ir)[0]
     );
     let pic2 = find_node(&out.ir.document, "Pic2").expect("Pic2 lowers");
     assert_eq!(
-        pic2.image.as_ref().unwrap().source,
-        pic1.image.as_ref().unwrap().source
+        pic2.image.as_ref().unwrap().source.as_deref().unwrap(),
+        pic1.image.as_ref().unwrap().source.as_deref().unwrap()
     );
     let pic3 = find_node(&out.ir.document, "Pic3").expect("Pic3 lowers");
     assert_eq!(pic3.kind, NodeKind::Image);
@@ -1246,7 +1413,7 @@ fn bar_chart_lowers_the_closed_shape_and_outliers_stay_open() {
     // `<barChart>` with a `<categoryDataset>`: two series over one category
     // field, each value a plain `$F{…}` — the closed chart shape lowers (the
     // aggregation is Sum: the Jasper dataset accumulates per row). A dynamic
-    // series key and a compound value keep their honest Open rows.
+    // series key and a compound value keep their Open rows.
     let xml = wrap(&format!(
         r#"<queryString><![CDATA[SELECT Name, Qty, Price FROM OrderLines]]></queryString>
         {fields}
@@ -1303,7 +1470,7 @@ fn bar_chart_lowers_the_closed_shape_and_outliers_stay_open() {
     assert_eq!(def.series[0].path, "Qty");
     assert_eq!(def.series[1].path, "Price");
     assert!(def.series.iter().all(|s| s.agg == TotalKind::Sum));
-    // The dynamic series key keeps its honest Open row (the literal names
+    // The dynamic series key keeps its Open row (the literal names
     // are display metadata the legend skips).
     let rows = losses_of(&out, "loss.kind.chart");
     assert!(
@@ -1381,4 +1548,47 @@ fn a_filter_expression_that_does_not_lower_keeps_its_open_row() {
         common::first_repeat(&out.ir).unwrap().filter.is_none(),
         "the repeat renders the full collection"
     );
+}
+
+#[test]
+fn ce3_variables_and_group_options_lower() {
+    let xml = wrap(
+        r#"<field name="Region" class="java.lang.String"/>
+      <variable name="Title" class="java.lang.String">
+        <variableExpression>$F{Region}</variableExpression>
+      </variable>
+      <variable name="Unused" class="java.lang.String">
+        <variableExpression>"literal"</variableExpression>
+      </variable>
+      <group name="ByRegion" isStartNewPage="true" isResetPageNumber="true" minHeightToStartNewPage="20">
+        <groupExpression>$F{Region}</groupExpression>
+        <groupHeader><band height="10"/></groupHeader>
+      </group>
+      <detail>
+        <band height="20">
+          <textField>
+            <reportElement x="0" y="0" width="100" height="20"/>
+            <textFieldExpression>$F{Region}</textFieldExpression>
+          </textField>
+          <textField>
+            <reportElement x="0" y="0" width="100" height="20"/>
+            <textFieldExpression>$V{Title}</textFieldExpression>
+          </textField>
+        </band>
+      </detail>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(out.ir.variables.len(), 2, "{:?}", out.ir.variables);
+    assert!(
+        losses_of(&out, "loss.formula.variables").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.groups.len(), 1);
+    let group = &repeat.groups[0];
+    assert_eq!(group.start_new_page, Some(true));
+    assert_eq!(group.reset_page_number, Some(true));
+    assert!(group.min_height_to_start_new_page.is_some());
 }

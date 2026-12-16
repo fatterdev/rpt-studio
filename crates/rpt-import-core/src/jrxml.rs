@@ -29,17 +29,20 @@
 
 use std::collections::HashMap;
 
-use rpt_core::v2::{ChartKind, ChartSeries, Field, GroupDef, Node, PageSetup, Role};
+use rpt_core::v2::{
+    ChartKind, ChartSeries, Field, FieldType as V2FieldType, GroupDef, Node, PageSetup, Role,
+};
 use rpt_core::{FieldType, Margins, NodeId, NodeKind, SortDir, TotalKind, TotalScope, units};
 type X<'a, 'input> = roxmltree::Node<'a, 'input>;
 
+use crate::source::{self, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_height_um, band_role_section, band_section, content_box_mm, decode_text,
-    frame_um, framed_section, mm, non_empty, page_size, round1, sanitize_alias,
+    ensure_xml_nesting, frame_um, framed_section, mm, non_empty, page_size, round1, sanitize_alias,
 };
 use crate::v2build;
-use crate::{ImportedProject, LossLedger, out_of_scope};
+use crate::{ImportError, ImportedProject, LossLedger, out_of_scope};
 
 pub struct JrxmlImportOptions {
     pub source_name: String,
@@ -48,15 +51,26 @@ pub struct JrxmlImportOptions {
 /// Probe: `Ok(())` when the bytes parse as a JRXML report; `Err(reason)` otherwise.
 pub fn probe_jrxml(bytes: &[u8]) -> Result<(), String> {
     let text = decode_text(bytes)?;
+    ensure_xml_nesting(&text).map_err(|error| error.message)?;
     let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
     check_root(doc.root_element())
 }
 
-pub fn import_jrxml(bytes: &[u8], options: &JrxmlImportOptions) -> Result<ImportedProject, String> {
+pub fn import_jrxml(
+    bytes: &[u8],
+    options: &JrxmlImportOptions,
+) -> Result<ImportedProject, ImportError> {
     let text = decode_text(bytes)?;
-    let doc = roxmltree::Document::parse(&text).map_err(|err| format!("XML parse error: {err}"))?;
+    ensure_xml_nesting(&text)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|err| {
+        ImportError::new(
+            ImportError::INVALID_SOURCE,
+            "source",
+            format!("XML parse error: {err}"),
+        )
+    })?;
     check_root(doc.root_element())?;
-    Ok(import_root(doc.root_element(), &options.source_name))
+    import_root(doc.root_element(), &options.source_name)
 }
 
 fn check_root(root: roxmltree::Node<'_, '_>) -> Result<(), String> {
@@ -195,23 +209,24 @@ impl StyleAttr {
     /// The closed `NodeStyle` projection of a resolved attribute set (WP6):
     /// the struct is the destination, the attribute set is only merge glue.
     fn into_node_style(self) -> rpt_core::NodeStyle {
-        let mut style = rpt_core::NodeStyle::default();
-        style.font_family = self.font_name;
-        style.font_size = self.size.filter(|s| *s > 0.0).map(round1);
-        style.bold = self.bold.filter(|b| *b);
-        style.italic = self.italic.filter(|b| *b);
-        style.underline = self.underline.filter(|b| *b);
-        style.strike = self.strike.filter(|b| *b);
-        style.h_align = self.align.as_deref().map(|a| match a {
-            "left" => rpt_core::HAlign::Left,
-            "center" => rpt_core::HAlign::Center,
-            "right" => rpt_core::HAlign::Right,
-            _ => rpt_core::HAlign::Justify,
-        });
-        style.v_align = self.v_align;
-        style.color = self.color;
-        style.background = self.background;
-        style
+        rpt_core::NodeStyle {
+            font_family: self.font_name,
+            font_size: self.size.filter(|s| *s > 0.0).map(round1),
+            bold: self.bold.filter(|b| *b),
+            italic: self.italic.filter(|b| *b),
+            underline: self.underline.filter(|b| *b),
+            strike: self.strike.filter(|b| *b),
+            h_align: self.align.as_deref().map(|a| match a {
+                "left" => rpt_core::HAlign::Left,
+                "center" => rpt_core::HAlign::Center,
+                "right" => rpt_core::HAlign::Right,
+                _ => rpt_core::HAlign::Justify,
+            }),
+            v_align: self.v_align,
+            color: self.color,
+            background: self.background,
+            ..rpt_core::NodeStyle::default()
+        }
     }
 }
 
@@ -241,11 +256,6 @@ impl FieldCatalog {
         self.by_path.contains_key(path)
     }
 
-    /// The declared kind of a path (`None` = not declared).
-    fn kind_of(&self, path: &str) -> Option<FieldType> {
-        self.by_path.get(path).copied()
-    }
-
     /// Returns whether the path was newly registered (false = duplicate).
     fn add(
         &mut self,
@@ -270,6 +280,18 @@ impl FieldCatalog {
         ));
         true
     }
+
+    /// Registers a fully built field (source/model projection or parameter
+    /// declaration); the path key decides duplicates.
+    fn push_field(&mut self, field: Field) -> bool {
+        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+            return false;
+        }
+        self.by_path
+            .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+        self.fields.push(field);
+        true
+    }
 }
 
 struct Ctx {
@@ -279,6 +301,8 @@ struct Ctx {
     /// Declarative, inert data contract (rpts-v2 §9): the `queryString` the
     /// design declares, never executed (D006/D010).
     data_sources: v2build::DataSources,
+    /// The declared sources and their columns (CE2, D019).
+    sources: Sources,
     /// Page content box in µm (frames are relative to it; band width = its width).
     content_w_um: i64,
     content_h_um: i64,
@@ -291,7 +315,12 @@ struct Ctx {
     /// noted (`loss.style.map`, one row per distinct attribute — WP6).
     style_map_noted: std::collections::HashSet<String>,
     variables: HashMap<String, VarInfo>,
-    variables_noted: bool,
+    /// Declarations the import cannot lower (D018: fail loudly, never drop).
+    errors: Vec<ImportError>,
+    /// `true` when the source declares an external style provider
+    /// (`<template>`): a style reference that misses the local sheet may
+    /// resolve there.
+    external_styles: bool,
     conditional_styles_noted: bool,
     markup_noted: bool,
     pdf_fonts_noted: bool,
@@ -299,15 +328,21 @@ struct Ctx {
     /// expressions become self-contained `data:` image sources.
     asset_index: HashMap<String, String>,
     collection: Option<String>,
+    /// The declared `<field>` columns, held until the query parse names the
+    /// main dataset (CE2).
+    declared_fields: Vec<(String, V2FieldType)>,
     /// The detail repeat's loop alias while its content lowers (D014 WP4
     /// follow-up): `$F{}` references inside the detail band bind
     /// `{alias}.{column}` — the FORMAT convention the runtime resolves
     /// loop-alias-first (docs/FORMAT.md "Evaluation semantics"). Row fields
     /// bound bare would fall through to the data root and render unbound.
     field_prefix: Option<String>,
+    /// The data source the loop alias belongs to while the band lowers: the
+    /// column type and the model path resolve against it (CE2).
+    field_source: Option<String>,
     /// Row filter (D014 / WP11, docs/FORMAT.md §Filters): `<filterExpression>`
     /// lowers (Java dialect) into the detail repeat's record selection — a
-    /// formula that does not lower keeps the honest `loss.filter.expression`
+    /// formula that does not lower keeps the
     /// Open row with the payload and the repeat renders the full collection.
     filter: Option<rpt_core::Expr>,
 }
@@ -317,23 +352,22 @@ impl Ctx {
     /// docs/FORMAT.md §Filters): a Java-dialect expression lowers direct into
     /// the detail repeat's row filter (truthy keeps the row — the source
     /// condition is the keep condition). Ring-3 constructs carry their
-    /// OutOfScope reason; anything else that does not lower keeps the honest
+    /// OutOfScope reason; anything else that does not lower keeps the
     /// Open row with the source payload — the repeat renders the full
     /// collection, never a truncated condition.
     fn lower_filter_expression(&mut self, el: X<'_, '_>) -> Option<rpt_core::Expr> {
         let raw = text(el).trim().to_string();
         if raw.is_empty() {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
                 "filterExpression",
-                "filterExpression has an empty body; the repeat renders the full collection",
-            );
+                "filterExpression has an empty body",
+            ));
             return None;
         }
         let lowered = {
             let mut host = JrxmlExprHost {
                 ctx: self,
-                owner: "filterExpression".to_string(),
                 depth: 0,
                 refs: Vec::new(),
             };
@@ -390,6 +424,9 @@ impl Ctx {
             );
         }
         if child(root, "template").is_some() {
+            // A template supplies named styles the file does not declare:
+            // style references that miss the local sheet may resolve there.
+            self.external_styles = true;
             self.ledger.open(
                 "loss.style.templates",
                 "template",
@@ -416,7 +453,7 @@ impl Ctx {
             self.ledger.open(
                 "loss.kind.table-cell",
                 "dataset",
-                "sub-dataset declaration(s) dropped (component datasets)",
+                "component <dataset> declarations dropped (report-level <subDataset> declarations declare sources and models)",
             );
         }
         if let Some(count) = attr(root, "columnCount").and_then(|v| v.trim().parse::<u32>().ok())
@@ -429,7 +466,7 @@ impl Ctx {
                 .and_then(parse_num)
                 .unwrap_or(0.0);
             if spacing > 0.0 {
-                self.ledger.decode(
+                self.ledger.open(
                     "loss.geometry.multi-column",
                     "columnSpacing",
                     "columnSpacing dropped (the paginator fills equal columns)",
@@ -451,7 +488,6 @@ impl Ctx {
 
         let main = child(root, "mainDataset");
 
-        let mut builtins: Vec<String> = Vec::new();
         let mut param_els = children(root, "parameter");
         if let Some(m) = main {
             param_els.extend(children(m, "parameter"));
@@ -459,10 +495,6 @@ impl Ctx {
         for p in param_els {
             let name = attr(p, "name").unwrap_or("").trim().to_string();
             if name.is_empty() {
-                continue;
-            }
-            if BUILTIN_PARAMETERS.contains(&name.as_str()) {
-                builtins.push(name);
                 continue;
             }
             let class = attr(p, "class").unwrap_or("");
@@ -480,7 +512,7 @@ impl Ctx {
                 );
             }
             // WP6 Parametri: a literal `defaultValueExpression` becomes the
-            // scalar default; a non-literal keeps its honest `Open` row.
+            // scalar default; a non-literal keeps its `Open` row.
             let default = child(p, "defaultValueExpression")
                 .map(|d| text(d).trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -508,16 +540,22 @@ impl Ctx {
                     }
                 })
                 .unwrap_or(None);
+            // CE2: Jasper's framework-injected parameters are first-class
+            // declarations too — the prompt is the parameter name and the
+            // framework type/default/list shape ride the same `fields[]`
+            // attributes; the host supplies the value at fill time.
+            if BUILTIN_PARAMETERS.contains(&name.as_str()) {
+                self.catalog.push_field(source::parameter_field(
+                    &name,
+                    v2build::field_type(kind),
+                    None,
+                    default,
+                    multi,
+                ));
+                continue;
+            }
             let param = Some((None::<String>, default, multi));
             self.catalog.add(format!("?{name}"), kind, None, param);
-        }
-        if !builtins.is_empty() {
-            let list = builtins.join(", ");
-            self.ledger.decode(
-                "loss.param.builtin",
-                "parameter",
-                format!("built-in parameters ({list}) skipped (framework-injected, not data)"),
-            );
         }
 
         let mut field_els = children(root, "field");
@@ -538,20 +576,16 @@ impl Ctx {
                     format!("field '{name}' class '{class}' treated as string"),
                 );
             }
-            if !self.catalog.add(name.clone(), kind, None, None) {
-                self.ledger.decode(
-                    "loss.format.dup-fields",
-                    name.clone(),
-                    format!("field '{name}' is declared more than once; using the first"),
-                );
-            }
+            // Declared fields collect per source (CE2); the source is declared
+            // after the query parse (its id is the FROM table when the query
+            // carries one).
+            self.declared_fields.push((name, v2build::field_type(kind)));
         }
 
         let mut var_els = children(root, "variable");
         if let Some(m) = main {
             var_els.extend(children(m, "variable"));
         }
-        let mut unmapped_declarations = false;
         for v in var_els {
             let name = attr(v, "name").unwrap_or("").trim().to_string();
             if name.is_empty() {
@@ -564,28 +598,10 @@ impl Ctx {
                 .to_string();
             let calculation = attr(v, "calculation").unwrap_or("").trim().to_string();
             let reset_type = attr(v, "resetType").unwrap_or("").trim().to_string();
-            // A declaration stays dropped when it neither lowers to a total
-            // (aggregate calculation over a plain field, report/page reset) nor
-            // is a plain field alias (calculation Nothing over `$F{X}` — the
-            // binding is exact, no note).
-            let plain_field = plain_ref(&expr, "$F{").is_some();
-            let kind = variable_kind(&calculation);
-            let scope = variable_scope(&reset_type);
-            // A declaration stays dropped when it neither lowers to a total
-            // (aggregate calculation over a plain field with a resolvable
-            // scope) nor is a plain field alias (calculation Nothing over
-            // `$F{X}` — the binding is exact, no note).
-            let lowers = plain_field
-                && match (kind, scope) {
-                    (Some(_), Some(_)) => true,
-                    (Some(_), None) => false,
-                    (None, _) => {
-                        calculation.is_empty() || calculation.eq_ignore_ascii_case("Nothing")
-                    }
-                };
-            if !lowers {
-                unmapped_declarations = true;
-            }
+            // D018 / CE3: every declaration is preserved. A non-aggregate
+            // variable becomes a first-class executable definition; an
+            // aggregate lowers into `totals[]` (WP4) or fails the import
+            // loudly when its argument has no total shape.
             self.variables.insert(
                 name,
                 VarInfo {
@@ -595,45 +611,88 @@ impl Ctx {
                 },
             );
         }
-        if unmapped_declarations && !self.variables_noted {
-            self.variables_noted = true;
-            self.ledger.open(
-                "loss.formula.variables",
-                "variable",
-                "variable declarations dropped (computed values are not in IR); usages resolved individually",
-            );
-        }
 
         self.collect_styles(root);
 
+        // The main dataset (CE2, D019): its id is the FROM table when the
+        // query names one, else the declared `<mainDataset name>`, else the
+        // report name. The source is always declared — the repeat binds a real
+        // `dataSources[]` entry, never a placeholder.
         let query =
             child(root, "queryString").or_else(|| main.and_then(|m| child(m, "queryString")));
-        if let Some(q) = query.map(text).map(str::trim).filter(|q| !q.is_empty()) {
+        let query_text = query
+            .map(text)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_string);
+        let dataset_id = query_text
+            .as_deref()
+            .and_then(from_table)
+            .or_else(|| main.and_then(|m| attr(m, "name")).map(str::to_string))
+            .or_else(|| attr(root, "name").map(str::to_string))
+            .unwrap_or_else(|| "report".to_string());
+        let index = self.sources.declare(
+            &mut self.data_sources,
+            &dataset_id,
+            "sql",
+            Some(format!("JasperReports dataset '{dataset_id}'")),
+            query_text.clone(),
+        );
+        for (name, kind) in std::mem::take(&mut self.declared_fields) {
+            self.sources.add_column(index, &name, kind);
+        }
+        self.collection = Some(self.sources.id(index).to_string());
+        if query_text.is_some() {
             // Execution stays with the host (D010); the query text itself is
             // declared inert in `dataSources[]` (rpts-v2 §9).
-            self.data_sources.declare(
-                "queryString",
-                "sql",
-                Some("JasperReports queryString".to_string()),
-                Some(q.to_string()),
-            );
             self.ledger.out_of_scope(
                 "loss.data.connections",
                 "queryString",
                 out_of_scope::HOST_DATA,
                 "queryString execution stays with the host (text declared inert in dataSources)",
             );
-            if let Some(table) = from_table(q) {
-                self.ledger
-                    .decode(
-                        "loss.data.inference",
-                        table.clone(),
+        }
+
+        // Report-level sub-datasets (D019 / DM4): each `<subDataset name>` is a
+        // declared source with its own field contract and model. The detail
+        // repeat keeps binding the main dataset; sub-dataset fields stay
+        // bindable under their own alias. A sub-dataset that declares no field
+        // keeps its source (query only) and no model — never an invented shape.
+        for sub in children(root, "subDataset") {
+            let name = attr(sub, "name").unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let sub_query = child(sub, "queryString")
+                .map(text)
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string);
+            let index = self.sources.declare(
+                &mut self.data_sources,
+                name,
+                "sql",
+                Some(format!("JasperReports subdataset '{name}'")),
+                sub_query,
+            );
+            for f in children(sub, "field") {
+                let fname = attr(f, "name").unwrap_or("").trim().to_string();
+                if fname.is_empty() {
+                    continue;
+                }
+                let class = attr(f, "class").unwrap_or("");
+                let (kind, approx) = jasper_class(class);
+                if approx {
+                    self.ledger.open(
+                        "loss.format.field-types",
+                        format!("{name}.{fname}"),
                         format!(
-                            "repeat collection '{table}' inferred from the queryString FROM clause (first table)"
+                            "subdataset '{name}' field '{fname}' class '{class}' treated as string"
                         ),
-                    )
-                    .with_payload(table.clone());
-                self.collection = Some(table);
+                    );
+                }
+                self.sources
+                    .add_column(index, &fname, v2build::field_type(kind));
             }
         }
 
@@ -643,8 +702,10 @@ impl Ctx {
         if let Some(filter) = child(root, "filterExpression") {
             let alias = sanitize_alias(&self.detail_collection_quiet());
             self.field_prefix = Some(alias);
+            self.field_source = self.collection.clone();
             self.filter = self.lower_filter_expression(filter);
             self.field_prefix = None;
+            self.field_source = None;
         }
     }
 
@@ -672,8 +733,10 @@ impl Ctx {
                 continue;
             }
             if raw.iter().any(|(n, _, _)| n == &name) {
-                self.ledger.decode(
-                    "loss.style.refs",
+                // Duplicate declaration: the deterministic resolution is the
+                // first declaration (typed warning, not a coverage row).
+                self.ledger.diagnostic(
+                    "style.duplicate",
                     name.clone(),
                     format!("style '{name}' is declared more than once; using the first"),
                 );
@@ -685,10 +748,16 @@ impl Ctx {
                 .map(str::to_string);
             raw.push((name, parent, self.style_attrs(s)));
         }
+        let mut resolved_styles: Vec<(String, StyleAttr)> = Vec::new();
         for (name, _, _) in &raw {
             let mut visited = vec![name.clone()];
-            let resolved = self.resolve_chain(name, &raw, &mut visited);
-            self.styles.insert(name.clone(), resolved);
+            match self.resolve_chain(name, &raw, &mut visited) {
+                Ok(resolved) => resolved_styles.push((name.clone(), resolved)),
+                Err(error) => self.errors.push(error),
+            }
+        }
+        for (name, resolved) in resolved_styles {
+            self.styles.insert(name, resolved);
         }
     }
 
@@ -697,32 +766,30 @@ impl Ctx {
         name: &str,
         raw: &[(String, Option<String>, StyleAttr)],
         visited: &mut Vec<String>,
-    ) -> StyleAttr {
+    ) -> Result<StyleAttr, ImportError> {
         let Some((_, parent, own)) = raw.iter().find(|(n, _, _)| n == name) else {
-            return StyleAttr::default();
+            return Ok(StyleAttr::default());
         };
         let Some(parent) = parent else {
-            return own.clone();
+            return Ok(own.clone());
         };
         if visited.contains(parent) {
-            self.ledger.decode(
-                "loss.style.refs",
+            return Err(ImportError::new(
+                "style.cycle",
                 name,
-                format!("style '{name}': parent chain has a cycle; parent attrs ignored"),
-            );
-            return own.clone();
+                format!("style '{name}': parent chain '{parent}' is cyclic"),
+            ));
         }
         if !raw.iter().any(|(n, _, _)| n == parent) {
-            self.ledger.decode(
-                "loss.style.refs",
+            return Err(ImportError::new(
+                "style.parent-unknown",
                 name,
-                format!("style '{name}': parent '{parent}' is not declared; parent attrs ignored"),
-            );
-            return own.clone();
+                format!("style '{name}': parent '{parent}' is not declared"),
+            ));
         }
         visited.push(parent.clone());
-        let parent_attrs = self.resolve_chain(parent, raw, visited);
-        merge_style(parent_attrs, own.clone())
+        let parent_attrs = self.resolve_chain(parent, raw, visited)?;
+        Ok(merge_style(parent_attrs, own.clone()))
     }
 
     fn style_attrs(&mut self, el: X<'_, '_>) -> StyleAttr {
@@ -760,11 +827,23 @@ impl Ctx {
                 None => {
                     if !self.style_missing_noted.iter().any(|n| n == name) {
                         self.style_missing_noted.push(name.to_string());
-                        self.ledger.decode(
-                            "loss.style.refs",
-                            name,
-                            format!("style '{name}' is not declared; ignored"),
-                        );
+                        if self.external_styles {
+                            // A `<template>` may declare the style: a typed
+                            // warning names the unresolved reference.
+                            self.ledger.diagnostic(
+                                "style.external",
+                                name,
+                                format!(
+                                    "style '{name}' is not declared in the file; the template reference may supply it"
+                                ),
+                            );
+                        } else {
+                            self.errors.push(ImportError::new(
+                                "style.reference-unknown",
+                                name,
+                                format!("style '{name}' is not declared by the report"),
+                            ));
+                        }
                     }
                 }
             }
@@ -852,7 +931,7 @@ impl Ctx {
         if let Some(box_el) = box_el {
             {
                 let pad_num = |name: &str| -> Option<f64> {
-                    child(box_el, name).and_then(|p| parse_num(&text(p)))
+                    child(box_el, name).and_then(|p| parse_num(text(p)))
                 };
                 style.padding = Some(rpt_core::StylePadding {
                     top: pad_num("topPadding"),
@@ -920,7 +999,7 @@ impl Ctx {
     /// A `<imageExpression>` carrying a `data:image/…;base64,…` URI decodes
     /// into `assets[]`. Classpath/URL expressions return `None`: the file
     /// does not carry the bytes, so the node stays a placement without data
-    /// (honest empty box — no row, docs/FORMAT.md §Images).
+    /// (empty box — no row, docs/FORMAT.md §Images).
     fn image_data_asset(&mut self, el: X<'_, '_>) -> Option<String> {
         let expr = child(el, "imageExpression").map(|e| text(e).trim().to_string())?;
         let rest = expr.strip_prefix("data:image/")?;
@@ -935,7 +1014,7 @@ impl Ctx {
 
     /// The `pattern` attribute of a textField (WP6 Formato): a recognized
     /// Java token translates to a closed `FieldFormat`; anything else keeps
-    /// the honest `Open` row and the raw value renders.
+    /// the `Open` row and the raw value renders.
     fn text_field_format(&mut self, el: X<'_, '_>) -> Option<rpt_core::FieldFormat> {
         let Some(pattern) = attr(el, "pattern").map(str::trim).filter(|p| !p.is_empty()) else {
             if child(el, "patternExpression").is_some() {
@@ -999,6 +1078,44 @@ impl Ctx {
     ) -> Vec<Node> {
         let mut out = Vec::new();
         for el in band.children().filter(|c| c.is_element()) {
+            // Element properties are not report objects: frames and bands carry
+            // their geometry, text style, expressions and sort/filter settings
+            // as child elements.
+            if matches!(
+                el.tag_name().name(),
+                "reportElement"
+                    | "box"
+                    | "textElement"
+                    | "graphicElement"
+                    | "anchorName"
+                    | "property"
+                    | "printWhenExpression"
+                    | "font"
+                    | "paragraph"
+                    | "textRun"
+                    | "style"
+                    | "conditionalStyle"
+                    | "pattern"
+                    | "patternExpression"
+                    | "sortField"
+                    | "filterExpression"
+                    | "variableExpression"
+                    | "initialValueExpression"
+                    | "defaultValueExpression"
+                    | "connectionExpression"
+                    | "dataSourceExpression"
+                    | "subreportExpression"
+                    | "returnValue"
+                    | "subreportParameter"
+                    | "datasetRun"
+                    | "datasetParameter"
+                    | "text"
+                    | "textFieldExpression"
+                    | "imageExpression"
+                    | "expression"
+            ) {
+                continue;
+            }
             out.extend(self.band_element(el, running, refs));
         }
         out
@@ -1009,7 +1126,7 @@ impl Ctx {
         // `printWhenExpression` is show-when-true (Java expression): the WP7
         // visibility guard is hide-when-truthy, so the lowered script negates
         // — `!(…)` on a single expression (docs/FORMAT.md §Visibility). A
-        // failed lowering keeps the honest `loss.cond.suppress` row and the
+        // failed lowering keeps the `loss.cond.suppress` row and the
         // unresolved marker (`expr: null` — the object stays hidden, never
         // always-visible).
         let guard: Option<Option<String>> =
@@ -1017,7 +1134,7 @@ impl Ctx {
                 |pe| {
                     let raw = text(pe).trim();
                     let source_ref = object_ref(el, key);
-                    match self.visibility_script(raw, &source_ref, refs) {
+                    match self.visibility_script(raw, refs) {
                         Ok(script) => Some(format!("!({script})")),
                         Err(failure) => {
                             match &failure {
@@ -1071,7 +1188,7 @@ impl Ctx {
                 // D014 / WP9 (docs/FORMAT.md §Images): the image placement
                 // lowers to an image node. Jasper sources reference images by
                 // classpath/URL expression — bytes the file does not carry —
-                // so the node is a placement without data (the honest empty
+                // so the node is a placement without data (the empty
                 // box; the runtime warns). A data-URI expression carries real
                 // bytes and lowers into `assets[]`.
                 let base = non_empty(key).unwrap_or("image");
@@ -1118,14 +1235,14 @@ impl Ctx {
                 Vec::new()
             }
             other => {
-                self.ledger.decode(
-                    "loss.decode.fallback",
+                self.errors.push(ImportError::new(
+                    "decode.construct-unknown",
                     non_empty(key).unwrap_or(other).to_string(),
                     format!(
                         "object '{}' (unsupported element '{other}') dropped",
                         non_empty(key).unwrap_or(other)
                     ),
-                );
+                ));
                 Vec::new()
             }
         };
@@ -1150,7 +1267,6 @@ impl Ctx {
     fn visibility_script(
         &mut self,
         raw: &str,
-        owner: &str,
         refs: &mut Vec<String>,
     ) -> Result<String, crate::expr::LowerError> {
         if raw.is_empty() {
@@ -1162,7 +1278,6 @@ impl Ctx {
         let (outcome, host_refs) = {
             let mut host = JrxmlExprHost {
                 ctx: self,
-                owner: owner.to_string(),
                 depth: 0,
                 refs: Vec::new(),
             };
@@ -1208,11 +1323,11 @@ impl Ctx {
     fn text_field(&mut self, el: X<'_, '_>, key: &str, refs: &mut Vec<String>) -> Vec<Node> {
         let owner = non_empty(key).unwrap_or("textField").to_string();
         let Some(expr_el) = child(el, "textFieldExpression") else {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
                 owner.clone(),
                 format!("object '{owner}' has no expression; dropped"),
-            );
+            ));
             return Vec::new();
         };
         let display_format = self.text_field_format(el);
@@ -1373,7 +1488,7 @@ impl Ctx {
     /// accumulates its values per row (`addValue` semantics), so a category's
     /// point is the sum of its rows. Everything else (3-D variants, dynamic
     /// `$F{…}` series keys, compound/value expressions, the other chart kinds
-    /// and `<componentElement>` components) keeps its honest `Open` row with
+    /// and `<componentElement>` components) keeps its `Open` row with
     /// the payload.
     fn chart_element(&mut self, el: X<'_, '_>, key: &str) -> Vec<Node> {
         let owner = object_ref(el, key);
@@ -1389,6 +1504,22 @@ impl Ctx {
             child(el, "categoryDataset")
         };
         let Some(dataset) = dataset else {
+            if !el.children().any(|c| c.is_element()) {
+                // An element with no content at all: the explicit empty chart
+                // (D018 / CE6) keeps the placement and names the source gap
+                // as a typed diagnostic.
+                self.ledger.diagnostic(
+                    "decode.chart-empty",
+                    owner.clone(),
+                    format!(
+                        "chart '{owner}' carries no dataset or content; lowered as an explicit empty chart"
+                    ),
+                );
+                let id = self.ids.alloc(&owner);
+                let mut node = v2build::node(id, NodeKind::Chart).with_frame(frame);
+                node.chart = Some(v2build::chart_empty());
+                return vec![node];
+            }
             return chart_open(
                 &mut self.ledger,
                 &owner,
@@ -1456,11 +1587,11 @@ impl Ctx {
     ) -> Expr {
         let expr = raw.trim();
         if expr.is_empty() {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
                 owner,
-                format!("empty expression dropped by object '{owner}'"),
-            );
+                format!("empty expression on object '{owner}'"),
+            ));
             return Expr::Dropped;
         }
         if let Some(literal) = java_string_literal(expr) {
@@ -1501,7 +1632,6 @@ impl Ctx {
         let (outcome, host_refs) = {
             let mut host = JrxmlExprHost {
                 ctx: self,
-                owner: owner.to_string(),
                 depth: 0,
                 refs: Vec::new(),
             };
@@ -1590,23 +1720,31 @@ impl Ctx {
             return Expr::Dropped;
         }
         let Some(var) = self.variables.get(name).cloned() else {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.reference-unknown",
                 owner,
-                format!("'$V{{{name}}}' dropped by object '{owner}' (variable is not declared)"),
-            );
+                format!("'$V{{{name}}}' used by object '{owner}' is not declared"),
+            ));
             return Expr::Dropped;
         };
+        // D018 / CE3: a non-aggregate variable is first-class — the usage is
+        // the engine call by id, whatever its expression shape.
+        let kind = variable_kind(&var.calculation);
+        if kind.is_none() {
+            let id = crate::totals::sanitize_total_id(name);
+            return Expr::Script(format!("variable(\"{id}\")"));
+        }
         let Some(field) = plain_ref(var.expr.trim(), "$F{") else {
-            self.ledger
-                .open(
-                    "loss.formula.variables",
-                    owner,
-                    format!(
-                        "'$V{{{name}}}' dropped by object '{owner}' (variable expression is not a plain field reference)"
-                    ),
-                )
-                .with_payload(var.expr.clone());
+            // An aggregate over a compound expression has no total shape; the
+            // import fails loudly rather than dropping the variable.
+            self.errors.push(ImportError::new(
+                "import.unsupported-construct",
+                format!("variable {name}"),
+                format!(
+                    "variable '{name}' aggregates a non-field expression ({}); the import cannot lower it",
+                    var.expr
+                ),
+            ));
             return Expr::Dropped;
         };
         let path = self.ensure_field(field, None);
@@ -1665,15 +1803,18 @@ impl Ctx {
     fn ensure_field(&mut self, name: &str, class_hint: Option<&str>) -> String {
         let path = name.trim().to_string();
         if !self.catalog.contains(&path) {
+            // A report-scope reference to an undeclared field: the usage
+            // declares it (CE2); the class hint types it, else the declared
+            // source column does, else the string degradation.
             let kind = class_hint
                 .map(jasper_class)
                 .map(|(kind, _)| kind)
+                .or_else(|| {
+                    self.sources
+                        .unique_kind(&path)
+                        .map(|kind| v2build::legacy_field_type(&kind))
+                })
                 .unwrap_or(FieldType::String);
-            self.ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!("field '{path}' is not declared; added from its usage"),
-            );
             self.catalog.add(path.clone(), kind, None, None);
         }
         path
@@ -1681,9 +1822,10 @@ impl Ctx {
 
     /// Bind a data column: inside a repeat the path carries the loop alias
     /// (`{alias}.{column}`), the FORMAT convention the runtime and the
-    /// sample-data generator resolve row-relative. The declared bare column
-    /// keeps its kind: the qualified path adopts the declared type instead of
-    /// an inference row (WP4 follow-up).
+    /// sample-data generator resolve row-relative. The declared column keeps
+    /// its kind and model path (CE2): the field carries `sourceId` and
+    /// `modelPath`, and a column the source uses without declaring joins the
+    /// source model (the class hint, else string).
     fn bind_field(&mut self, name: &str, class_hint: Option<&str>) -> String {
         let column = name.trim().to_string();
         let path = match &self.field_prefix {
@@ -1691,63 +1833,80 @@ impl Ctx {
             None => column.clone(),
         };
         if !self.catalog.contains(&path) {
-            if let Some(kind) = self.catalog.kind_of(&column) {
-                self.catalog.add(path.clone(), kind, None, None);
-            } else {
-                let kind = class_hint
-                    .map(jasper_class)
-                    .map(|(kind, _)| kind)
-                    .unwrap_or(FieldType::String);
-                self.ledger.decode(
-                    "loss.param.inference",
-                    path.clone(),
-                    format!("field '{path}' is not declared; added from its usage"),
-                );
-                self.catalog.add(path.clone(), kind, None, None);
+            match self.field_source.clone() {
+                Some(source_id) => {
+                    let kind = match self.sources.kind_of_source(&source_id, &column) {
+                        Some(kind) => kind,
+                        None => {
+                            let kind = class_hint
+                                .map(jasper_class)
+                                .map(|(kind, _)| kind)
+                                .unwrap_or(FieldType::String);
+                            if let Some(index) = self.sources.index_of(&source_id) {
+                                self.sources
+                                    .add_column(index, &column, v2build::field_type(kind));
+                            }
+                            v2build::field_type(kind)
+                        }
+                    };
+                    let alias = self.field_prefix.clone().unwrap_or_default();
+                    self.catalog
+                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
+                }
+                None => {
+                    let kind = class_hint
+                        .map(jasper_class)
+                        .map(|(kind, _)| kind)
+                        .or_else(|| {
+                            self.sources
+                                .unique_kind(&column)
+                                .map(|kind| v2build::legacy_field_type(&kind))
+                        })
+                        .unwrap_or(FieldType::String);
+                    self.catalog.add(path.clone(), kind, None, None);
+                }
             }
         }
         path
     }
 
+    /// A parameter used without a declaration (CE2): the usage declares it as
+    /// a real catalog entry with its prompt, so the host prompts for it.
     fn ensure_param(&mut self, name: &str) -> String {
-        let path = format!("?{}", name.trim());
+        let name = name.trim();
+        let path = format!("?{name}");
         if !self.catalog.contains(&path) {
-            self.ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!(
-                    "parameter '{}' is not declared; added from its usage",
-                    name.trim()
-                ),
-            );
-            self.catalog
-                .add(path.clone(), FieldType::String, None, None);
+            self.catalog.push_field(source::parameter_field(
+                name,
+                V2FieldType::String,
+                None,
+                None,
+                None,
+            ));
         }
         path
     }
 
-    /// The collection the detail repeat will bind, without the placeholder
-    /// ledger row: the queryString FROM table, else the `data` placeholder.
-    /// [`Self::detail_collection`] derives the same value and adds the note
-    /// when the repeat is actually built; the band prefix pass needs the value
-    /// earlier, so it uses this quiet form.
+    /// The collection the detail repeat binds (CE2): the declared main-dataset
+    /// source id. The collection is never a placeholder.
     fn detail_collection_quiet(&self) -> String {
         self.collection
             .clone()
-            .unwrap_or_else(|| "data".to_string())
+            .unwrap_or_else(|| "report".to_string())
     }
 
     fn detail_collection(&mut self) -> String {
-        if self.collection.is_none() {
-            self.ledger
-                .decode(
-                    "loss.data.inference",
-                    "repeat-collection",
-                    "no FROM table found in the query; repeat bound to placeholder collection 'data'",
-                )
-                .with_payload("data");
-        }
         self.detail_collection_quiet()
+    }
+
+    /// Projects the declared sources into the IR (CE2, D019): one model per
+    /// source and the bindable `fields[]` entries with `sourceId`/`modelPath`.
+    fn finish_sources(&mut self) {
+        self.sources.finish(&mut self.data_sources);
+        for field in self.sources.fields() {
+            self.catalog.push_field(field);
+        }
+        self.sources.stamp_model_paths(&mut self.catalog.fields);
     }
 
     // Page bands become role sections (`pageHeader`/`pageFooter`): the
@@ -1759,7 +1918,7 @@ impl Ctx {
         let Some(band) = band else {
             return;
         };
-        if band.children().filter(|c| c.is_element()).next().is_none() {
+        if band.children().find(|c| c.is_element()).is_none() {
             return;
         }
         let mut refs = Vec::new();
@@ -1780,12 +1939,13 @@ impl Ctx {
     }
 }
 
-fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
+fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, ImportError> {
     let mut ctx = Ctx {
         ledger: LossLedger::new(),
         catalog: FieldCatalog::default(),
         totals: TotalRegistry::new(),
         data_sources: v2build::DataSources::default(),
+        sources: Sources::default(),
         content_w_um: 0,
         content_h_um: 0,
         columns: None,
@@ -1794,18 +1954,21 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         style_missing_noted: Vec::new(),
         style_map_noted: std::collections::HashSet::new(),
         variables: HashMap::new(),
-        variables_noted: false,
+        errors: Vec::new(),
+        external_styles: false,
         conditional_styles_noted: false,
         markup_noted: false,
         pdf_fonts_noted: false,
         asset_index: HashMap::new(),
         collection: None,
+        declared_fields: Vec::new(),
         field_prefix: None,
+        field_source: None,
         filter: None,
     };
 
     ctx.collect_definitions(root);
-    let page_setup = page_setup_attrs(root, &mut ctx.ledger);
+    let page_setup = page_setup_attrs(root, &mut ctx.ledger)?;
     let (content_w_mm, content_h_mm) = content_box_mm(&page_setup);
     ctx.content_w_um = units::mm_to_um(content_w_mm);
     ctx.content_h_um = units::mm_to_um(content_h_mm);
@@ -1860,26 +2023,8 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
             .filter(|e| !e.is_empty())
             .and_then(jrxml_field_key);
         group_keys.push(key.clone());
-        // Jasper pagination flags outside the lowered shape stay visible.
-        for attr_name in ["isStartNewPage", "isResetPageNumber"] {
-            if attr(*g, attr_name).is_some_and(|v| v == "true") {
-                ctx.ledger.open(
-                    "loss.group.options",
-                    label.to_string(),
-                    format!("group '{label}' attribute {attr_name}=\"true\" is not represented"),
-                );
-            }
-        }
-        if attr(*g, "minHeightToStartNewPage")
-            .and_then(parse_num)
-            .is_some_and(|v| v > 0.0)
-        {
-            ctx.ledger.open(
-                "loss.group.options",
-                label.to_string(),
-                format!("group '{label}' minHeightToStartNewPage is not represented"),
-            );
-        }
+        // D018 / CE3: the group pagination flags are first-class (see
+        // `build_group_defs`); no ledger row.
         if key.is_none() {
             match child(*g, "groupExpression").map(text).map(str::trim) {
                 Some(expr) if !expr.is_empty() => {
@@ -1911,9 +2056,11 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         (0..groups.len()).map(|_| (None, None)).collect();
     for (index, g) in groups.iter().enumerate() {
         ctx.field_prefix = Some(detail_alias.clone());
+        ctx.field_source = ctx.collection.clone();
         let header = take_group_band(&mut ctx, *g, "groupHeader", "header");
         let footer = take_group_band(&mut ctx, *g, "groupFooter", "footer");
         ctx.field_prefix = None;
+        ctx.field_source = None;
         group_bands[index] = (header, footer);
     }
 
@@ -1926,8 +2073,10 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     for d in children(root, "detail") {
         if let Some(band) = child(d, "band") {
             ctx.field_prefix = Some(detail_alias.clone());
+            ctx.field_source = ctx.collection.clone();
             detail_children.extend(ctx.band_elements(band, false, &mut detail_refs));
             ctx.field_prefix = None;
+            ctx.field_source = None;
             detail_height = ctx.band_frame(band);
         }
     }
@@ -1956,7 +2105,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
         }
     }
     // A lowered record selection without a detail repeat cannot attach: the
-    // honest row stays (WP11 — never a silent drop).
+    // row stays (WP11 — never a silent drop).
     if ctx.filter.is_some() {
         ctx.ledger.open(
             "loss.filter.expression",
@@ -2028,11 +2177,11 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
             "background band dropped (IR carries no page background)",
         ),
     ] {
-        if let Some(band) = child(root, section).and_then(|c| child(c, "band")) {
-            if band.children().any(|c| c.is_element()) {
-                ctx.ledger
-                    .open("loss.band.nodata-background", section, label);
-            }
+        if let Some(band) = child(root, section).and_then(|c| child(c, "band"))
+            && band.children().any(|c| c.is_element())
+        {
+            ctx.ledger
+                .open("loss.band.nodata-background", section, label);
         }
     }
 
@@ -2041,6 +2190,69 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     if !out.is_empty() {
         document.children = Some(out);
     }
+
+    // D018 / CE3: every non-aggregate variable is a first-class executable
+    // definition (used or not); aggregate declarations already lowered into
+    // `totals[]` at their usages.
+    let declared: Vec<(String, VarInfo)> = {
+        let mut entries: Vec<(String, VarInfo)> = ctx
+            .variables
+            .iter()
+            .map(|(name, info)| (name.clone(), info.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    };
+    let mut variables: Vec<rpt_core::v2::VariableDef> = Vec::new();
+    for (name, var) in declared {
+        if variable_kind(&var.calculation).is_some() {
+            continue;
+        }
+        let id = crate::totals::sanitize_total_id(&name);
+        let mut refs = Vec::new();
+        let expr = ctx.map_expression(&var.expr, &format!("variable {name}"), None, &mut refs);
+        let expr = match expr {
+            Expr::Field(path) => rpt_core::Expr {
+                lang: "rhai".to_string(),
+                source: format!(
+                    "field(\"{}\")",
+                    path.replace('\\', "\\\\").replace('"', "\\\"")
+                ),
+            },
+            Expr::Script(source) => rpt_core::Expr {
+                lang: "rhai".to_string(),
+                source,
+            },
+            Expr::Literal(text) => rpt_core::Expr {
+                lang: "rhai".to_string(),
+                source: serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string()),
+            },
+            _ => {
+                ctx.errors.push(ImportError::new(
+                    "import.unsupported-construct",
+                    format!("variable {name}"),
+                    format!("variable '{name}' expression could not be lowered"),
+                ));
+                continue;
+            }
+        };
+        variables.push(rpt_core::v2::VariableDef {
+            id,
+            name,
+            expr,
+            scope: rpt_core::v2::VariableScope::Report,
+            initial: None,
+            reset_on: None,
+        });
+    }
+    if !ctx.errors.is_empty() {
+        let mut errors = std::mem::take(&mut ctx.errors);
+        return Err(errors.remove(0));
+    }
+
+    // CE2 (D019): the declared main dataset projects into the IR after the
+    // band walk — usage-added columns included.
+    ctx.finish_sources();
 
     let meta = v2build::meta("jrxml", source_name.to_string(), None);
 
@@ -2053,7 +2265,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     };
 
     let Ctx {
-        mut ledger,
+        ledger,
         catalog,
         totals,
         data_sources,
@@ -2061,22 +2273,23 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> ImportedProject {
     } = ctx;
 
     if document.children.is_none() {
-        ledger.decode(
-            "loss.meta.empty-body",
+        return Err(ImportError::new(
+            "import.empty-body",
             "document",
-            "no body content was mapped; check the page-band roles or the dropped-object notes",
-        );
+            "the report body mapped no content; the source carries no printable body",
+        ));
     }
 
-    let ir = v2build::project(
+    let ir = v2build::project(v2build::ProjectParts {
         meta,
         page_setup,
-        catalog.fields,
+        fields: catalog.fields,
         document,
-        totals.finish(),
-        data_sources.into_vec(),
-        Vec::new(),
-    );
+        totals: totals.finish(),
+        data_sources: data_sources.into_vec(),
+        variables,
+        decisions: Vec::new(),
+    });
     v2build::finish(ir, ledger, source_name)
 }
 
@@ -2114,7 +2327,7 @@ fn jrxml_field_key(expr: &str) -> Option<String> {
 }
 
 /// Groups (and their bands) without a detail repeat cannot attach: every
-/// lowered group keeps an honest row and the bands drop with it (they have no
+/// lowered group keeps an row and the bands drop with it (they have no
 /// boundary to print at).
 fn drop_unattached_groups(
     ctx: &mut Ctx,
@@ -2145,7 +2358,6 @@ fn build_group_defs(
     group_keys: &[Option<String>],
     group_bands: &mut [(Option<Node>, Option<Node>)],
 ) -> Vec<GroupDef> {
-    let _ = groups;
     let mut out = Vec::new();
     for (index, key_path) in group_keys.iter().enumerate() {
         let Some(key_path) = key_path else {
@@ -2153,12 +2365,37 @@ fn build_group_defs(
         };
         let header = group_bands[index].0.take();
         let footer = group_bands[index].1.take();
+        let element = groups.get(index);
+        let is_true = |name: &str| {
+            element
+                .and_then(|g| attr(*g, name))
+                .is_some_and(|value| value == "true")
+        };
+        let repeat_header = element
+            .and_then(|g| attr(*g, "isReprintHeaderOnEachPage"))
+            .map(|value| value != "false")
+            .unwrap_or(true);
+        let min_height = element
+            .and_then(|g| attr(*g, "minHeightToStartNewPage"))
+            .and_then(parse_num)
+            .map(|px| {
+                let mm = px_to_mm(px);
+                (mm * 1000.0).round() / 1000.0
+            })
+            .filter(|mm| *mm > 0.0);
         out.push(GroupDef {
             id: crate::totals::sanitize_total_id(&format!("group-{}", index + 1)),
             key_path: key_path.clone(),
+            period: None,
             sort_dir: SortDir::Asc,
             // Jasper re-prints a spanning group's header by default.
-            repeat_header: true,
+            repeat_header,
+            keep_together: None,
+            visible_groups_per_page: None,
+            start_new_page: Some(is_true("isStartNewPage")),
+            union: None,
+            min_height_to_start_new_page: min_height.and_then(rpt_core::Mm::from_f64),
+            reset_page_number: Some(is_true("isResetPageNumber")),
             header,
             footer,
         });
@@ -2166,7 +2403,10 @@ fn build_group_defs(
     out
 }
 
-fn page_setup_attrs<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) -> PageSetup {
+fn page_setup_attrs<'a, 'input>(
+    root: X<'a, 'input>,
+    ledger: &mut LossLedger,
+) -> Result<PageSetup, ImportError> {
     let (mut w, mut h) = (210.0_f64, 297.0_f64);
     let (mut top, mut right, mut bottom, mut left) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for (name, slot, default_mm) in [
@@ -2174,19 +2414,21 @@ fn page_setup_attrs<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) ->
         ("pageHeight", &mut h, 297.0_f64),
     ] {
         match attr(root, name) {
-            Some(raw) => match parse_num(raw) {
-                Some(px) => *slot = px_to_mm(px),
-                None => {
-                    ledger.decode(
-                        "loss.decode.fallback",
+            Some(raw) => {
+                let px = parse_num(raw).ok_or_else(|| {
+                    ImportError::new(
+                        "decode.value-unparseable",
                         name,
-                        format!("{name} '{raw}' unparseable; A4 default used"),
-                    );
-                }
-            },
+                        format!("{name} '{raw}' unparseable"),
+                    )
+                })?;
+                *slot = px_to_mm(px);
+            }
             None => {
-                ledger.decode(
-                    "loss.decode.fallback",
+                // The JasperReports DTD declares A4 defaults for both
+                // attributes: the value is documented, the warning records it.
+                ledger.diagnostic(
+                    "decode.page-default",
                     name,
                     format!("{name} attribute missing; {default_mm}mm (A4) assumed"),
                 );
@@ -2200,20 +2442,17 @@ fn page_setup_attrs<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) ->
         ("leftMargin", &mut left),
     ] {
         if let Some(raw) = attr(root, name) {
-            *slot = match parse_num(raw) {
-                Some(px) => px_to_mm(px),
-                None => {
-                    ledger.decode(
-                        "loss.decode.fallback",
-                        name,
-                        format!("{name} '{raw}' unparseable; 0 used"),
-                    );
-                    0.0
-                }
-            };
+            let px = parse_num(raw).ok_or_else(|| {
+                ImportError::new(
+                    "decode.value-unparseable",
+                    name,
+                    format!("{name} '{raw}' unparseable"),
+                )
+            })?;
+            *slot = px_to_mm(px);
         }
     }
-    PageSetup {
+    Ok(PageSetup {
         size: page_size(w, h),
         margins: Margins {
             top: mm(top),
@@ -2226,7 +2465,7 @@ fn page_setup_attrs<'a, 'input>(root: X<'a, 'input>, ledger: &mut LossLedger) ->
         show_page_numbers: None,
         columns: None,
         grid: None,
-    }
+    })
 }
 
 // Plain `$F{X}` / `$P{X}` / `$V{X}` / `$P!{X}` fast paths: the whole body must
@@ -2335,10 +2574,10 @@ fn from_table(query: &str) -> Option<String> {
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$';
     let from_at = |i: usize| {
         i + 4 <= chars.len()
-            && chars[i].to_ascii_lowercase() == 'f'
-            && chars[i + 1].to_ascii_lowercase() == 'r'
-            && chars[i + 2].to_ascii_lowercase() == 'o'
-            && chars[i + 3].to_ascii_lowercase() == 'm'
+            && chars[i].eq_ignore_ascii_case(&'f')
+            && chars[i + 1].eq_ignore_ascii_case(&'r')
+            && chars[i + 2].eq_ignore_ascii_case(&'o')
+            && chars[i + 3].eq_ignore_ascii_case(&'m')
     };
     let mut i = 0usize;
     while i + 4 <= chars.len() {
@@ -2494,7 +2733,6 @@ const JAVA_DIALECT: crate::expr::parser::Dialect = crate::expr::parser::Dialect 
 /// `$F{}`/`$P{}`/`$V{}` map onto the cursor.
 struct JrxmlExprHost<'a> {
     ctx: &'a mut Ctx,
-    owner: String,
     depth: usize,
     refs: Vec<String>,
 }
@@ -2672,7 +2910,7 @@ fn mapped(script: String, path: String) -> crate::expr::parser::Mapped {
     }
 }
 
-/// The honest `Open` row of a chart element the closed shape cannot express.
+/// The `Open` row of a chart element the closed shape cannot express.
 fn chart_open(ledger: &mut LossLedger, owner: &str, reason: String, payload: String) -> Vec<Node> {
     ledger
         .open("loss.kind.chart", owner.to_string(), reason)
@@ -2685,7 +2923,7 @@ fn chart_open(ledger: &mut LossLedger, owner: &str, reason: String, payload: Str
 /// a literal name is display metadata the legend skips. The category field
 /// must be one plain `$F{X}` across every series; the values aggregate Sum
 /// (the Jasper dataset accumulates per row). `Err((reason, payload))` = the
-/// honest `Open` row.
+/// `Open` row.
 fn jrxml_category_series(
     ctx: &mut Ctx,
     owner: &str,
@@ -2706,15 +2944,15 @@ fn jrxml_category_series(
     let mut series: Vec<ChartSeries> = Vec::new();
     let mut category_path: Option<String> = None;
     for series_el in &series_els {
-        if let Some(series_expr) = child(*series_el, "seriesExpression").map(text) {
-            if jrxml_field_key(series_expr).is_some() {
-                return Err(open(
-                    format!(
-                        "chart '{owner}' series key is a dynamic field reference; the closed shape carries static series"
-                    ),
-                    series_expr.trim().to_string(),
-                ));
-            }
+        if let Some(series_expr) = child(*series_el, "seriesExpression").map(text)
+            && jrxml_field_key(series_expr).is_some()
+        {
+            return Err(open(
+                format!(
+                    "chart '{owner}' series key is a dynamic field reference; the closed shape carries static series"
+                ),
+                series_expr.trim().to_string(),
+            ));
         }
         let category_raw = child(*series_el, "categoryExpression").map(text);
         let value_raw = child(*series_el, "valueExpression").map(text);

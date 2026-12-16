@@ -1,0 +1,3 @@
+id,created,paid,customer,amount,note
+1001,2026-01-31,true,Ada,9.50,"First, priority"
+1002,2026-02-01,false,Grace,4.00,

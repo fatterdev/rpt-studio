@@ -12,7 +12,7 @@
 // human help line. Positioned-only fields carry `layout: "positioned"` so the
 // host can hide them on flow documents (v2 invariant 11) through one pure
 // filter (`propsModel.fieldsForBlock`).
-export type BlockFieldType = "text" | "select" | "number" | "boolean";
+export type BlockFieldType = "text" | "select" | "number" | "boolean" | "asset";
 
 /** Props information architecture (D017 / WP30): Content → Data → Pagination →
  * Appearance → Advanced. A section with no visible field is never rendered. */
@@ -216,11 +216,11 @@ export const BLOCKS: Record<BlockType, BlockDef> = {
   Image: {
     label: "Image",
     detail:
-      "Image leaf: a reportset-relative path or a data: URI (empty = honest placeholder box, docs/formats/rpts-v2.md §5.6).",
+      "Image leaf: a reportset-relative path or a data: URI (empty = empty box, docs/formats/rpts-v2.md §5.6).",
     icon: "file-media",
     fields: {
       "image.source": {
-        type: "text",
+        type: "asset",
         label: "Image file",
         section: "content",
         help: "A path inside the report folder (for example assets/logo.png) or an embedded data: URI.",
@@ -488,7 +488,7 @@ export const GRID_FIELDS: Record<string, BlockFieldDef> = {
 
 // Root pseudo-block: the page model. Editable in Props (from Outline or by clicking
 // the sheet margin) but never offered in the Toolbox — pages are output geometry,
-// not authoring containers.
+// not authoring containers (REWRITE-PLAN F3).
 export const ROOT_BLOCK_ID = "root";
 
 export const PAGE_BLOCK: BlockDef = {

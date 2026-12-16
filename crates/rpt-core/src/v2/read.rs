@@ -11,9 +11,9 @@ use std::fmt;
 use serde::de::IntoDeserializer;
 use serde_json::Value;
 
-use crate::v2::migrate::{migrate, MigrateError};
-use crate::v2::validate::{validate, validate_errors, Finding, Severity, ValidationReport};
 use crate::v2::ProjectIr;
+use crate::v2::migrate::{MigrateError, migrate};
+use crate::v2::validate::{Finding, Severity, ValidationReport, validate, validate_errors};
 
 /// A loaded reportset: the v2 document plus external asset bytes (populated by
 /// the v0/v1 migration; a v2 file keeps embedded images in the document).

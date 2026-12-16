@@ -1,0 +1,57 @@
+name: Feature request
+description: Propose a capability, an importer/exporter or a workflow improvement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        rpt-studio is IR-native and engine-neutral. Please check
+        [Known limitations](../../docs/KNOWN-LIMITATIONS.md) first: the four
+        external boundaries (`hostData`, `fontLicense`, `foreignRuntime`,
+        `nativeLibrary`) are closed decisions, and an unsupported construct is
+        a structured error, never a placeholder.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what blocks you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The user-facing behavior you expect. If it maps to a format construct, name it.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Designer canvas
+        - Import
+        - Data model / bindings
+        - Export
+        - Runtime / PDF
+        - MCP server
+        - Accessibility / localization
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, workarounds or another tool that solves it.
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Boundary check
+      options:
+        - label: This request does not require executing SQL/connections, embedding licensed fonts, a foreign runtime or a native library.
+          required: true
+        - label: This request is not a request to accept a silent placeholder for an unsupported construct.
+          required: true

@@ -2,11 +2,12 @@
 // load the vendored `@rpt-studio/runtime` wasm and register it as renderIr's
 // expression evaluator — one engine, no TS mirror of Rhai.
 //
-// The wasm asset lands next to the bundle (esbuild file loader); the host panel
-// posts its webview URI with the first message (browsers need the resource URI,
-// never a raw filesystem path).
+// The host panel posts the webview URI of the single shipped copy
+// (`runtime/dist/rpt-runtime.wasm`) with the first message (browsers need the
+// resource URI, never a raw filesystem path); the webview build stubs the
+// package's default `?url` import so no duplicate asset is emitted.
 import { createRuntime, type TemplateRuntime } from "../../../runtime/src/index";
-import { setCrosstabHtmlRenderer, setBarcodeSvgRenderer, setChartSvgRenderer, setExprEvaluator } from "./renderIr";
+import { setCrosstabHtmlRenderer, setBarcodeSvgRenderer, setChartSvgRenderer, setExprEvaluator, setGaugeSvgRenderer, setMapSvgRenderer, setSparklineSvgRenderer } from "./renderIr";
 
 let pending: Promise<TemplateRuntime | undefined> | undefined;
 
@@ -57,6 +58,17 @@ async function load(wasmUri: string | undefined): Promise<TemplateRuntime | unde
     setChartSvgRenderer((ir, data, nodeId) =>
       runtime.chartSvgByNode(ir as unknown as Parameters<typeof runtime.chartSvgByNode>[0], data, nodeId)
     );
+    // The CE3 visual kinds (gauge/sparkline/map) render through the same
+    // runtime geometry — one source of truth (no second SVG in TS).
+    setGaugeSvgRenderer((ir, data, nodeId) =>
+      runtime.gaugeSvgByNode(ir as unknown as Parameters<typeof runtime.gaugeSvgByNode>[0], data, nodeId)
+    );
+    setSparklineSvgRenderer((ir, data, nodeId) =>
+      runtime.sparklineSvgByNode(ir as unknown as Parameters<typeof runtime.sparklineSvgByNode>[0], data, nodeId)
+    );
+    setMapSvgRenderer((ir, data, nodeId) =>
+      runtime.mapSvgByNode(ir as unknown as Parameters<typeof runtime.mapSvgByNode>[0], data, nodeId)
+    );
     return runtime;
   } catch (err) {
     console.warn("rpt-studio: the expression engine did not load:", err);
@@ -64,6 +76,9 @@ async function load(wasmUri: string | undefined): Promise<TemplateRuntime | unde
     setBarcodeSvgRenderer(undefined);
     setCrosstabHtmlRenderer(undefined);
     setChartSvgRenderer(undefined);
+    setGaugeSvgRenderer(undefined);
+    setSparklineSvgRenderer(undefined);
+    setMapSvgRenderer(undefined);
     return undefined;
   }
 }

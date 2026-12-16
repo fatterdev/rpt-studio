@@ -1,11 +1,16 @@
-// The six WP22 MCP tools (docs/MCP.md): create, modify, declare, validate,
-// render and package. The tools only orchestrate filesystem + JSON; migration,
-// validation, writing, the semantic view, grid recompute, pack/unpack and
-// rendering all go through the Rust core (`coreWasm.ts`). There is no second
-// renderer and no stored semantic view.
+// The seven MCP tools (docs/MCP.md): create, modify, declare, import a data
+// model, validate, render and package. The tools only orchestrate filesystem +
+// JSON; migration, validation, writing, the semantic view, grid recompute,
+// pack/unpack, model parsing and rendering all go through the Rust core
+// (`coreWasm.ts` / `importers/wasm.ts`). There is no second renderer and no
+// stored semantic view.
 import {
+  IrDataModel,
   IrDataSource,
   IrField,
+  IrFieldType,
+  IrModelKind,
+  IrModelNode,
   IrNode,
   ProjectIR,
   blankIr,
@@ -14,6 +19,9 @@ import {
   walkNodes,
 } from "../ir";
 import { CanvasOp, applyOp, applyRootProps } from "../canvasOps";
+import { defaultAlias } from "../modelTree";
+import { declareModelFields, modelSample } from "../modelFields";
+import { importWasm } from "../importers/wasm";
 import {
   CoreFinding,
   canonicalIrText,
@@ -42,6 +50,7 @@ import {
   resolvedPath,
 } from "./workspace";
 import { isPlainObject } from "./protocol";
+import { redactSecrets } from "../redaction";
 
 export interface ToolDefinition {
   name: string;
@@ -73,8 +82,87 @@ const PATCHABLE_TOP_LEVEL = new Set([
 const PAGE_SIZES = ["A4", "A5", "Letter", "Legal"];
 const FIELD_TYPES = ["string", "number", "date", "boolean"];
 
+// The model formats of `rpt_model_core::ModelFormat` (docs/formats/data-model.md
+// §1): canonical ids plus the documented aliases, mapped to the canonical id.
+const MODEL_FORMATS: Record<string, string> = {
+  "json-schema": "json-schema",
+  jsonschema: "json-schema",
+  json_schema: "json-schema",
+  "json-sample": "json-sample",
+  jsonsample: "json-sample",
+  json_sample: "json-sample",
+  xsd: "xsd",
+  "xml-schema": "xsd",
+  xml: "xml",
+  "xml-sample": "xml",
+  xmlsample: "xml",
+  csv: "csv",
+  tsv: "tsv",
+  tab: "tsv",
+  "tab-separated": "tsv",
+  dataset: "dataset",
+  "data-set": "dataset",
+};
+
+const MODEL_FORMAT_IDS = [
+  "json-schema",
+  "json-sample",
+  "xsd",
+  "xml",
+  "csv",
+  "tsv",
+  "dataset",
+];
+
+// The data-source kind a format defaults to when the caller does not override
+// it (the same mapping the designer's import command uses).
+const MODEL_FORMAT_KIND: Record<string, string> = {
+  "json-schema": "json",
+  "json-sample": "json",
+  xsd: "xsd",
+  xml: "xml",
+  csv: "csv",
+  tsv: "csv",
+  dataset: "dataset",
+};
+
+function resolveModelFormat(value: string): string | undefined {
+  return MODEL_FORMATS[value.trim().toLowerCase()];
+}
+
+function decodeBase64(value: string): Uint8Array | ToolCallResult {
+  const compact = value.replace(/\s+/g, "");
+  if (
+    compact.length === 0 ||
+    compact.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)
+  ) {
+    return fail("params.invalid", '"contentBase64" is not valid base64');
+  }
+  return new Uint8Array(Buffer.from(compact, "base64"));
+}
+
 function jsonText(value: unknown): string {
-  return JSON.stringify(value, null, 2);
+  // PR8: every MCP response is a serialized surface. The redaction runs on the
+  // serialized text so a credential cannot survive in a nested string, an
+  // error message or a rendered HTML payload.
+  return redactSecrets(JSON.stringify(value, null, 2));
+}
+
+/** The producer-side guard: data-source documentation is inert but still a
+ * serialized surface; the importers apply the same rule (rptz §3, WP11). */
+function redactDataSources(ir: ProjectIR): void {
+  if (!Array.isArray(ir.dataSources)) {
+    return; // a malformed patch is the validator's loud failure, not a crash
+  }
+  for (const source of ir.dataSources) {
+    if (source.query) {
+      source.query = redactSecrets(source.query);
+    }
+    if (source.description) {
+      source.description = redactSecrets(source.description);
+    }
+  }
 }
 
 function ok(value: unknown): ToolCallResult {
@@ -319,6 +407,7 @@ async function createReport(
     // custom page size/margins must move them with the page.
     syncRootFrameToPage(ir, previousContent);
   }
+  redactDataSources(ir);
 
   let text: string;
   try {
@@ -486,6 +575,7 @@ async function modifyReportLayout(
     return writeFailure(ir, err);
   }
   ir = grid.ir;
+  redactDataSources(ir);
 
   let text: string;
   try {
@@ -558,6 +648,14 @@ async function declareDataSource(
   if (isToolFailure(description)) {
     return description;
   }
+  const modelValue = args.model;
+  if (
+    modelValue !== undefined &&
+    modelValue !== null &&
+    !isPlainObject(modelValue)
+  ) {
+    return fail("params.invalid", '"model" must be a model object or null');
+  }
   const fieldsValue = args.fields;
   if (fieldsValue !== undefined && !Array.isArray(fieldsValue)) {
     return fail("params.invalid", '"fields" must be an array');
@@ -581,6 +679,13 @@ async function declareDataSource(
     if (description !== undefined) {
       existingSource.description = description;
     }
+    // The model upserts with the source: absent keeps the current one, null
+    // clears it, an object replaces it (validated by the Rust core on write).
+    if (modelValue === null) {
+      delete existingSource.model;
+    } else if (modelValue !== undefined) {
+      existingSource.model = modelValue as unknown as IrDataModel;
+    }
   } else {
     const source: IrDataSource = { id: sourceId, kind };
     if (query !== undefined) {
@@ -588,6 +693,9 @@ async function declareDataSource(
     }
     if (description !== undefined) {
       source.description = description;
+    }
+    if (modelValue !== undefined && modelValue !== null) {
+      source.model = modelValue as unknown as IrDataModel;
     }
     ir.dataSources.push(source);
   }
@@ -730,6 +838,7 @@ async function declareDataSource(
       ir.fields.push(field);
     }
   }
+  redactDataSources(ir);
 
   let text: string;
   try {
@@ -749,6 +858,136 @@ async function declareDataSource(
     id,
     dataSources: ir.dataSources,
     fields: ir.fields,
+    semanticView: semantic(ir, id, saved.ref.form),
+  });
+}
+
+// ── import_data_model ────────────────────────────────────────────────────────
+
+async function importDataModel(
+  ctx: McpContext,
+  args: Record<string, unknown>
+): Promise<ToolCallResult> {
+  const idOrFailure = requireString(args, "id");
+  if (isToolFailure(idOrFailure)) {
+    return idOrFailure;
+  }
+  const id = idOrFailure;
+  const sourceIdOrFailure = requireString(args, "sourceId");
+  if (isToolFailure(sourceIdOrFailure)) {
+    return sourceIdOrFailure;
+  }
+  const sourceId = sourceIdOrFailure;
+  if (!REPORT_ID_PATTERN.test(sourceId)) {
+    return fail(
+      "params.invalid",
+      `"sourceId" must match ^[A-Za-z0-9_-]+$ (data source ids share the node id grammar)`
+    );
+  }
+  const formatOrFailure = requireString(args, "format");
+  if (isToolFailure(formatOrFailure)) {
+    return formatOrFailure;
+  }
+  const format = resolveModelFormat(formatOrFailure);
+  if (!format) {
+    return fail(
+      "params.invalid",
+      `"format" must be one of ${MODEL_FORMAT_IDS.join(", ")} (aliases accepted)`
+    );
+  }
+  const content = optionalString(args.content, "content");
+  if (isToolFailure(content)) {
+    return content;
+  }
+  const contentBase64 = optionalString(args.contentBase64, "contentBase64");
+  if (isToolFailure(contentBase64)) {
+    return contentBase64;
+  }
+  if ((content === undefined) === (contentBase64 === undefined)) {
+    return fail(
+      "params.invalid",
+      'provide exactly one of "content" (UTF-8 text) or "contentBase64" (base64 bytes)'
+    );
+  }
+  let bytes: Uint8Array;
+  if (content !== undefined) {
+    bytes = new Uint8Array(Buffer.from(content, "utf8"));
+  } else {
+    const decoded = decodeBase64(contentBase64 as string);
+    if (isToolFailure(decoded)) {
+      return decoded;
+    }
+    bytes = decoded;
+  }
+  const kindValue = optionalString(args.kind, "kind");
+  if (isToolFailure(kindValue)) {
+    return kindValue;
+  }
+  const description = optionalString(args.description, "description");
+  if (isToolFailure(description)) {
+    return description;
+  }
+  const declareFieldsValue = optionalBoolean(args.declareFields, "declareFields");
+  if (isToolFailure(declareFieldsValue)) {
+    return declareFieldsValue;
+  }
+
+  let model: IrDataModel;
+  try {
+    model = JSON.parse(
+      importWasm().import_data_model(format, bytes)
+    ) as IrDataModel;
+  } catch (err) {
+    // The core's message is `<code> at <path>: <message>` — a structured
+    // parser failure, never a guessed shape.
+    return fail(
+      "model.parse",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  const { ref, loaded } = await loadReportsetById(ctx, id);
+  const ir = loaded.ir;
+  const kind = kindValue ?? MODEL_FORMAT_KIND[format] ?? "dataset";
+  const existingSource = ir.dataSources.find((source) => source.id === sourceId);
+  if (existingSource) {
+    existingSource.kind = kind;
+    if (description !== undefined) {
+      existingSource.description = description;
+    }
+    existingSource.model = model;
+  } else {
+    const source: IrDataSource = { id: sourceId, kind, model };
+    if (description !== undefined) {
+      source.description = description;
+    }
+    ir.dataSources.push(source);
+  }
+
+  const declaredFields =
+    declareFieldsValue === false ? 0 : declareModelFields(ir, sourceId, model);
+  redactDataSources(ir);
+
+  let text: string;
+  try {
+    text = writeReport(JSON.stringify(ir));
+  } catch (err) {
+    return writeFailure(ir, err);
+  }
+  const saved = await saveReportsetCore(
+    ctx.fs,
+    ref,
+    ir,
+    loaded.assets,
+    loaded.sampleData,
+    text
+  );
+  return ok({
+    id,
+    dataSources: ir.dataSources,
+    fields: ir.fields,
+    declaredFields,
+    sample: modelSample(ir),
     semanticView: semantic(ir, id, saved.ref.form),
   });
 }
@@ -1021,8 +1260,8 @@ export const TOOLS: ToolDefinition[] = [
     description:
       "Declare or update a data source and its field contract (declarative and " +
       "inert — the server never executes a query). Upserts dataSources[] by id " +
-      "and fields[] by path, preserving untouched members, then validates and " +
-      "writes the canonical form.",
+      "(including an optional neutral model tree) and fields[] by path, " +
+      "preserving untouched members, then validates and writes the canonical form.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1074,8 +1313,68 @@ export const TOOLS: ToolDefinition[] = [
             additionalProperties: false,
           },
         },
+        model: {
+          type: ["object", "null"],
+          description:
+            "The neutral data model (rpts-v2 §9.1): { version?, root: { name, kind, ... } }. " +
+            "Absent keeps the current model, null clears it; the Rust core validates it.",
+          properties: {
+            version: { type: "integer", minimum: 1 },
+            root: { type: "object" },
+          },
+          required: ["root"],
+          additionalProperties: false,
+        },
       },
       required: ["id", "sourceId", "kind"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "import_data_model",
+    description:
+      "Parse a neutral data model through the Rust model core and attach it to a " +
+      "data source (declarative and inert — the server never opens a connection or " +
+      "executes a query). Accepts JSON Schema, a JSON sample, XSD, an XML sample, " +
+      "CSV/TSV or a dataset descriptor; upserts dataSources[].model, optionally " +
+      "projects the model leaves into fields[], validates, writes the canonical " +
+      "form and returns the deterministic model sample plus the live semantic view.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Report id" },
+        sourceId: {
+          type: "string",
+          description: "dataSources[].id (^[A-Za-z0-9_-]+$)",
+        },
+        format: {
+          type: "string",
+          enum: MODEL_FORMAT_IDS,
+          description: "The model input format (docs/formats/data-model.md §1)",
+        },
+        content: {
+          type: "string",
+          description: "The model text (UTF-8); exactly one of content/contentBase64",
+        },
+        contentBase64: {
+          type: "string",
+          description: "The model bytes as base64; exactly one of content/contentBase64",
+        },
+        kind: {
+          type: "string",
+          description:
+            "Source kind override (defaults to json, xsd, xml, csv or dataset for the format)",
+        },
+        description: { type: "string" },
+        declareFields: {
+          type: "boolean",
+          default: true,
+          description:
+            "Project the model leaves into fields[] (missing paths only; existing fields are preserved)",
+        },
+      },
+      required: ["id", "sourceId", "format"],
+      oneOf: [{ required: ["content"] }, { required: ["contentBase64"] }],
       additionalProperties: false,
     },
   },
@@ -1103,7 +1402,7 @@ export const TOOLS: ToolDefinition[] = [
     description:
       "Render a reportset to HTML through the client runtime. The data defaults " +
       "to the deterministic sample_data; sealed assets come from the container. " +
-      "Returns { id, html, warnings } — warnings are the runtime's honest " +
+      "Returns { id, html, warnings } — warnings are the runtime's typed " +
       "degradations, never silent.",
     inputSchema: {
       type: "object",
@@ -1152,6 +1451,8 @@ export async function callTool(
         return await modifyReportLayout(ctx, args);
       case "declare_data_source":
         return await declareDataSource(ctx, args);
+      case "import_data_model":
+        return await importDataModel(ctx, args);
       case "validate_report":
         return await validateReportTool(ctx, args);
       case "render_preview":

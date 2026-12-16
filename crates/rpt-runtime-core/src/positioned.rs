@@ -1,5 +1,5 @@
 //! Positioned pagination ([docs/FORMAT.md](../../docs/FORMAT.md) §Positioned
-//! layout): the runtime's own paginator for
+//! layout, EXECUTIVE-PLAN §3.1 / WP3): the runtime's own paginator for
 //! `document.layout = "positioned"`. One placement pass, two backends (HTML
 //! absolute pages in `render.rs`, PDF absolute ops in `layout.rs`) — Paged.js
 //! is never used on positioned documents.
@@ -31,19 +31,20 @@
 //!   stays parent-relative for the HTML box tree (docs/FORMAT.md §Positioned
 //!   layout).
 
-use crate::eval::{compare, js_truthy, resolve_path, Scope};
-use crate::render::{RuntimeWarning, WarningCode};
-use crate::totals::{numeric, TotalEngine};
+use crate::eval::{Scope, compare, js_truthy, resolve_path};
+use crate::exprs::{ExprInput, ExprsEngine};
+use crate::render::{Diagnostic, codes};
+use crate::totals::{TotalEngine, numeric};
 use rpt_core::{
     ConditionOperator, Frame, Layout, PageSize, PresetSize, ProjectIr, SectionRole, SortDir,
 };
 use rpt_export_core::resolve::{
-    known_condition, node_filter, node_id, node_visibility, resolve_document, root_children, ResolvedGroup,
-    ResolvedNode,
+    ResolvedGroup, ResolvedNode, known_condition, node_filter, node_id, node_visibility,
+    resolve_document, root_children,
 };
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One absolutely placed node: origin in millimetres relative to the page
 /// content box (parent origins are baked in for every depth, so both backends
@@ -56,6 +57,8 @@ use std::collections::HashSet;
 #[derive(Debug, Clone)]
 pub(crate) struct Placed<'a> {
     pub page: usize,
+    /// The displayed page number (1-based; group `resetPageNumber` restarts it).
+    pub display_page: usize,
     pub depth: usize,
     pub x: f64,
     pub y: f64,
@@ -63,6 +66,10 @@ pub(crate) struct Placed<'a> {
     pub scopes: Vec<Scope<'a>>,
     pub rows: Option<&'a [Value]>,
     pub row_index: Option<usize>,
+    /// The effective frame height in mm (PR3 grow-to-fit): `None` = the
+    /// node's authored frame height; `Some` = the measured/grown height the
+    /// backends draw the box with.
+    pub height: Option<f64>,
 }
 
 /// The paginated positioned document: header/footer stamps (expanded per page)
@@ -73,7 +80,7 @@ pub(crate) struct PositionedDoc<'a> {
     pub footer: Vec<Placed<'a>>,
     pub body: Vec<Placed<'a>>,
     pub page_count: usize,
-    pub warnings: Vec<RuntimeWarning>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 pub fn page_size_mm(ir: &ProjectIr) -> (f64, f64) {
@@ -136,7 +143,10 @@ fn frame_of(node: &ResolvedNode) -> Option<&Frame> {
         | ResolvedNode::Checkbox { frame, .. }
         | ResolvedNode::Barcode { frame, .. }
         | ResolvedNode::Crosstab { frame, .. }
-        | ResolvedNode::Chart { frame, .. } => frame.as_ref(),
+        | ResolvedNode::Chart { frame, .. }
+        | ResolvedNode::Gauge { frame, .. }
+        | ResolvedNode::Sparkline { frame, .. }
+        | ResolvedNode::Map { frame, .. } => frame.as_ref(),
     }
 }
 
@@ -161,6 +171,204 @@ fn extent(frame: &Frame) -> f64 {
     frame.y.as_f64() + frame.height.as_f64()
 }
 
+/// The tolerance under which two millimetre lengths are the same frame.
+const HEIGHT_EPSILON: f64 = 1e-9;
+
+/// The print state and registries one grow-to-fit measurement evaluates
+/// against: the placement's scopes and row cursor, the document data and the
+/// shared total/expression engines.
+struct MeasureCtx<'a, 'b> {
+    display_page: usize,
+    scopes: &'b [Scope<'a>],
+    rows: Option<&'a [Value]>,
+    row_index: Option<usize>,
+    data: &'a Value,
+    fields: &'b [rpt_core::Field],
+    totals: &'b TotalEngine<'a>,
+    exprs: &'b mut ExprsEngine,
+}
+
+/// The grow-to-fit height of one node (PR3, docs/FORMAT.md §Layout behavior
+/// tokens): the authored frame height unless the node carries `canGrow`.
+///
+/// Closed semantics: a text/field leaf grows to its measured content height
+/// (the shared wrap metrics the PDF painter uses, so HTML and PDF agree); an
+/// image grows to its intrinsic aspect height at the frame width; a container
+/// grows to its children's extent. The enclosing body/row/band box grows by
+/// the same amount and the following placements shift; the paginator breaks on
+/// the grown height.
+fn grown_height<'a>(
+    node: &ResolvedNode,
+    ctx: &mut MeasureCtx<'a, '_>,
+    assets: &HashMap<String, Vec<u8>>,
+) -> f64 {
+    let Some(frame) = frame_of(node) else {
+        return 0.0;
+    };
+    let mut height = frame.height.as_f64();
+    let Some(hints) = style_hints_of(node) else {
+        return height;
+    };
+    if !hints.can_grow() {
+        return height;
+    }
+    let width = frame.width.as_f64().max(0.0);
+    match node {
+        ResolvedNode::Text { text, runs, .. } => {
+            let measured = match runs {
+                Some(runs) => {
+                    let resolved = measure_runs(runs, ctx);
+                    crate::layout::measure_leaf_height_mm(None, Some(&resolved), Some(hints), width)
+                }
+                None => crate::layout::measure_leaf_height_mm(Some(text), None, Some(hints), width),
+            };
+            height = height.max(measured);
+        }
+        ResolvedNode::Field { .. } => {
+            let value = measure_field_value(node, ctx);
+            height = height.max(crate::layout::measure_leaf_height_mm(
+                Some(&value),
+                None,
+                Some(hints),
+                width,
+            ));
+        }
+        ResolvedNode::Image {
+            asset_id,
+            data_path,
+            ..
+        } => {
+            if let Some((w, h)) = image_dimensions(
+                asset_id.as_deref(),
+                data_path.as_deref(),
+                ctx.scopes,
+                ctx.data,
+                assets,
+            )
+            .filter(|(w, _)| *w > 0)
+            {
+                height = height.max(width * h as f64 / w as f64);
+            }
+        }
+        ResolvedNode::Section { .. } | ResolvedNode::Conditional { .. } => {
+            for child in children_of(node).unwrap_or(&[]) {
+                let cy = frame_of(child).map(|f| f.y.as_f64()).unwrap_or(0.0);
+                height = height.max(cy + grown_height(child, ctx, assets));
+            }
+        }
+        // A repeat's own frame is its row stride; the rows grow individually.
+        _ => {}
+    }
+    height
+}
+
+/// Resolve one text node's runs to literal text for measurement (PR3): the
+/// same value rules the backends apply; diagnostics are discarded here (the
+/// backend emits them once).
+fn measure_runs<'a>(
+    runs: &[rpt_core::TextRun],
+    ctx: &mut MeasureCtx<'a, '_>,
+) -> Vec<rpt_core::TextRun> {
+    let required: HashSet<String> = HashSet::new();
+    let mut scratch: Vec<Diagnostic> = Vec::new();
+    crate::render::resolve_runs(runs, None, |run| {
+        let path_value = run
+            .field_path
+            .as_deref()
+            .and_then(|path| resolve_path(path, ctx.scopes, ctx.data));
+        let expr_value = run.expr.as_ref().map(|expr| {
+            let input = ExprInput {
+                scopes: ctx.scopes,
+                rows: ctx.rows,
+                row_index: ctx.row_index,
+                page: Some(ctx.display_page),
+                total_pages: None,
+                groups: &[],
+                row: None,
+            };
+            ctx.exprs.eval(&expr.source, ctx.totals, input)
+        });
+        crate::render::run_value(
+            ctx.fields,
+            run,
+            "",
+            path_value,
+            expr_value,
+            &required,
+            &mut scratch,
+        )
+    })
+}
+
+/// Resolve one field node's displayed text for measurement (PR3): the same
+/// total/expr/path/format rules the backends apply.
+fn measure_field_value<'a>(node: &ResolvedNode, ctx: &mut MeasureCtx<'a, '_>) -> String {
+    let id = node_id(node).to_string();
+    if let Some(def) = ctx.totals.total_of_node(&id) {
+        let format = rpt_core::field_format_for(ctx.fields, &def.field_path).cloned();
+        return match ctx
+            .totals
+            .display_value(&id, ctx.scopes, Some(ctx.display_page))
+        {
+            Ok(value) => crate::render::format_or_raw(format.as_ref(), &value),
+            Err(_) => String::new(),
+        };
+    }
+    let ResolvedNode::Field {
+        path, expr, format, ..
+    } = node
+    else {
+        return String::new();
+    };
+    if let Some(script) = expr {
+        let input = ExprInput {
+            scopes: ctx.scopes,
+            rows: ctx.rows,
+            row_index: ctx.row_index,
+            page: Some(ctx.display_page),
+            total_pages: None,
+            groups: &[],
+            row: None,
+        };
+        return match ctx.exprs.eval(script, ctx.totals, input) {
+            Ok(value) if !value.is_null() => crate::render::value_to_string(&value),
+            _ => String::new(),
+        };
+    }
+    match path
+        .as_deref()
+        .and_then(|path| resolve_path(path, ctx.scopes, ctx.data))
+    {
+        Some(value) if !value.is_null() => crate::render::format_or_raw(format.as_ref(), value),
+        _ => String::new(),
+    }
+}
+
+/// The intrinsic pixel size of a positioned image (PR3): a static asset's
+/// bytes or the row's data-bound image value. `None` = no resolvable bytes
+/// (the image renders the empty box; there is no content to fit).
+fn image_dimensions(
+    asset_id: Option<&str>,
+    data_path: Option<&str>,
+    scopes: &[Scope<'_>],
+    data: &Value,
+    assets: &HashMap<String, Vec<u8>>,
+) -> Option<(u32, u32)> {
+    let bytes_for_path = |path: &str| -> Option<Vec<u8>> {
+        let value = resolve_path(path, scopes, data)?;
+        let uri = crate::images::image_src_from_value(value)?;
+        crate::images::bytes_from_data_uri(&uri)
+    };
+    if let Some(path) = data_path {
+        return bytes_for_path(path).and_then(|bytes| crate::images::dimensions(&bytes));
+    }
+    let asset = asset_id?;
+    if let Some(path) = asset.strip_prefix(rpt_core::v2::IMAGE_DATA_PATH_PREFIX) {
+        return bytes_for_path(path).and_then(|bytes| crate::images::dimensions(&bytes));
+    }
+    crate::images::dimensions(assets.get(asset)?)
+}
+
 /// Paginate a positioned document against data. Every node of the document
 /// comes out as a `Placed` item (depth-first); backends never recurse. The
 /// totals engine accumulates page-scope buckets while rows are placed and is
@@ -168,6 +376,9 @@ fn extent(frame: &Frame) -> f64 {
 pub(crate) fn paginate<'a>(
     ir: &ProjectIr,
     data: &'a Value,
+    variables: &[rpt_core::v2::VariableDef],
+    special: &std::collections::HashMap<String, rpt_core::v2::Node>,
+    style_when: &std::collections::HashMap<String, Vec<rpt_core::v2::StyleWhenRule>>,
 ) -> (
     PositionedDoc<'a>,
     TotalEngine<'a>,
@@ -178,7 +389,9 @@ pub(crate) fn paginate<'a>(
         Layout::Positioned,
         "flow documents use the flow pipeline"
     );
-    let resolved = resolve_document(ir);
+    let mut resolved = resolve_document(ir);
+    crate::render::apply_special_kinds(&mut resolved, special);
+    crate::render::apply_style_when(&mut resolved, style_when);
     let children = root_children(&resolved);
 
     let mut header_src: Vec<ResolvedNode> = Vec::new();
@@ -192,10 +405,42 @@ pub(crate) fn paginate<'a>(
         }
     }
 
+    let mut engine = TotalEngine::build(ir, data);
+    // One expression engine per positioned render (D014 / WP7): the
+    // visibility guards evaluate here (placement time) and the backends keep
+    // evaluating the value scripts on the same engine — one cursor, one
+    // Global/Shared state per render.
+    let mut exprs = crate::exprs::ExprsEngine::new(data);
+    exprs.with_variables(variables.to_vec());
+    // PR3: the static asset bytes feed the image grow-to-fit measurement.
+    let assets: HashMap<String, Vec<u8>> = ir
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            rpt_core::b64::decode(&asset.data_base64).map(|bytes| (asset.id.clone(), bytes))
+        })
+        .collect();
+    let fields = ir.fields.as_slice();
+
     let header_extent = header_src
         .iter()
-        .filter_map(frame_of)
-        .map(extent)
+        .map(|node| {
+            let y = frame_of(node).map(|f| f.y.as_f64()).unwrap_or(0.0);
+            y + grown_height(
+                node,
+                &mut MeasureCtx {
+                    display_page: 1,
+                    scopes: &[],
+                    rows: None,
+                    row_index: None,
+                    data,
+                    fields,
+                    totals: &engine,
+                    exprs: &mut exprs,
+                },
+                &assets,
+            )
+        })
         .fold(0.0_f64, f64::max);
     let lowest_footer_y = footer_src
         .iter()
@@ -209,43 +454,46 @@ pub(crate) fn paginate<'a>(
     };
     let geo = geometry(ir, header_extent, footer_extent);
 
-    let mut warnings: Vec<RuntimeWarning> = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut overflow_warned: HashSet<String> = HashSet::new();
     let mut header: Vec<Placed> = Vec::new();
     let mut footer: Vec<Placed> = Vec::new();
     let mut body: Vec<Placed> = Vec::new();
-    let mut page_count = 1usize;
-    let mut engine = TotalEngine::build(ir, data);
-    // One expression engine per positioned render (D014 / WP7): the
-    // visibility guards evaluate here (placement time) and the backends keep
-    // evaluating the value scripts on the same engine — one cursor, one
-    // Global/Shared state per render.
-    let mut exprs = crate::exprs::ExprsEngine::new(data);
 
     // Body pagination state.
-    let mut cursor = 0.0_f64; // relative to body_top
-    let mut col = 0usize;
-    let mut page = 0usize;
+    let mut cursor = Cursor {
+        y: 0.0, // relative to body_top
+        col: 0,
+        page: 0,
+        page_count: 1,
+    };
+    let display_pages: Vec<usize>;
 
     {
         let mut walker = Walker {
             data,
             geo: &geo,
-            warnings: &mut warnings,
+            fields,
+            assets: &assets,
+            diagnostics: &mut diagnostics,
             overflow_warned: &mut overflow_warned,
             totals: &mut engine,
             exprs: &mut exprs,
             out: &mut body,
+            display_pages: vec![1],
+            reset_page: 0,
         };
         for node in &body_src {
-            walker.place_body(node, &mut cursor, &mut col, &mut page, &mut page_count);
+            walker.place_body(node, &mut cursor);
         }
+        display_pages = walker.display_pages.clone();
     }
     // Page-scope buckets are complete once the body walk is done.
     engine.seal_page_buckets();
 
     // Stamp the roles on every page the body produced, expanded depth-first.
-    for p in 0..page_count {
+    for p in 0..cursor.page_count {
+        let display_page = display_pages.get(p).copied().unwrap_or(p + 1);
         for (src, out) in [(&header_src, &mut header), (&footer_src, &mut footer)] {
             let mut stack: Vec<FrameJob<'_>> = src
                 .iter()
@@ -261,7 +509,16 @@ pub(crate) fn paginate<'a>(
                     row_index: None,
                 })
                 .collect();
-            expand_static(&mut stack, out, data, &mut warnings, &engine, &mut exprs);
+            let mut ctx = StaticCtx {
+                data,
+                fields,
+                assets: &assets,
+                diagnostics: &mut diagnostics,
+                totals: &engine,
+                exprs: &mut exprs,
+                display_page,
+            };
+            expand_static(&mut stack, out, &mut ctx);
         }
     }
 
@@ -270,8 +527,8 @@ pub(crate) fn paginate<'a>(
             header,
             footer,
             body,
-            page_count,
-            warnings,
+            page_count: cursor.page_count,
+            diagnostics,
         },
         engine,
         exprs,
@@ -290,6 +547,86 @@ struct FrameJob<'a> {
     row_index: Option<usize>,
 }
 
+/// The body placement cursor: the vertical offset inside the current column,
+/// the column, the physical page and the page count.
+struct Cursor {
+    y: f64,
+    col: usize,
+    page: usize,
+    page_count: usize,
+}
+
+/// The row scope a band or a synthetic row places under: the active row (a
+/// band may place outside a row), the row list it belongs to and its index.
+#[derive(Clone, Copy)]
+struct RowScope<'a> {
+    row: Option<&'a Value>,
+    rows: Option<&'a [Value]>,
+    row_index: Option<usize>,
+}
+
+/// One grouped repeat being placed: the anchor, its selected rows and the box
+/// geometry the group walk needs.
+#[derive(Clone, Copy)]
+struct RepeatSpec<'n, 'a> {
+    id: &'n str,
+    node: &'n ResolvedNode,
+    groups: &'n [ResolvedGroup],
+    rows: &'a [Value],
+    kept: &'n [usize],
+    alias: &'n str,
+    collection_head: &'n str,
+    stride: f64,
+    fx: f64,
+    fy: f64,
+    children: &'n [ResolvedNode],
+}
+
+/// One synthetic row placement: the repeat it belongs to, the row box origin
+/// and page, and the scope state its children inherit.
+struct RowJob<'n, 'a, 'k> {
+    id: &'n str,
+    node: &'n ResolvedNode,
+    x: f64,
+    y: f64,
+    page: usize,
+    depth: usize,
+    alias: &'n str,
+    row: &'a Value,
+    rows: Option<&'a [Value]>,
+    row_index: usize,
+    scopes: &'n [Scope<'a>],
+    children: &'n [ResolvedNode],
+    grouped: Option<(&'n [ResolvedGroup], &'k [Value])>,
+    grown: f64,
+}
+
+/// The children expansion of one container: the placed origin and the stack
+/// state every child job inherits.
+struct ChildJobs<'n, 'a> {
+    node: &'n ResolvedNode,
+    x: f64,
+    y: f64,
+    page: usize,
+    depth: usize,
+    scopes: Vec<Scope<'a>>,
+    rows: Option<&'a [Value]>,
+    row_index: Option<usize>,
+    stack: &'n mut Vec<FrameJob<'a>>,
+}
+
+/// The stamp-expansion context: the registries, the diagnostics sink and the
+/// displayed page number every job on the stack expands against.
+struct StaticCtx<'a, 'w> {
+    data: &'a Value,
+    fields: &'w [rpt_core::Field],
+    assets: &'w HashMap<String, Vec<u8>>,
+    diagnostics: &'w mut Vec<Diagnostic>,
+    totals: &'w TotalEngine<'a>,
+    exprs: &'w mut crate::exprs::ExprsEngine,
+    display_page: usize,
+}
+
 /// Depth-first expansion of containers/leaves **without** pagination: every
 /// node becomes one `Placed` item at its own frame relative to the parent box.
 /// Used for the header/footer stamps (their content never reflows). The
@@ -298,10 +635,7 @@ struct FrameJob<'a> {
 fn expand_static<'a>(
     stack: &mut Vec<FrameJob<'a>>,
     out: &mut Vec<Placed<'a>>,
-    _data: &'a Value,
-    warnings: &mut Vec<RuntimeWarning>,
-    totals: &TotalEngine<'a>,
-    exprs: &mut crate::exprs::ExprsEngine,
+    ctx: &mut StaticCtx<'a, '_>,
 ) {
     while let Some(job) = stack.pop() {
         let FrameJob {
@@ -319,17 +653,19 @@ fn expand_static<'a>(
             scopes: &scopes,
             rows,
             row_index,
-            page: Some(page + 1),
+            page: Some(ctx.display_page),
             total_pages: None,
+            groups: &[],
+            row: None,
         };
         let id = node_id(&node).to_string();
         let outcome = crate::exprs::visibility_outcome(
             &id,
             node_visibility(&node),
-            exprs,
-            totals,
+            ctx.exprs,
+            ctx.totals,
             input,
-            warnings,
+            ctx.diagnostics,
         );
         if !matches!(outcome, crate::exprs::GuardOutcome::Render) {
             continue;
@@ -340,8 +676,25 @@ fn expand_static<'a>(
         let fy = frame_of(&node).map(|f| f.y.as_f64()).unwrap_or(0.0);
         let x = ox + fx;
         let y = oy + fy;
+        // PR3: a growable stamp leaf/container draws at its grown height.
+        let frame_h = frame_of(&node).map(|f| f.height.as_f64()).unwrap_or(0.0);
+        let grown = grown_height(
+            &node,
+            &mut MeasureCtx {
+                display_page: ctx.display_page,
+                scopes: &scopes,
+                rows,
+                row_index,
+                data: ctx.data,
+                fields: ctx.fields,
+                totals: ctx.totals,
+                exprs: &mut *ctx.exprs,
+            },
+            ctx.assets,
+        );
         out.push(Placed {
             page,
+            display_page: ctx.display_page,
             depth,
             x,
             y,
@@ -349,6 +702,7 @@ fn expand_static<'a>(
             scopes: scopes.clone(),
             rows,
             row_index,
+            height: ((grown - frame_h).abs() > HEIGHT_EPSILON).then_some(grown),
         });
         if let Some(children) = children_of(&node) {
             for child in children.iter().rev() {
@@ -370,7 +724,11 @@ fn expand_static<'a>(
 struct Walker<'g, 'a, 'w> {
     data: &'a Value,
     geo: &'g PositionedGeometry,
-    warnings: &'w mut Vec<RuntimeWarning>,
+    /// The document fields (PR3 measurement formats).
+    fields: &'g [rpt_core::Field],
+    /// The static asset bytes (PR3 image grow-to-fit).
+    assets: &'g HashMap<String, Vec<u8>>,
+    diagnostics: &'w mut Vec<Diagnostic>,
     overflow_warned: &'w mut HashSet<String>,
     /// The totals engine accumulates page-scope buckets while rows are placed.
     totals: &'w mut TotalEngine<'a>,
@@ -381,19 +739,79 @@ struct Walker<'g, 'a, 'w> {
     /// against an absent value (docs/RUNTIME.md).
     exprs: &'w mut crate::exprs::ExprsEngine,
     out: &'w mut Vec<Placed<'a>>,
+    /// Displayed page numbers per physical page (D018 / CE3): a group with
+    /// `resetPageNumber` restarts them at its first page.
+    display_pages: Vec<usize>,
+    /// The physical page of the last `resetPageNumber` group open.
+    reset_page: usize,
 }
 
 impl<'a> Walker<'_, 'a, '_> {
-    fn warn(&mut self, id: &str, code: WarningCode, message: String) {
-        self.warnings.push(RuntimeWarning {
-            node_id: id.to_string(),
-            code,
-            message,
-        });
+    fn error(&mut self, id: &str, code: &str, message: String) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message).at_node(id));
+    }
+
+    fn warn(&mut self, id: &str, code: &str, message: String) {
+        self.diagnostics
+            .push(Diagnostic::warning(code, message).at_node(id));
     }
 
     fn resolve(&self, path: &str, scopes: &[Scope<'a>]) -> Option<&'a Value> {
         resolve_path(path, scopes, self.data)
+    }
+
+    /// The effective height of one node (PR3 grow-to-fit), measured with the
+    /// placement's scopes and print state.
+    fn grown_height(
+        &mut self,
+        node: &ResolvedNode,
+        scopes: &[Scope<'a>],
+        rows: Option<&'a [Value]>,
+        row_index: Option<usize>,
+        page: usize,
+    ) -> f64 {
+        let display_page = self.display_page(page);
+        grown_height(
+            node,
+            &mut MeasureCtx {
+                display_page,
+                scopes,
+                rows,
+                row_index,
+                data: self.data,
+                fields: self.fields,
+                totals: &*self.totals,
+                exprs: &mut *self.exprs,
+            },
+            self.assets,
+        )
+    }
+
+    /// The grown height of one repeat row (PR3): the repeat's stride, or the
+    /// extent of a growable child (measured with the row alias active) when
+    /// larger.
+    fn row_grown_height(
+        &mut self,
+        node: &ResolvedNode,
+        alias: &str,
+        row: &'a Value,
+        rows: Option<&'a [Value]>,
+        row_index: usize,
+        page: usize,
+    ) -> f64 {
+        let stride = frame_of(node)
+            .map(|f| f.height.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mut height = stride;
+        let scopes = [(alias.to_string(), row)];
+        for child in children_of(node).unwrap_or(&[]) {
+            let cy = frame_of(child).map(|f| f.y.as_f64()).unwrap_or(0.0);
+            height =
+                height.max(cy + self.grown_height(child, &scopes, rows, Some(row_index), page));
+        }
+        height
     }
 
     /// The visibility verdict of one placement (D014 / WP7): hidden nodes —
@@ -411,39 +829,48 @@ impl<'a> Walker<'_, 'a, '_> {
             scopes,
             rows,
             row_index,
-            page: Some(page + 1),
+            page: Some(self.display_page(page)),
             total_pages: None,
+            groups: &[],
+            row: None,
         };
-        let mut warnings = std::mem::take(self.warnings);
+        let mut diagnostics = std::mem::take(self.diagnostics);
         let outcome = crate::exprs::visibility_outcome(
             &id,
             node_visibility(node),
             self.exprs,
             &*self.totals,
             input,
-            &mut warnings,
+            &mut diagnostics,
         );
-        self.warnings.extend(warnings);
+        self.diagnostics.extend(diagnostics);
         !matches!(outcome, crate::exprs::GuardOutcome::Render)
     }
 
     /// Column/page advance: fill the current column down, then across, then to
     /// the next page.
-    fn advance(
-        &mut self,
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
-    ) {
-        *cursor = 0.0;
-        if *col + 1 < self.geo.columns {
-            *col += 1;
+    fn advance(&mut self, cursor: &mut Cursor) {
+        cursor.y = 0.0;
+        if cursor.col + 1 < self.geo.columns {
+            cursor.col += 1;
         } else {
-            *col = 0;
-            *page += 1;
-            *page_count = (*page_count).max(*page + 1);
+            cursor.col = 0;
+            cursor.page += 1;
+            cursor.page_count = cursor.page_count.max(cursor.page + 1);
+            while self.display_pages.len() <= cursor.page {
+                let physical = self.display_pages.len();
+                let display = physical.saturating_sub(self.reset_page) + 1;
+                self.display_pages.push(display);
+            }
         }
+    }
+
+    /// The displayed number of a physical page (1-based).
+    fn display_page(&self, page: usize) -> usize {
+        self.display_pages
+            .get(page)
+            .copied()
+            .unwrap_or_else(|| page.saturating_sub(self.reset_page) + 1)
     }
 
     /// Emit a row container (repeat iteration) with the row scope active; the
@@ -451,23 +878,23 @@ impl<'a> Walker<'_, 'a, '_> {
     /// `grouped` carries the repeat's groups and the row's key values when the
     /// grouped walk placed it (WP8): the group-scope totals feed their
     /// instance buckets.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_row_jobs(
-        &mut self,
-        id: &str,
-        node: &ResolvedNode,
-        x: f64,
-        y: f64,
-        page: usize,
-        depth: usize,
-        alias: &str,
-        row: &'a Value,
-        rows: Option<&'a [Value]>,
-        row_index: usize,
-        scopes: &[Scope<'a>],
-        children: &[ResolvedNode],
-        grouped: Option<(&[ResolvedGroup], &[Value])>,
-    ) -> (Placed<'a>, Vec<FrameJob<'a>>) {
+    fn emit_row_jobs(&mut self, job: RowJob<'_, 'a, '_>) -> (Placed<'a>, Vec<FrameJob<'a>>) {
+        let RowJob {
+            id,
+            node,
+            x,
+            y,
+            page,
+            depth,
+            alias,
+            row,
+            rows,
+            row_index,
+            scopes,
+            children,
+            grouped,
+            grown,
+        } = job;
         // Page-scope totals accumulate per placed row (FORMAT.md §Totals).
         self.totals.observe_row(alias, row, page);
         if let Some((groups, keys)) = grouped {
@@ -479,6 +906,7 @@ impl<'a> Walker<'_, 'a, '_> {
         row_scopes.push((alias.to_string(), row));
         let placed = Placed {
             page,
+            display_page: self.display_page(page),
             depth,
             x,
             y,
@@ -498,11 +926,17 @@ impl<'a> Walker<'_, 'a, '_> {
                 // The synthetic row box carries no guard of its own: the
                 // repeat's guard was evaluated at placement (WP7).
                 visibility: None,
+                // The row box's paint is the repeat's; conditional rules ride
+                // the anchor and its children, not the synthetic row.
+                style_when: Vec::new(),
                 children: children.to_vec(),
             },
             scopes: row_scopes.clone(),
             rows,
             row_index: Some(row_index),
+            height: ((grown - frame_of(node).map(|f| f.height.as_f64()).unwrap_or(0.0)).abs()
+                > HEIGHT_EPSILON)
+                .then_some(grown),
         };
         let jobs = children
             .iter()
@@ -523,20 +957,13 @@ impl<'a> Walker<'_, 'a, '_> {
         (placed, jobs)
     }
 
-    /// Place one top-level body node; `cursor`/`col`/`page` carry the running
-    /// body state. Body-level repeats expand into rows with break tests.
-    fn place_body(
-        &mut self,
-        node: &ResolvedNode,
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
-    ) {
+    /// Place one top-level body node; `cursor` carries the running body state.
+    /// Body-level repeats expand into rows with break tests.
+    fn place_body(&mut self, node: &ResolvedNode, cursor: &mut Cursor) {
         let id = node_id(node).to_string();
         // The guard of a body-level node (a repeat, a section) hides the whole
         // subtree (WP7).
-        if self.visibility_hidden(node, *page, &[], None, None) {
+        if self.visibility_hidden(node, cursor.page, &[], None, None) {
             return;
         }
         if let ResolvedNode::Repeat {
@@ -549,12 +976,12 @@ impl<'a> Walker<'_, 'a, '_> {
         } = node
         {
             if collection_path.is_empty() {
-                self.warn(
+                self.error(
                     &id,
-                    WarningCode::RepeatWithoutCollection,
-                    format!("repeat \"{id}\" has no collectionPath; rendering children once"),
+                    codes::REPEAT_COLLECTION,
+                    format!("repeat \"{id}\" has no collectionPath"),
                 );
-                self.place_static(node, cursor, col, page, page_count);
+                self.place_static(node, cursor);
                 return;
             }
             match self.resolve(collection_path, &[]) {
@@ -576,12 +1003,12 @@ impl<'a> Walker<'_, 'a, '_> {
                             script,
                             alias,
                             rows,
-                            self.warnings,
+                            self.diagnostics,
                         ),
                         None => (0..rows.len()).collect(),
                     };
                     // A selection that removed every row leaves nothing to
-                    // place (honest: the collection existed, the selection is
+                    // place (explicit: the collection existed, the selection is
                     // empty — no warning, the source columns still rendered).
                     if kept.is_empty() {
                         return;
@@ -599,97 +1026,111 @@ impl<'a> Walker<'_, 'a, '_> {
                         let collection_head =
                             collection_path.split('.').next().unwrap_or("").to_string();
                         self.place_grouped_repeat(
-                            &id,
-                            node,
-                            groups,
-                            rows,
-                            &kept,
-                            alias,
-                            &collection_head,
-                            stride,
-                            fx,
-                            fy,
-                            children,
+                            &RepeatSpec {
+                                id: &id,
+                                node,
+                                groups,
+                                rows,
+                                kept: &kept,
+                                alias,
+                                collection_head: &collection_head,
+                                stride,
+                                fx,
+                                fy,
+                                children,
+                            },
                             cursor,
-                            col,
-                            page,
-                            page_count,
                         );
                         return;
                     }
                     for &index in &kept {
                         let row = &rows[index];
-                        // A row never splits: it moves whole to the next
-                        // column/page when it does not fit.
-                        if *cursor + stride > self.geo.body_h && *cursor > 0.0 {
-                            self.advance(cursor, col, page, page_count);
-                        }
-                        let x = *col as f64 * self.geo.col_w + fx;
-                        let y = self.geo.body_top + *cursor + fy;
-                        let (placed, jobs) = self.emit_row_jobs(
-                            &id,
+                        // PR3 grow-to-fit: a row with a growable child takes
+                        // the grown height for the break test, the box and the
+                        // cursor stride.
+                        let row_grown = self.row_grown_height(
                             node,
-                            x,
-                            y,
-                            *page,
-                            0,
                             alias,
                             row,
                             Some(rows.as_slice()),
                             index,
-                            &[],
-                            children,
-                            None,
+                            cursor.page,
                         );
+                        // A row never splits: it moves whole to the next
+                        // column/page when it does not fit.
+                        if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                            self.advance(cursor);
+                        }
+                        let x = cursor.col as f64 * self.geo.col_w + fx;
+                        let y = self.geo.body_top + cursor.y + fy;
+                        let (placed, jobs) = self.emit_row_jobs(RowJob {
+                            id: &id,
+                            node,
+                            x,
+                            y,
+                            page: cursor.page,
+                            depth: 0,
+                            alias,
+                            row,
+                            rows: Some(rows.as_slice()),
+                            row_index: index,
+                            scopes: &[],
+                            children,
+                            grouped: None,
+                            grown: row_grown,
+                        });
                         self.out.push(placed);
                         let mut stack = jobs;
                         self.place_tree(&mut stack);
-                        *cursor += stride;
+                        cursor.y += row_grown;
                     }
                 }
                 _ => {
-                    self.warn(
+                    self.error(
                         &id,
-                        WarningCode::RepeatWithoutCollection,
+                        codes::REPEAT_SOURCE,
                         format!(
-                            "repeat \"{id}\" collection {collection_path:?} is not a non-empty array in the data; rendering children once"
+                            "repeat \"{id}\" collection {collection_path:?} is missing or not an array in the data"
                         ),
                     );
-                    self.place_static(node, cursor, col, page, page_count);
+                    self.place_static(node, cursor);
                 }
             }
             return;
         }
-        self.place_static(node, cursor, col, page, page_count);
+        self.place_static(node, cursor);
     }
 
     /// Place a static body node: break whole, place at
     /// (column x + frame.x, body top + cursor + frame.y), advance the stack.
-    fn place_static(
-        &mut self,
-        node: &ResolvedNode,
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
-    ) {
-        let (fx, fy, fh) = frame_of(node)
+    fn place_static(&mut self, node: &ResolvedNode, cursor: &mut Cursor) {
+        let (fx, fy, frame_h) = frame_of(node)
             .map(|f| (f.x.as_f64(), f.y.as_f64(), f.height.as_f64()))
             .unwrap_or((0.0, 0.0, 0.0));
         // The guard hides the node and its subtree before it occupies the
-        // cursor (WP7). The cursor advance still applies: the box is real
+        // cursor (WP7). A hidden node is not measured (its value scripts never
+        // run); the authored box still reserves its slot — the box is real
         // geometry the neighbours position against.
-        if self.visibility_hidden(node, *page, &[], None, None) {
-            *cursor += fy + fh;
+        let hidden = self.visibility_hidden(node, cursor.page, &[], None, None);
+        let fh = if hidden {
+            frame_h
+        } else {
+            // PR3 grow-to-fit: the effective height replaces the authored one
+            // for the break test, the cursor advance and the backend box.
+            self.grown_height(node, &[], None, None, cursor.page)
+        };
+        if hidden {
+            cursor.y += fy + fh;
             return;
         }
-        if *cursor + fy + fh > self.geo.body_h && *cursor > 0.0 {
-            self.advance(cursor, col, page, page_count);
+        if cursor.y + fy + fh > self.geo.body_h && cursor.y > 0.0 {
+            self.advance(cursor);
         }
-        let x = *col as f64 * self.geo.col_w + fx;
-        let y = self.geo.body_top + *cursor + fy;
+        let x = cursor.col as f64 * self.geo.col_w + fx;
+        let y = self.geo.body_top + cursor.y + fy;
         self.out.push(Placed {
-            page: *page,
+            page: cursor.page,
+            display_page: self.display_page(cursor.page),
             depth: 0,
             x,
             y,
@@ -697,6 +1138,7 @@ impl<'a> Walker<'_, 'a, '_> {
             scopes: Vec::new(),
             rows: None,
             row_index: None,
+            height: ((fh - frame_h).abs() > HEIGHT_EPSILON).then_some(fh),
         });
         let mut stack: Vec<FrameJob<'a>> = children_of(node)
             .map(|children| {
@@ -709,7 +1151,7 @@ impl<'a> Walker<'_, 'a, '_> {
                         // just placed (docs/FORMAT.md §Positioned layout).
                         ox: x,
                         oy: y,
-                        page: *page,
+                        page: cursor.page,
                         depth: 1,
                         scopes: Vec::new(),
                         rows: None,
@@ -719,7 +1161,7 @@ impl<'a> Walker<'_, 'a, '_> {
             })
             .unwrap_or_default();
         self.place_tree(&mut stack);
-        *cursor += fy + fh;
+        cursor.y += fy + fh;
     }
 
     /// The grouped repeat walk (D014 / WP8, docs/FORMAT.md §Groups): the row
@@ -731,39 +1173,63 @@ impl<'a> Walker<'_, 'a, '_> {
     /// a group re-prints the open headers (`repeatHeader`) on the next page;
     /// the last row closes every open group. Rows feed the page and the group
     /// totals buckets while they place.
-    #[allow(clippy::too_many_arguments)]
-    fn place_grouped_repeat(
-        &mut self,
-        id: &str,
-        node: &ResolvedNode,
-        groups: &[ResolvedGroup],
-        rows: &'a [Value],
-        kept: &[usize],
-        alias: &str,
-        collection_head: &str,
-        stride: f64,
-        fx: f64,
-        fy: f64,
-        children: &[ResolvedNode],
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
-    ) {
+    fn place_grouped_repeat(&mut self, repeat: &RepeatSpec<'_, 'a>, cursor: &mut Cursor) {
+        let RepeatSpec {
+            id,
+            node,
+            groups,
+            rows,
+            kept,
+            alias,
+            collection_head,
+            stride,
+            fx,
+            fy,
+            children,
+        } = *repeat;
         // Row keys: one value per level; a missing value is `null` (two rows
         // without the key belong to the same group — nothing is invented).
-        // The keys ride the **selected** rows (WP11): the record selection
-        // filters the source before grouping.
-        let keys: Vec<Vec<Value>> = kept
-            .iter()
-            .map(|&source_index| {
-                let row = &rows[source_index];
-                groups
-                    .iter()
-                    .map(|g| group_key_value(g, alias, collection_head, row, self.data))
-                    .collect()
-            })
-            .collect();
+        // A `period` level buckets the value to its period-start ISO date
+        // (PR5, docs/FORMAT.md §Groups); a non-date value keeps the raw key
+        // and warns once per level. The keys ride the **selected** rows
+        // (WP11): the record selection filters the source before grouping.
+        let mut keys: Vec<Vec<Value>> = Vec::with_capacity(kept.len());
+        let mut period_failed = vec![false; groups.len()];
+        for &source_index in kept {
+            let row = &rows[source_index];
+            let mut row_keys = Vec::with_capacity(groups.len());
+            for (level, group) in groups.iter().enumerate() {
+                let raw = group_key_value(group, alias, collection_head, row, self.data);
+                let key = match group.period {
+                    Some(period) => match period.bucket(&raw) {
+                        Some(bucket) => bucket,
+                        None => {
+                            if !raw.is_null() {
+                                period_failed[level] = true;
+                            }
+                            raw
+                        }
+                    },
+                    None => raw,
+                };
+                row_keys.push(key);
+            }
+            keys.push(row_keys);
+        }
+        for (level, failed) in period_failed.iter().enumerate() {
+            if *failed {
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        codes::GROUP_PERIOD,
+                        format!(
+                            "group \"{}\" period key is not an ISO date; rows keep the raw key",
+                            groups[level].id
+                        ),
+                    )
+                    .at_node(&groups[level].id),
+                );
+            }
+        }
 
         // Stable sort by the key chain: levels with a declared direction
         // order the rows (outer key first); `none` levels never reorder.
@@ -786,11 +1252,23 @@ impl<'a> Walker<'_, 'a, '_> {
         let mut active: Vec<Option<Value>> = vec![None; groups.len()];
         let mut last_row: Option<&'a Value> = None;
         let mut last_position: Option<usize> = None;
+        // Group pagination options (D018 / CE3): instance counts per level on
+        // the current page, and the page they belong to.
+        let mut instance_counts: Vec<u32> = vec![0; groups.len()];
+        let mut counts_page = 0usize;
 
-        for position in order {
+        for (order_index, position) in order.iter().copied().enumerate() {
+            if cursor.page != counts_page {
+                instance_counts = vec![0; groups.len()];
+                counts_page = cursor.page;
+            }
             let source_index = kept[position];
             let row = &rows[source_index];
             let row_keys = &keys[position];
+            // PR3 grow-to-fit: the row's effective height (stride or a
+            // growable child's measured extent).
+            let row_grown =
+                self.row_grown_height(node, alias, row, Some(rows), source_index, cursor.page);
 
             // The first level whose key changed (or that is not open) splits.
             let mut split = groups.len();
@@ -815,13 +1293,12 @@ impl<'a> Walker<'_, 'a, '_> {
                     self.place_band(
                         footer,
                         alias,
-                        last_row,
-                        Some(rows),
-                        last_position,
+                        RowScope {
+                            row: last_row,
+                            rows: Some(rows),
+                            row_index: last_position,
+                        },
                         cursor,
-                        col,
-                        page,
-                        page_count,
                     );
                 }
                 active[level] = None;
@@ -830,38 +1307,95 @@ impl<'a> Walker<'_, 'a, '_> {
             // Open the changed levels: headers print outermost first, the
             // group's first row active; keep-with-next moves the header (and
             // the re-printed outer headers) to the next page when header +
-            // first row do not fit.
+            // first row do not fit. The group pagination options apply here
+            // (D018 / CE3, docs/FORMAT.md §Groups).
             for level in split..groups.len() {
-                if let Some(header) = groups[level].header.as_ref() {
+                let group = &groups[level];
+                let first_of_report = order_index == 0 && cursor.page == 0 && cursor.y == 0.0;
+                // startNewPage: every instance starts on a fresh page.
+                if group.start_new_page && !first_of_report && cursor.y > 0.0 {
+                    self.advance(cursor);
+                    instance_counts = vec![0; groups.len()];
+                    counts_page = cursor.page;
+                }
+                // visibleGroupsPerPage: the cap is per level, per page.
+                if let Some(cap) = group.visible_groups_per_page
+                    && instance_counts[level] >= cap
+                    && cursor.y > 0.0
+                {
+                    self.advance(cursor);
+                    instance_counts = vec![0; groups.len()];
+                    counts_page = cursor.page;
+                }
+                // minHeightToStartNewPage: not enough room to open here.
+                if group.min_height_to_start_new_page > 0.0
+                    && cursor.y > 0.0
+                    && self.geo.body_h - cursor.y < group.min_height_to_start_new_page
+                {
+                    self.advance(cursor);
+                    instance_counts = vec![0; groups.len()];
+                    counts_page = cursor.page;
+                }
+                // resetPageNumber: the displayed page number restarts here —
+                // before the header prints (the header shows the new number).
+                if group.reset_page_number {
+                    self.reset_page = cursor.page;
+                    if let Some(slot) = self.display_pages.get_mut(cursor.page) {
+                        *slot = 1;
+                    }
+                }
+                if let Some(header) = group.header.as_ref() {
                     let hh = band_extent(header);
-                    if *cursor + hh + stride > self.geo.body_h && *cursor > 0.0 {
-                        self.advance(cursor, col, page, page_count);
+                    // keepTogether: the whole instance must fit one page (a
+                    // group taller than the page body still splits).
+                    if group.keep_together {
+                        let instance_rows = order[order_index..]
+                            .iter()
+                            .take_while(|&&p| {
+                                compare_key_values(&keys[p][level], &row_keys[level])
+                                    == Ordering::Equal
+                            })
+                            .count();
+                        let footer_extent = group.footer.as_ref().map(band_extent).unwrap_or(0.0);
+                        let instance_h = hh + instance_rows as f64 * stride + footer_extent;
+                        if instance_h <= self.geo.body_h
+                            && cursor.y + instance_h > self.geo.body_h
+                            && cursor.y > 0.0
+                        {
+                            self.advance(cursor);
+                            instance_counts = vec![0; groups.len()];
+                            counts_page = cursor.page;
+                        }
+                    }
+                    if cursor.y + hh + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                        self.advance(cursor);
+                        instance_counts = vec![0; groups.len()];
+                        counts_page = cursor.page;
                         self.reprint_open_headers(
                             &active,
                             groups,
                             level,
                             alias,
-                            Some(row),
-                            Some(rows),
-                            Some(source_index),
+                            RowScope {
+                                row: Some(row),
+                                rows: Some(rows),
+                                row_index: Some(source_index),
+                            },
                             cursor,
-                            col,
-                            page,
-                            page_count,
                         );
                     }
                     self.place_band(
                         header,
                         alias,
-                        Some(row),
-                        Some(rows),
-                        Some(source_index),
+                        RowScope {
+                            row: Some(row),
+                            rows: Some(rows),
+                            row_index: Some(source_index),
+                        },
                         cursor,
-                        col,
-                        page,
-                        page_count,
                     );
                 }
+                instance_counts[level] += 1;
                 active[level] = Some(row_keys[level].clone());
             }
 
@@ -870,47 +1404,47 @@ impl<'a> Walker<'_, 'a, '_> {
             // row that cannot share a page with them continues on the next
             // one — the headers stay on the previous page (a row taller than
             // the body cannot split; no endless reprint).
-            if *cursor + stride > self.geo.body_h && *cursor > 0.0 {
-                self.advance(cursor, col, page, page_count);
+            if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                self.advance(cursor);
                 self.reprint_open_headers(
                     &active,
                     groups,
                     groups.len(),
                     alias,
-                    Some(row),
-                    Some(rows),
-                    Some(source_index),
+                    RowScope {
+                        row: Some(row),
+                        rows: Some(rows),
+                        row_index: Some(source_index),
+                    },
                     cursor,
-                    col,
-                    page,
-                    page_count,
                 );
-                if *cursor + stride > self.geo.body_h && *cursor > 0.0 {
-                    self.advance(cursor, col, page, page_count);
+                if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                    self.advance(cursor);
                 }
             }
 
-            let x = *col as f64 * self.geo.col_w + fx;
-            let y = self.geo.body_top + *cursor + fy;
-            let (placed, jobs) = self.emit_row_jobs(
+            let x = cursor.col as f64 * self.geo.col_w + fx;
+            let y = self.geo.body_top + cursor.y + fy;
+            let (placed, jobs) = self.emit_row_jobs(RowJob {
                 id,
                 node,
                 x,
                 y,
-                *page,
-                0,
+                page: cursor.page,
+                depth: 0,
                 alias,
                 row,
-                Some(rows),
-                source_index,
-                &[],
+                rows: Some(rows),
+                row_index: source_index,
+                scopes: &[],
                 children,
-                Some((groups, row_keys)),
-            );
+                grouped: Some((groups, row_keys)),
+                grown: row_grown,
+            });
             self.out.push(placed);
             let mut stack = jobs;
             self.place_tree(&mut stack);
-            *cursor += stride;
+            cursor.y += row_grown;
             last_row = Some(row);
             last_position = Some(source_index);
         }
@@ -925,13 +1459,12 @@ impl<'a> Walker<'_, 'a, '_> {
                 self.place_band(
                     footer,
                     alias,
-                    last_row,
-                    Some(rows),
-                    last_position,
+                    RowScope {
+                        row: last_row,
+                        rows: Some(rows),
+                        row_index: last_position,
+                    },
                     cursor,
-                    col,
-                    page,
-                    page_count,
                 );
             }
             active[level] = None;
@@ -943,44 +1476,48 @@ impl<'a> Walker<'_, 'a, '_> {
     /// boundary row active as the loop scope (the header shows the group key,
     /// the footer sits beside the last row); the band subtree places
     /// depth-first below it. The cursor advances by the band extent.
-    #[allow(clippy::too_many_arguments)]
     fn place_band(
         &mut self,
         band: &ResolvedNode,
         alias: &str,
-        scope_row: Option<&'a Value>,
-        rows: Option<&'a [Value]>,
-        row_index: Option<usize>,
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
+        scope: RowScope<'a>,
+        cursor: &mut Cursor,
     ) {
-        let (fx, fy, fh) = frame_of(band)
+        let (fx, fy, frame_h) = frame_of(band)
             .map(|f| (f.x.as_f64(), f.y.as_f64(), f.height.as_f64()))
             .unwrap_or((0.0, 0.0, 0.0));
-        let scopes: Vec<Scope<'a>> = scope_row
+        let scopes: Vec<Scope<'a>> = scope
+            .row
             .map(|row| vec![(alias.to_string(), row)])
             .unwrap_or_default();
         // A guarded band hides (and its subtree with it) before it occupies
-        // the cursor (WP7); the advance still applies — the box is real
-        // geometry the neighbours position against.
-        let hidden = self.visibility_hidden(band, *page, &scopes, rows, row_index);
-        if *cursor + fy + fh > self.geo.body_h && *cursor > 0.0 {
-            self.advance(cursor, col, page, page_count);
+        // the cursor (WP7); a hidden band is not measured. The authored box
+        // still reserves its slot — the neighbours position against it.
+        let hidden =
+            self.visibility_hidden(band, cursor.page, &scopes, scope.rows, scope.row_index);
+        // PR3 grow-to-fit: a band grows to its children's extent.
+        let fh = if hidden {
+            frame_h
+        } else {
+            self.grown_height(band, &scopes, scope.rows, scope.row_index, cursor.page)
+        };
+        if cursor.y + fy + fh > self.geo.body_h && cursor.y > 0.0 {
+            self.advance(cursor);
         }
         if !hidden {
-            let x = *col as f64 * self.geo.col_w + fx;
-            let y = self.geo.body_top + *cursor + fy;
+            let x = cursor.col as f64 * self.geo.col_w + fx;
+            let y = self.geo.body_top + cursor.y + fy;
             self.out.push(Placed {
-                page: *page,
+                page: cursor.page,
+                display_page: self.display_page(cursor.page),
                 depth: 0,
                 x,
                 y,
                 node: band.clone(),
                 scopes: scopes.clone(),
-                rows,
-                row_index,
+                rows: scope.rows,
+                row_index: scope.row_index,
+                height: ((fh - frame_h).abs() > HEIGHT_EPSILON).then_some(fh),
             });
             let mut stack: Vec<FrameJob<'a>> = children_of(band)
                 .unwrap_or(&[])
@@ -991,44 +1528,39 @@ impl<'a> Walker<'_, 'a, '_> {
                     // Band children resolve against the band box origin.
                     ox: x,
                     oy: y,
-                    page: *page,
+                    page: cursor.page,
                     depth: 1,
                     scopes: scopes.clone(),
-                    rows,
-                    row_index,
+                    rows: scope.rows,
+                    row_index: scope.row_index,
                 })
                 .collect();
             self.place_tree(&mut stack);
         }
-        *cursor += fy + fh;
+        cursor.y += fy + fh;
     }
 
     /// Re-print the open groups' headers (outermost first) at the top of the
     /// continuation page (WP8 `repeatHeader`, default true). Levels at or
     /// above `up_to` are about to open and print their own header.
-    #[allow(clippy::too_many_arguments)]
     fn reprint_open_headers(
         &mut self,
         active: &[Option<Value>],
         groups: &[ResolvedGroup],
         up_to: usize,
         alias: &str,
-        scope_row: Option<&'a Value>,
-        rows: Option<&'a [Value]>,
-        row_index: Option<usize>,
-        cursor: &mut f64,
-        col: &mut usize,
-        page: &mut usize,
-        page_count: &mut usize,
+        scope: RowScope<'a>,
+        cursor: &mut Cursor,
     ) {
         for level in 0..up_to.min(groups.len()) {
-            if active[level].is_none() || !groups[level].repeat_header {
+            let group = &groups[level];
+            let reprints =
+                group.repeat_header || group.union == rpt_core::v2::GroupUnion::OnEveryPage;
+            if active[level].is_none() || !reprints {
                 continue;
             }
             if let Some(header) = groups[level].header.as_ref() {
-                self.place_band(
-                    header, alias, scope_row, rows, row_index, cursor, col, page, page_count,
-                );
+                self.place_band(header, alias, scope, cursor);
             }
         }
     }
@@ -1065,24 +1597,22 @@ impl<'a> Walker<'_, 'a, '_> {
                     ..
                 } => {
                     if collection_path.is_empty() {
-                        self.warn(
+                        self.error(
                             &id,
-                            WarningCode::RepeatWithoutCollection,
-                            format!(
-                                "repeat \"{id}\" has no collectionPath; rendering children once"
-                            ),
+                            codes::REPEAT_COLLECTION,
+                            format!("repeat \"{id}\" has no collectionPath"),
                         );
-                        self.push_children(
-                            &node,
-                            ox,
-                            oy,
+                        self.push_children(ChildJobs {
+                            node: &node,
+                            x: ox,
+                            y: oy,
                             page,
-                            depth + 1,
+                            depth: depth + 1,
                             scopes,
                             rows,
                             row_index,
                             stack,
-                        );
+                        });
                         continue;
                     }
                     match self.resolve(collection_path, &scopes) {
@@ -1092,80 +1622,88 @@ impl<'a> Walker<'_, 'a, '_> {
                             } else {
                                 alias.as_str()
                             };
-                            let stride = frame
-                                .as_ref()
-                                .map(|f| f.height.as_f64())
-                                .unwrap_or(0.0)
-                                .max(0.0);
                             let fx = frame.as_ref().map(|f| f.x.as_f64()).unwrap_or(0.0);
                             let fy = frame.as_ref().map(|f| f.y.as_f64()).unwrap_or(0.0);
                             // Nested repeats never break pages (overlap is
                             // reported) — a nested repeat's groups cannot
-                            // execute: rows render flat + the honest warning
+                            // execute: rows render flat + the warning
                             // (WP8, docs/FORMAT.md §Groups).
                             if !groups.is_empty() {
-                                self.warn(
+                                self.error(
                                     &id,
-                                    WarningCode::GroupsUnsupported,
+                                    codes::GROUPS_UNSUPPORTED,
                                     format!(
-                                        "nested repeat \"{id}\" carries groups; groups break at body level only — rendering rows flat (the group bands do not print)"
+                                        "nested repeat \"{id}\" carries groups; groups break at body level only (the group bands cannot execute here)"
                                     ),
                                 );
                             }
                             let body_bottom = self.geo.body_top + self.geo.body_h;
+                            let mut row_y = oy + fy;
                             for (i, row) in rows.iter().enumerate() {
-                                let row_y = oy + fy + stride * i as f64;
-                                if row_y + stride > body_bottom
+                                // PR3: a nested row grows with its children
+                                // (the following rows shift by the grown
+                                // height; no page breaks below body level).
+                                let row_grown = self.row_grown_height(
+                                    &node,
+                                    alias,
+                                    row,
+                                    Some(rows.as_slice()),
+                                    i,
+                                    page,
+                                );
+                                if row_y + row_grown > body_bottom
                                     && !self.overflow_warned.contains(&id)
                                 {
                                     self.overflow_warned.insert(id.clone());
                                     self.warn(
                                         &id,
-                                        WarningCode::PositionedOverflow,
+                                        codes::LAYOUT_OVERFLOW,
                                         format!(
                                             "nested repeat \"{id}\" overflows the page body; rows keep drawing below (overlap allowed, no nested page breaks)"
                                         ),
                                     );
                                 }
-                                let (placed, jobs) = self.emit_row_jobs(
-                                    &id,
-                                    &node,
-                                    ox + fx,
-                                    row_y,
+                                let (placed, jobs) = self.emit_row_jobs(RowJob {
+                                    id: &id,
+                                    node: &node,
+                                    x: ox + fx,
+                                    y: row_y,
                                     page,
                                     depth,
                                     alias,
                                     row,
-                                    Some(rows.as_slice()),
-                                    i,
-                                    &scopes,
+                                    rows: Some(rows.as_slice()),
+                                    row_index: i,
+                                    scopes: &scopes,
                                     children,
-                                    None,
-                                );
+                                    grouped: None,
+                                    grown: row_grown,
+                                });
                                 self.out.push(placed);
                                 let mut row_stack = jobs;
                                 self.place_tree(&mut row_stack);
+                                row_y += row_grown;
                             }
                         }
                         _ => {
-                            self.warn(
+                            self.error(
                                 &id,
-                                WarningCode::RepeatWithoutCollection,
+                                codes::REPEAT_SOURCE,
                                 format!(
-                                    "repeat \"{id}\" collection {collection_path:?} is not a non-empty array in the data; rendering children once"
+                                    "repeat \"{id}\" collection {collection_path:?} is missing or not an array in the data"
                                 ),
                             );
-                            self.push_children(
-                                &node,
-                                ox,
-                                oy,
+                            self.push_children(ChildJobs {
+                                node: &node,
+                                x: ox,
+                                y: oy,
                                 page,
-                                depth + 1,
+                                depth: depth + 1,
                                 scopes,
                                 rows,
                                 row_index,
                                 stack,
-                            );
+                            });
                         }
                     }
                 }
@@ -1183,25 +1721,25 @@ impl<'a> Walker<'_, 'a, '_> {
                                 c.operator.as_str()
                             ),
                         };
-                        self.warn(
+                        self.error(
                             &id,
                             match condition {
-                                None => WarningCode::UnboundConditional,
-                                Some(_) => WarningCode::UnknownOperator,
+                                None => codes::CONDITION_UNBOUND,
+                                Some(_) => codes::CONDITION_OPERATOR,
                             },
                             message,
                         );
-                        self.push_children(
-                            &node,
-                            ox,
-                            oy,
+                        self.push_children(ChildJobs {
+                            node: &node,
+                            x: ox,
+                            y: oy,
                             page,
-                            depth + 1,
+                            depth: depth + 1,
                             scopes,
                             rows,
                             row_index,
                             stack,
-                        );
+                        });
                         continue;
                     };
                     let field = self.resolve(path, &scopes);
@@ -1215,9 +1753,9 @@ impl<'a> Walker<'_, 'a, '_> {
                             !(field.is_some() && compare(field, expected))
                         }
                         _ => {
-                            self.warn(
+                            self.error(
                                 &id,
-                                WarningCode::UnboundConditional,
+                                codes::CONDITION_UNBOUND,
                                 format!(
                                     "condition \"{id}\" compares without a scalar value; rendering children once"
                                 ),
@@ -1230,8 +1768,11 @@ impl<'a> Walker<'_, 'a, '_> {
                     }
                     let fx = frame.as_ref().map(|f| f.x.as_f64()).unwrap_or(0.0);
                     let fy = frame.as_ref().map(|f| f.y.as_f64()).unwrap_or(0.0);
+                    let frame_h = frame.as_ref().map(|f| f.height.as_f64()).unwrap_or(0.0);
+                    let grown = self.grown_height(&node, &scopes, rows, row_index, page);
                     self.out.push(Placed {
                         page,
+                        display_page: self.display_page(page),
                         depth,
                         x: ox + fx,
                         y: oy + fy,
@@ -1239,24 +1780,28 @@ impl<'a> Walker<'_, 'a, '_> {
                         scopes: scopes.clone(),
                         rows,
                         row_index,
+                        height: ((grown - frame_h).abs() > HEIGHT_EPSILON).then_some(grown),
                     });
-                    self.push_children_raw(
-                        &node,
-                        ox + fx,
-                        oy + fy,
+                    self.push_children_raw(ChildJobs {
+                        node: &node,
+                        x: ox + fx,
+                        y: oy + fy,
                         page,
-                        depth + 1,
+                        depth: depth + 1,
                         scopes,
                         rows,
                         row_index,
                         stack,
-                    );
+                    });
                 }
                 _ => {
                     let fx = frame_of(&node).map(|f| f.x.as_f64()).unwrap_or(0.0);
                     let fy = frame_of(&node).map(|f| f.y.as_f64()).unwrap_or(0.0);
+                    let frame_h = frame_of(&node).map(|f| f.height.as_f64()).unwrap_or(0.0);
+                    let grown = self.grown_height(&node, &scopes, rows, row_index, page);
                     self.out.push(Placed {
                         page,
+                        display_page: self.display_page(page),
                         depth,
                         x: ox + fx,
                         y: oy + fy,
@@ -1264,18 +1809,19 @@ impl<'a> Walker<'_, 'a, '_> {
                         scopes: scopes.clone(),
                         rows,
                         row_index,
+                        height: ((grown - frame_h).abs() > HEIGHT_EPSILON).then_some(grown),
                     });
-                    self.push_children_raw(
-                        &node,
-                        ox + fx,
-                        oy + fy,
+                    self.push_children_raw(ChildJobs {
+                        node: &node,
+                        x: ox + fx,
+                        y: oy + fy,
                         page,
-                        depth + 1,
+                        depth: depth + 1,
                         scopes,
                         rows,
                         row_index,
                         stack,
-                    );
+                    });
                 }
             }
         }
@@ -1283,51 +1829,32 @@ impl<'a> Walker<'_, 'a, '_> {
 
     /// Push a container's children on the stack, offset by the container's own
     /// frame (children are relative to the parent content box).
-    fn push_children<'s>(
-        &self,
-        node: &ResolvedNode,
-        ox: f64,
-        oy: f64,
-        page: usize,
-        depth: usize,
-        scopes: Vec<Scope<'a>>,
-        rows: Option<&'a [Value]>,
-        row_index: Option<usize>,
-        stack: &mut Vec<FrameJob<'a>>,
-    ) {
-        let fx = frame_of(node).map(|f| f.x.as_f64()).unwrap_or(0.0);
-        let fy = frame_of(node).map(|f| f.y.as_f64()).unwrap_or(0.0);
-        self.push_children_raw(
+    fn push_children(&self, mut job: ChildJobs<'_, 'a>) {
+        let fx = frame_of(job.node).map(|f| f.x.as_f64()).unwrap_or(0.0);
+        let fy = frame_of(job.node).map(|f| f.y.as_f64()).unwrap_or(0.0);
+        job.x += fx;
+        job.y += fy;
+        self.push_children_raw(job);
+    }
+
+    fn push_children_raw(&self, job: ChildJobs<'_, 'a>) {
+        let ChildJobs {
             node,
-            ox + fx,
-            oy + fy,
+            x,
+            y,
             page,
             depth,
             scopes,
             rows,
             row_index,
             stack,
-        );
-    }
-
-    fn push_children_raw(
-        &self,
-        node: &ResolvedNode,
-        cx: f64,
-        cy: f64,
-        page: usize,
-        depth: usize,
-        scopes: Vec<Scope<'a>>,
-        rows: Option<&'a [Value]>,
-        row_index: Option<usize>,
-        stack: &mut Vec<FrameJob<'a>>,
-    ) {
+        } = job;
         if let Some(children) = children_of(node) {
             for child in children.iter().rev() {
                 stack.push(FrameJob {
                     node: child.clone(),
-                    ox: cx,
-                    oy: cy,
+                    ox: x,
+                    oy: y,
                     page,
                     depth,
                     scopes: scopes.clone(),
@@ -1351,7 +1878,10 @@ fn style_hints_of(node: &ResolvedNode) -> Option<&rpt_core::NodeStyle> {
         | ResolvedNode::Checkbox { style_hints, .. }
         | ResolvedNode::Barcode { style_hints, .. }
         | ResolvedNode::Crosstab { style_hints, .. }
-        | ResolvedNode::Chart { style_hints, .. } => style_hints.as_ref(),
+        | ResolvedNode::Chart { style_hints, .. }
+        | ResolvedNode::Gauge { style_hints, .. }
+        | ResolvedNode::Sparkline { style_hints, .. }
+        | ResolvedNode::Map { style_hints, .. } => style_hints.as_ref(),
     }
 }
 

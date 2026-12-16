@@ -5,11 +5,11 @@ use rpt_core::{
     Binding, CustomSize, Expr, Field, FieldType, Layout, Margins, Meta, Mm, Node, NodeId, NodeKind,
     PageSetup, PageSize, ProjectIr, Repeat, TotalDef, TotalKind, TotalScope,
 };
-use rpt_runtime_core::{eval_expr, render_to_html, RenderOptions};
+use rpt_runtime_core::{RenderOptions, eval_expr, render_to_html};
 use serde_json::json;
 
 fn ir_with_script(script: &str) -> ProjectIr {
-    let mut ir = ProjectIr {
+    let ir = ProjectIr {
         schema_version: rpt_core::IR_SCHEMA_VERSION_FLOW.to_string(),
         meta: Meta {
             importer: None,
@@ -57,7 +57,6 @@ fn ir_with_script(script: &str) -> ProjectIr {
             barcode: None,
             crosstab: None,
             chart: None,
-            
         },
         bindings: vec![Binding {
             node_id: NodeId::new("fx").unwrap(),
@@ -117,7 +116,6 @@ fn formula_value_matches_inside_a_repeat() {
         barcode: None,
         crosstab: None,
         chart: None,
-        
     }]);
     ir.repeats.push(Repeat {
         node_id: NodeId::new("row").unwrap(),
@@ -158,7 +156,6 @@ fn money_totals_accumulate_on_decimal() {
         barcode: None,
         crosstab: None,
         chart: None,
-        
     }]);
     ir.repeats.push(Repeat {
         node_id: NodeId::new("row").unwrap(),

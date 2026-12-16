@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Orders",
+  "description": "Neutral order feed",
+  "type": "object",
+  "required": ["id", "customer", "lines"],
+  "properties": {
+    "id": { "type": "integer", "description": "Order id" },
+    "created": { "type": "string", "format": "date" },
+    "paid": { "type": ["boolean", "null"] },
+    "note": { "type": ["string", "null"], "title": "Note" },
+    "customer": { "$ref": "#/$defs/customer" },
+    "lines": { "type": "array", "items": { "$ref": "#/$defs/line" } }
+  },
+  "$defs": {
+    "customer": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "title": "Customer name" },
+        "email": { "type": "string" }
+      }
+    },
+    "line": {
+      "allOf": [
+        {
+          "type": "object",
+          "required": ["sku"],
+          "properties": { "sku": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "qty": { "type": "number" },
+            "price": { "type": "number" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,14 +1,14 @@
-// Chunker spike — Paged.js chunker in Node.
+// d1 spike (REWRITE-PLAN §8) — Paged.js chunker in Node.
 //
 // Validates the canvas-critical chunker properties headlessly (happy-dom):
 //   (a) data-rs-id / data-rs-parent / data-rs-index wrappers survive chunking
 //   (b) `break-before: page` yields multiple sheets, in the right order
 //   (c) re-chunking 200 blocks stays under the 300 ms budget
 //
-// Gate: green → Paged.js path confirmed for the canvas.
+// Gate (REWRITE-PLAN §8 d1): green → Paged.js path confirmed for d3.
 // Fails → Plan B: own block-granularity chunker.
 //
-// Honest scope note: happy-dom has no layout engine (all rects are zero), so
+// Scope note: happy-dom has no layout engine (all rects are zero), so
 // overflow-driven pagination cannot be exercised here — forced breaks, DOM
 // cloning/attribute preservation and chunker throughput are genuine; overflow
 // fidelity is re-validated in the real webview (d3 E2E gate).

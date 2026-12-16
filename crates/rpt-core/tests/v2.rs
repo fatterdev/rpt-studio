@@ -4,8 +4,8 @@
 //! writing, structured validation, grid coherence and the asset layer.
 
 use rpt_core::v2;
-use rpt_core::{loss_occurrence_id, Layout, ProjectIr as LegacyProjectIr};
-use serde_json::{json, Value};
+use rpt_core::{Layout, ProjectIr as LegacyProjectIr, loss_occurrence_id};
+use serde_json::{Value, json};
 
 /// A real 1×1 PNG (valid magic bytes for the embed path).
 const PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l8v0NwAAAABJRU5ErkJggg==";
@@ -62,6 +62,99 @@ fn text_transform_round_trips_through_the_closed_style_struct() {
     let mut retired = flow_document();
     retired["document"]["children"][0]["styleHints"] = json!({ "marginTop": 2 });
     assert!(v2::from_json_value(retired).is_err());
+}
+
+/// PR3 (docs/FORMAT.md §Layout behavior tokens): the four closed style tokens
+/// round-trip on a positioned document; a flow document rejects them; the
+/// closed value sets are hard read errors.
+#[test]
+fn layout_behavior_tokens_round_trip_and_stay_positioned() {
+    let mut document = positioned_document();
+    document["document"]["children"][0]["styleHints"] = json!({
+        "canGrow": true,
+        "textRotation": 180,
+        "dropShadow": true,
+        "cornerRadius": 2.5
+    });
+    let loaded = v2::from_json_value(document).expect("PR3 tokens read");
+    let styled = node(&loaded.ir.document, "a").expect("the styled node");
+    let style = styled.style_hints.as_ref().expect("the style struct");
+    assert_eq!(style.can_grow, Some(true));
+    assert_eq!(style.text_rotation, Some(180));
+    assert_eq!(style.drop_shadow, Some(true));
+    assert_eq!(style.corner_radius, Some(2.5));
+    assert!(
+        v2::validate(&loaded.ir).errors.is_empty(),
+        "{:?}",
+        v2::validate(&loaded.ir).errors
+    );
+
+    let written = serde_json::to_value(&loaded.ir).expect("v2 serializes");
+    assert_eq!(
+        written["document"]["children"][0]["styleHints"]["textRotation"],
+        json!(180)
+    );
+    assert_eq!(
+        written["document"]["children"][0]["styleHints"]["cornerRadius"],
+        json!(2.5)
+    );
+
+    // Flow documents reject the positioned-only tokens (never a silent drop).
+    let mut flow = flow_document();
+    flow["document"]["children"][0]["styleHints"] = json!({ "canGrow": true });
+    let loaded: v2::ProjectIr = serde_json::from_value(flow).expect("the struct reads");
+    let report = v2::validate(&loaded);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|finding| finding.code == "style.positioned-only"),
+        "{:?}",
+        report.errors
+    );
+
+    // Closed value sets: an out-of-set angle or a negative radius fails the
+    // read, never a silent snap.
+    for bad in [json!({ "textRotation": 45 }), json!({ "cornerRadius": -1 })] {
+        let mut document = positioned_document();
+        document["document"]["children"][0]["styleHints"] = bad;
+        assert!(v2::from_json_value(document).is_err());
+    }
+
+    // Grow-to-fit has no content height on a checkbox.
+    let mut checkbox = positioned_document();
+    checkbox["document"]["children"][0] = json!({
+        "id": "a", "kind": "checkbox",
+        "frame": { "x": 0, "y": 0, "width": 15, "height": 10 },
+        "gridRef": { "col": 0, "span": 1 },
+        "checkbox": {},
+        "styleHints": { "canGrow": true }
+    });
+    let loaded: v2::ProjectIr = serde_json::from_value(checkbox).expect("checkbox reads");
+    let report = v2::validate(&loaded);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|finding| finding.code == "style.can-grow-kind"),
+        "{:?}",
+        report.errors
+    );
+
+    // A 90/270 rotation and grow-to-fit change each other's wrap width.
+    let mut conflict = positioned_document();
+    conflict["document"]["children"][0]["styleHints"] =
+        json!({ "canGrow": true, "textRotation": 90 });
+    let loaded: v2::ProjectIr = serde_json::from_value(conflict).expect("conflict reads");
+    let report = v2::validate(&loaded);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|finding| finding.code == "style.can-grow-rotation"),
+        "{:?}",
+        report.errors
+    );
 }
 
 fn error_codes(report: &v2::ValidationReport) -> Vec<&str> {
@@ -467,7 +560,7 @@ fn comprehensive_v1_document_migrates_without_losing_a_construct() {
 
     let logo = node(root, "logo").unwrap();
     let image = logo.image.as_ref().unwrap();
-    assert_eq!(image.source, "assets/img-abc.png");
+    assert_eq!(image.source.as_deref(), Some("assets/img-abc.png"));
     assert_eq!(image.fit(), v2::ImageFit::Contain);
     assert_eq!(
         migrated.assets.get("assets/img-abc.png").map(Vec::as_slice),
@@ -719,7 +812,8 @@ fn externalize_and_embed_round_trip() {
         .as_ref()
         .unwrap()
         .source
-        .clone();
+        .clone()
+        .unwrap();
     assert_eq!(path, "assets/company-logo.png");
     assert_eq!(
         node(&ir.document, "two")
@@ -727,7 +821,9 @@ fn externalize_and_embed_round_trip() {
             .image
             .as_ref()
             .unwrap()
-            .source,
+            .source
+            .as_deref()
+            .unwrap(),
         path
     );
     assert_eq!(
@@ -746,22 +842,28 @@ fn externalize_and_embed_round_trip() {
     assert_eq!(report.embedded, 2);
     assert!(report.missing.is_empty());
     assert!(report.unsupported.is_empty());
-    assert!(node(&ir.document, "one")
-        .unwrap()
-        .image
-        .as_ref()
-        .unwrap()
-        .source
-        .starts_with("data:image/png;base64,"));
+    assert!(
+        node(&ir.document, "one")
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .source
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
 
     let mut missing = BTreeMap::new();
     missing.insert("assets/other.png".to_string(), b"not an image".to_vec());
     let mut ir2 = v2_from_value(flow_document());
     ir2.document = v2::Node::section(
         "root",
-        vec![v2::Node::new("img", rpt_core::NodeKind::Image)
-            .unwrap()
-            .with_image(v2::ImageSpec::path("assets/other.png"))],
+        vec![
+            v2::Node::new("img", rpt_core::NodeKind::Image)
+                .unwrap()
+                .with_image(v2::ImageSpec::path("assets/other.png")),
+        ],
     )
     .unwrap();
     let report = v2::embed_images(&mut ir2, &missing);
@@ -777,7 +879,9 @@ fn validation_reports_the_v2_invariants() {
     // Duplicate node id.
     let mut duplicate = flow_document();
     duplicate["document"]["children"][1]["id"] = json!("t");
-    assert!(error_codes(&v2_from_value(duplicate).validate_report()).contains(&"node.duplicate-id"));
+    assert!(
+        error_codes(&v2_from_value(duplicate).validate_report()).contains(&"node.duplicate-id")
+    );
 
     // text + runs.
     let mut both = flow_document();
@@ -787,14 +891,18 @@ fn validation_reports_the_v2_invariants() {
     // Leaf with children.
     let mut leaf = flow_document();
     leaf["document"]["children"][1]["children"] = json!([]);
-    assert!(error_codes(&v2_from_value(leaf).validate_report())
-        .contains(&"node.children-outside-container"));
+    assert!(
+        error_codes(&v2_from_value(leaf).validate_report())
+            .contains(&"node.children-outside-container")
+    );
 
     // data on a text node.
     let mut data_on_text = flow_document();
     data_on_text["document"]["children"][0]["data"] = json!({ "fieldPath": "x" });
-    assert!(error_codes(&v2_from_value(data_on_text).validate_report())
-        .contains(&"node.data-outside-value-leaf"));
+    assert!(
+        error_codes(&v2_from_value(data_on_text).validate_report())
+            .contains(&"node.data-outside-value-leaf")
+    );
 
     // fieldPath + expr.
     let mut both_sources = flow_document();
@@ -802,7 +910,9 @@ fn validation_reports_the_v2_invariants() {
         "fieldPath": "x",
         "expr": { "lang": "rhai", "source": "1" }
     });
-    assert!(error_codes(&v2_from_value(both_sources).validate_report()).contains(&"node.data-both"));
+    assert!(
+        error_codes(&v2_from_value(both_sources).validate_report()).contains(&"node.data-both")
+    );
 
     // totalId on a non-field.
     let mut total_on_text = flow_document();
@@ -813,8 +923,10 @@ fn validation_reports_the_v2_invariants() {
     // totalId that does not resolve.
     let mut unknown_total = flow_document();
     unknown_total["document"]["children"][1]["totalId"] = json!("missing");
-    assert!(error_codes(&v2_from_value(unknown_total).validate_report())
-        .contains(&"node.unknown-total"));
+    assert!(
+        error_codes(&v2_from_value(unknown_total).validate_report())
+            .contains(&"node.unknown-total")
+    );
 
     // Empty repeat alias.
     let mut alias = flow_document();
@@ -838,8 +950,10 @@ fn validation_reports_the_v2_invariants() {
                 "groups": [{ "id": "g", "keyPath": "item.sku" }]
             }
         }));
-    assert!(error_codes(&v2_from_value(groups).validate_report())
-        .contains(&"repeat.groups-outside-positioned"));
+    assert!(
+        error_codes(&v2_from_value(groups).validate_report())
+            .contains(&"repeat.groups-outside-positioned")
+    );
 
     // Role on a non-section.
     let mut role = flow_document();
@@ -860,8 +974,10 @@ fn validation_reports_the_v2_invariants() {
     let mut flow_frame = flow_document();
     flow_frame["document"]["children"][0]["frame"] =
         json!({ "x": 0, "y": 0, "width": 10, "height": 10 });
-    assert!(error_codes(&v2_from_value(flow_frame).validate_report())
-        .contains(&"layout.frame-outside-positioned"));
+    assert!(
+        error_codes(&v2_from_value(flow_frame).validate_report())
+            .contains(&"layout.frame-outside-positioned")
+    );
 
     // gridRef without a declared grid.
     let mut no_grid = positioned_document();
@@ -932,7 +1048,9 @@ fn validation_reports_the_v2_invariants() {
     let mut fields = flow_document();
     fields["dataSources"] = json!([{ "id": "src", "kind": "sql" }]);
     fields["fields"][0]["sourceId"] = json!("missing");
-    assert!(error_codes(&v2_from_value(fields).validate_report()).contains(&"field.unknown-source"));
+    assert!(
+        error_codes(&v2_from_value(fields).validate_report()).contains(&"field.unknown-source")
+    );
 
     // Loss occurrence mismatch.
     let mut loss = flow_document();
@@ -993,6 +1111,32 @@ fn additive_values_warn_and_never_fail() {
     assert!(report.is_ok());
     assert!(warning_codes(&report).contains(&"behavior.unknown-overflow"));
     assert!(warning_codes(&report).contains(&"behavior.unknown-anchor"));
+}
+
+#[test]
+fn v2_writer_drops_unknown_properties_so_the_host_gates_the_save() {
+    // D020 / WP40: the reader warns (forward-compatible), but the canonical
+    // writer emits the closed v2 shape. The host must therefore confirm the
+    // loss before saving a file that carried unknown properties.
+    let mut value = flow_document();
+    value["future"] = json!({ "feature": true });
+    let loaded = v2::from_json_value(value).expect("unknown properties warn, not fail");
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|finding| finding.code == "property.unknown"),
+        "missing property.unknown warning: {:?}",
+        loaded.warnings
+    );
+    let text = loaded
+        .ir
+        .to_json_string(true)
+        .expect("the loaded document writes");
+    assert!(
+        !text.contains("future"),
+        "the canonical writer emits the closed v2 shape"
+    );
 }
 
 #[test]
@@ -1172,8 +1316,9 @@ fn migration_disambiguates_case_insensitive_asset_paths() {
             .image
             .as_ref()
             .unwrap()
-            .source,
-        "assets/img-A.png"
+            .source
+            .as_deref(),
+        Some("assets/img-A.png")
     );
     assert_eq!(
         node(&migrated.ir.document, "b")
@@ -1181,8 +1326,9 @@ fn migration_disambiguates_case_insensitive_asset_paths() {
             .image
             .as_ref()
             .unwrap()
-            .source,
-        "assets/img-a-2.png"
+            .source
+            .as_deref(),
+        Some("assets/img-a-2.png")
     );
 }
 

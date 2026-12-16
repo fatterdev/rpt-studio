@@ -17,12 +17,24 @@ This page keeps the high-level map; the normative contracts are
         │                         ├─► Print preview ─► Paged.js + Print + Save PDF
         │                         └─► Runtime bundle ─► WASM HTML/PDF in web clients
         └─► loss ledger (losses[] + decisions[], docs/LOSS-MAP.md)
+
+[JSON Schema / sample JSON / XSD + XML / CSV / dataset descriptor]
+        │
+        ▼
+   Model import (DM2) ──► dataSources[].model ──► fields[].modelPath
 ```
 
-The IR is the only shared contract. Importers lower legacy constructs into it
-(or record an honest `Open` / `OutOfScope` ledger entry); the designer, the
-exporters and the runtime consume the same document. No ERP schema, database
-connection or typed DataSet is coupled to the core.
+The IR is the only shared contract. Importers lower legacy constructs into it;
+a construct that cannot be lowered is a structured error, never a placeholder
+(D018), and the ledger records what the source contained as an audit.
+`OutOfScope` is reserved for one of the four external boundaries (`hostData`,
+`fontLicense`, `foreignRuntime`, `nativeLibrary`). The designer, the exporters
+and the runtime consume the same document. The core never opens connections or
+executes queries; a neutral data model (JSON Schema/sample, XSD/XML, CSV,
+dataset descriptor) is part of the reportset and is the binding source (D019):
+`dataSources[].model` describes shape only — no values, no connection — and
+`fields[].modelPath` projects its leaves into the bindable `fields[]` catalog.
+No ERP-specific schema or vendor runtime is coupled.
 
 ## Workspace
 
@@ -44,7 +56,8 @@ connection or typed DataSet is coupled to the core.
 The executable format is **`.rpts` `schemaVersion "2"`** (D015 / WP15):
 
 - `meta`, `pageSetup` (size, margins, columns, grid, running header/footer,
-  page-number templates), `fields[]`, inert `dataSources[]`;
+  page-number templates), `fields[]`, inert `dataSources[]` (each may carry
+  the optional neutral `model`, D019);
 - a semantic `document` tree: `section`, `text`, `field`, `repeat`,
   `conditional`, `image`, `table`, `checkbox`, `barcode`, `crosstab`, `chart`;
 - node-inline data (`data.fieldPath` / `data.expr`, `repeat`, `condition`,
@@ -73,9 +86,11 @@ The host is a thin orchestration layer over the WASM cores:
 - `sidebar/*` — Reportsets, Toolbox, Outline, Data & bindings, Problems, Actions.
 - `reportset*.ts` — the file/container/sealed forms, asset and sample-data I/O.
 - `batch.ts` — batch import/export/convert.
-- `mcp/*` — the stdio JSON-RPC server (six tools + resources).
+- `mcp/*` — the stdio JSON-RPC server (seven tools + resources).
 - `i18n.ts`, `hostCopy.ts`, `sidebar/sidebarCopy.ts`, `blockCopy.ts`,
   `lossCopy.ts`, `lossPatchForm.ts` — the English/Italian catalogs.
+- `config/` — the project config format, walk-up and service
+  ([PROJECT-CONFIG.md](PROJECT-CONFIG.md), D020).
 - `coreWasm.ts` — the shared v2 facade (migrate, validate, write, render,
   sample data, container, grid, image normalizers).
 
@@ -103,6 +118,35 @@ Losses / Problems / Actions**. The editor area holds the custom designer and the
 print preview tab. The canvas is the single mutator; sidebars relay commands and
 selection. All editing chrome stays on native workbench surfaces.
 
+## Authoring & delivery (D020)
+
+The authoring/delivery program (`docs/production/D020-AUTHORING-DELIVERY.md`,
+internal, D020) adds host-only surfaces over the same cores — no server, no
+HTTP, no Chrome:
+
+- `assets.ts` — image sniffing, content-addressed `assets/<slug>-<hash8>.<ext>`,
+  dedupe, size/encoding diagnostics;
+- `config/parse.ts` + `config/service.ts` — nearest-wins `rpt-studio.toml`,
+  typed sections, line/column issues, effective-config precedence
+  ([PROJECT-CONFIG.md](PROJECT-CONFIG.md));
+- `modelFields.ts` + `starters.ts` — the model → `fields[]` projection shared
+  with MCP, and the starter wizard built on D019 (`rpt-model-core`), never a
+  second inference; `starterReportset.ts` writes the file/container form and
+  `templates/starters/` ships the invoice/statement/list fixtures;
+- `config/lens.ts` + native diagnostics — CodeLens and Problems on config and
+  reportset files;
+- `buildAll.ts` — preflight (collisions, missing companions, invalid IR) and a
+  static site under `export/site/<id>/` with a partial-failure summary;
+- `verifyRuntimeBundle` — host wasm render of the bundled template, offline
+  Paged.js in the bundle;
+- preview render log — stages, timings and structured diagnostics in the
+  preview webview;
+- PDF outline/metadata — deterministic `/Outlines` and document info in the
+  WASM writer.
+
+D013 (canvas is the single IR mutator), D018 (typed errors, no placeholders) and
+D019 (model is the binding source) remain the contracts.
+
 ## Commands
 
 Importers: `importCrystal`, `importRdl`, `importJrxml`, `importBirt`, `importFrx`,
@@ -113,7 +157,11 @@ Designer/lifecycle: `openDesigner`, `newReportset`, `openReportset`,
 `toggleDataView`, `editSampleData`, `selectBlock`, `insertBlock`, `insertField`,
 `bindField`, `renameBlock`, `duplicateBlock`, `deleteBlock`, `wrapInRepeat`.
 
-Export/packaging: `exportAs`, `packageReport`, `bundleRuntime`, `convertToRptz`,
+Assets (D020): `addImageAsset`, `replaceImageAsset`, `revealImageAsset`,
+`deleteImageAsset`.
+
+Export/packaging: `exportAs`, `packageReport`, `bundleRuntime`,
+`verifyRuntimeBundle`, `openBundleFolder`, `buildAll`, `convertToRptz`,
 `convertToRpts`, `normalizeToFiles`, `normalizeToEmbedded`, `writeLossLedger`,
 `resolveReportsetAmbiguity`.
 
@@ -164,6 +212,7 @@ visible focus, reduced-motion and forced-colors support.
 
 Every change: `npm run compile`, `npm test` (IR, reportset, canvas, loss ledger,
 chunker, happy-dom + Chromium E2E, importers, exporters, batch, runtime, MCP,
-i18n, axe). Rust changes also run `cargo test` and the D014 corpus gate
-`cargo test -p rpt-import-core --test fidelity`. One commit per work package; no
-push.
+i18n, axe). Rust changes also run `cargo test` and the D018 corpus gate
+`cargo test -p rpt-import-core --test fidelity`. The doctrine gate
+(`node scripts/test-doctrine.mjs`, D018) fails on any new occurrence of the
+retired doctrine vocabulary. One commit per work package; no push.

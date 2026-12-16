@@ -84,7 +84,7 @@ pub fn barcode_value_string(value: &Value) -> Option<String> {
 
 /// Encode one value into the module matrix (docs/FORMAT.md §Barcode). The
 /// error message names the constraint the value broke — the runtime surfaces
-/// it as an honest `BarcodeFailed` warning, never a guessed symbol.
+/// it as a `BarcodeFailed` warning, never a guessed symbol.
 pub fn barcode_modules(symbology: BarcodeSymbology, value: &str) -> Result<BarcodeMatrix, String> {
     match symbology {
         BarcodeSymbology::Code128 => code128_modules(value),
@@ -148,7 +148,7 @@ fn code128_modules(value: &str) -> Result<BarcodeMatrix, String> {
         .all(|c| (b'0' as u32..=b'9' as u32).contains(c));
     // Code set C encodes digit pairs; code set B covers ASCII 32..126.
     let mut symbols: Vec<usize> = Vec::new();
-    if all_digits && chars.len() % 2 == 0 {
+    if all_digits && chars.len().is_multiple_of(2) {
         symbols.push(105); // Start C
         for pair in chars.chunks(2) {
             let v = (pair[0] - b'0' as u32) as usize * 10 + (pair[1] - b'0' as u32) as usize;
@@ -296,7 +296,7 @@ fn ean13_modules(value: &str) -> Result<BarcodeMatrix, String> {
         n => {
             return Err(format!(
                 "ean13 needs 12 digits (check computed) or 13 with the check; got {n}"
-            ))
+            ));
         }
     };
     if ean13_check_digit(&payload) != check {
@@ -379,10 +379,8 @@ pub fn barcode_runs(matrix: &BarcodeMatrix) -> Vec<(usize, usize, usize)> {
         for (c, dark) in row.iter().enumerate() {
             if *dark && start.is_none() {
                 start = Some(c);
-            } else if !*dark {
-                if let Some(s) = start.take() {
-                    runs.push((r, s, c - s));
-                }
+            } else if !*dark && let Some(s) = start.take() {
+                runs.push((r, s, c - s));
             }
         }
         if let Some(s) = start {

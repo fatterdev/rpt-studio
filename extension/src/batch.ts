@@ -10,10 +10,13 @@ import {
 } from "./irStore";
 import { importFileFilters, listImporters, routeByExtension, routeByProbe } from "./importers";
 import { tHost } from "./hostCopy";
+import { showError } from "./hostErrors";
 import type { ImportResult, Importer } from "./importers/types";
 import type { IrLossDecision, ProjectIR } from "./ir";
 import { reapplyLossDecisions } from "./lossLedger";
 import { writeLossLedgerTo } from "./lossLedgerFile";
+import { redactForLog } from "./redaction";
+import { logEvent } from "./hostLog";
 import {
   ReportsetRef,
   batchExportRootPath,
@@ -119,9 +122,17 @@ export async function exportOne(
   outDir: vscode.Uri,
   options: ExportOptions
 ): Promise<ExportedFile[]> {
-  const files = exporter.export(ir, options);
-  await writeExportedFiles(outDir, files);
-  return files;
+  const result = exporter.export(ir, options);
+  if (!result.ok) {
+    // D018 / CE5: an unsupported construct fails the export; no file is
+    // written and the structured errors ride the thrown message.
+    const details = result.errors
+      .map((error) => `${error.code}: ${error.message}`)
+      .join("; ");
+    throw new Error(details || tHost("exportFailed", { message: "export failed" }));
+  }
+  await writeExportedFiles(outDir, result.files);
+  return result.files;
 }
 
 async function pickOverwritePolicy(label: string): Promise<OverwritePolicy | undefined> {
@@ -212,7 +223,7 @@ async function showBatchSummary(
 async function requireWorkspaceRoot(): Promise<vscode.Uri | undefined> {
   const root = workspaceRoot();
   if (!root) {
-    void vscode.window.showErrorMessage(tHost("openFolderFirst"));
+    void showError("openFolderFirst");
   }
   return root;
 }
@@ -311,7 +322,20 @@ export async function batchImport(extensionUri: vscode.Uri): Promise<void> {
             });
             continue;
           }
+          const importStartedAt = Date.now();
+          logEvent("info", "import.started", () => ({
+            importer: importer.id,
+            source: sourceName,
+            batch: true,
+          }));
           const result = await importOne(importer, bytes, name);
+          logEvent("info", "import.finished", () => ({
+            importer: importer.id,
+            source: sourceName,
+            losses: countLosses(result),
+            ms: Date.now() - importStartedAt,
+            batch: true,
+          }));
           // WP12: the previous project's decisions replay when their
           // occurrence returns; orphans stay in the ledger. The old
           // `report.rpts` layout stays readable for existing workspaces.
@@ -341,6 +365,12 @@ export async function batchImport(extensionUri: vscode.Uri): Promise<void> {
             lossCount: countLosses(result),
           });
         } catch (err) {
+          logEvent("warn", "import.failed", () => ({
+            importer: importerId,
+            source: sourceName,
+            error: errorMessage(err),
+            batch: true,
+          }));
           report.entries.push({
             source: sourceName,
             kind: "import",
@@ -421,12 +451,16 @@ async function discoverProjects(root: vscode.Uri, dirName: string): Promise<Batc
   const projects: BatchProject[] = [];
   for (const candidate of classifyReportsetUris(paths, root)) {
     if (candidate.error) {
-      console.warn(`rpt-studio: batch export skips ${candidate.id}: ${candidate.error}`);
+      console.warn(
+        redactForLog(`rpt-studio: batch export skips ${candidate.id}: ${candidate.error}`)
+      );
       continue;
     }
     if (candidate.ambiguous) {
       console.warn(
-        `rpt-studio: batch export skips ambiguous reportset ${candidate.id}; resolve the two forms first`
+        redactForLog(
+          `rpt-studio: batch export skips ambiguous reportset ${candidate.id}; resolve the two forms first`
+        )
       );
       continue;
     }
@@ -541,6 +575,12 @@ export async function batchExport(extensionUri: vscode.Uri): Promise<void> {
               continue;
             }
             await exportOne(ir, exporter, outDir, options);
+            logEvent("info", "export", () => ({
+              exporter: exporter.id,
+              files: 1,
+              reportset: project.label,
+              batch: true,
+            }));
             report.entries.push({
               source: project.label,
               kind: "export",
@@ -549,6 +589,12 @@ export async function batchExport(extensionUri: vscode.Uri): Promise<void> {
               target: targetLabel,
             });
           } catch (err) {
+            logEvent("warn", "export.failed", () => ({
+              exporter: exporter.id,
+              reportset: project.label,
+              error: errorMessage(err),
+              batch: true,
+            }));
             report.entries.push({
               source: project.label,
               kind: "export",
@@ -648,7 +694,20 @@ export async function batchConvert(extensionUri: vscode.Uri): Promise<void> {
             });
             continue;
           }
+          const importStartedAt = Date.now();
+          logEvent("info", "import.started", () => ({
+            importer: importer.id,
+            source: sourceName,
+            batch: true,
+          }));
           const result = await importOne(importer, bytes, name);
+          logEvent("info", "import.finished", () => ({
+            importer: importer.id,
+            source: sourceName,
+            losses: countLosses(result),
+            ms: Date.now() - importStartedAt,
+            batch: true,
+          }));
           // WP12: same decision replay as batch import.
           const previous =
             (await loadIrFrom(vscode.Uri.joinPath(projectDir, `${stem}.rpts`))) ??
@@ -686,12 +745,30 @@ export async function batchConvert(extensionUri: vscode.Uri): Promise<void> {
               );
               entry.ok = true;
               entry.target = `${targetLabel}export/${exporter.id}/`;
+              logEvent("info", "export", () => ({
+                exporter: exporter.id,
+                files: 1,
+                reportset: sourceName,
+                batch: true,
+              }));
             } catch (err) {
               entry.error = errorMessage(err);
+              logEvent("warn", "export.failed", () => ({
+                exporter: exporter.id,
+                reportset: sourceName,
+                error: errorMessage(err),
+                batch: true,
+              }));
             }
             report.entries.push(entry);
           }
         } catch (err) {
+          logEvent("warn", "import.failed", () => ({
+            importer: importerId,
+            source: sourceName,
+            error: errorMessage(err),
+            batch: true,
+          }));
           report.entries.push({
             source: sourceName,
             kind: "convert",

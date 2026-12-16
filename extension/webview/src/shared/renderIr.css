@@ -30,6 +30,28 @@
   font-weight: 600;
 }
 
+/* D018 / CE5: an unsupported construct is an error state, never a neutral
+   placeholder that looks like a valid render. */
+.rs-error {
+  color: var(--vscode-errorForeground, #d13438);
+  font-weight: 600;
+  font-style: normal;
+  outline: 1px dashed var(--vscode-errorForeground, #d13438);
+  padding: 0 2px;
+}
+
+.rs-field--error,
+.rs-repeat--error,
+.rs-conditional--error {
+  color: var(--vscode-errorForeground, #d13438);
+  outline: 1px dashed var(--vscode-errorForeground, #d13438);
+}
+
+.rs-repeat--error > .rs-repeat-tag,
+.rs-conditional--error > .rs-conditional-tag {
+  color: var(--vscode-errorForeground, #d13438);
+}
+
 .rs-repeat,
 .rs-conditional {
   display: block;

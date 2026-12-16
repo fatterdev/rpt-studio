@@ -27,19 +27,61 @@ pub mod validate;
 pub mod view;
 
 pub use assets::{
-    collect_referenced_paths, embed_images, externalize_embedded_images, media_type_for_bytes,
-    parse_image_source, sanitize_asset_file_name, AssetNameAllocator, EmbedReport, ImageSource,
-    ImageSourceError,
+    AssetNameAllocator, EmbedReport, ImageSource, ImageSourceError, collect_referenced_paths,
+    embed_images, externalize_embedded_images, media_type_for_bytes, parse_image_source,
+    sanitize_asset_file_name,
 };
 pub use grid::{
     derive_grid_um, expected_grid_frame_um, node_content_width_um, page_content_height_um,
     page_content_width_um, recompute_grid_frames, table_cell_content_widths, um_text,
 };
-pub use migrate::{migrate, MigrateError, Migrated};
+pub use migrate::{MigrateError, Migrated, migrate};
 pub use read::{
-    from_bytes, from_bytes_strict, from_json_str, from_json_str_strict, from_json_value,
-    from_json_value_strict, Loaded, ReadError,
+    Loaded, ReadError, from_bytes, from_bytes_strict, from_json_str, from_json_str_strict,
+    from_json_value, from_json_value_strict,
 };
 pub use types::*;
-pub use validate::{validate, validate_errors, Finding, Severity, ValidationReport};
+pub use validate::{
+    Finding, Severity, ValidationReport, model_path_target, validate, validate_errors,
+};
 pub use view::semantic_view;
+
+/// The binding paths the data model declares **required** (D018 / CE5, D019).
+///
+/// A `fields[]` entry with a `modelPath` whose model leaf is not `nullable`
+/// names a value the source promises; an absent value at render time is an
+/// error (`value.required`). A `nullable: true` leaf — or a field without a
+/// model projection — declares no requirement and an absent value renders as
+/// the explicit empty value (`value.missing` warning).
+pub fn required_field_paths(ir: &ProjectIr) -> std::collections::HashSet<String> {
+    let mut required = std::collections::HashSet::new();
+    for field in &ir.fields {
+        let (Some(model_path), Some(source_id)) = (&field.model_path, &field.source_id) else {
+            continue;
+        };
+        let Some(source) = ir
+            .data_sources
+            .iter()
+            .find(|source| &source.id == source_id)
+        else {
+            continue;
+        };
+        let Some(model) = &source.model else {
+            continue;
+        };
+        let segments: Vec<&str> = model_path.split('.').collect();
+        if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+            continue;
+        }
+        if segments[0] != model.root.name {
+            continue;
+        }
+        if let Ok(target) = model_path_target(model, &segments)
+            && target.kind.is_leaf()
+            && target.nullable != Some(true)
+        {
+            required.insert(field.path.clone());
+        }
+    }
+    required
+}

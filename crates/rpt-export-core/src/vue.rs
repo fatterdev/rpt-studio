@@ -49,6 +49,9 @@ fn positioned_syntax() -> positioned::Syntax {
             })
         },
         field: |path, alias| Some(format!("{{{{{}}}}}", vue_expression(path, alias))),
+        // Inline dynamic run (PR2, docs/FORMAT.md §Runs): the component
+        // receives the engine-resolved `runs` prop keyed by `<textNodeId>#<runIndex>`.
+        run: |key| format!(r#"{{{{ runs['{key}'] }}}}"#),
         // Engine call (docs/FORMAT.md §Expressions): the component receives
         // the engine-computed `expressions` prop keyed by node id (D014/WP5).
         expr: |node_id| format!(r#"{{{{ expressions["{node_id}"] }}}}"#),
@@ -92,6 +95,9 @@ fn positioned_syntax() -> positioned::Syntax {
                 "</template>".to_string(),
             )
         },
+        // Conditional styles (PR5): the `styleWhen` prop keyed by node id
+        // carries the CSS declarations of the first matching rule.
+        style_when: |node_id| format!("{{{{ styleWhen['{node_id}'] }}}}"),
         text: |text| escape_html(text),
         // D014 / WP10 (docs/FORMAT.md §Checkbox): the `checked` slot is the
         // Vue `:checked` binding over the value binding (expr → the
@@ -113,6 +119,9 @@ fn positioned_syntax() -> positioned::Syntax {
         // runtime-aggregated `charts` prop keyed by node id — v-html outputs
         // the SVG markup verbatim (the markup must never be escaped).
         chart: |node_id| format!(r#"<span v-html="charts['{node_id}']"></span>"#),
+        gauge: |node_id| format!(r#"<span v-html="gauges['{node_id}']"></span>"#),
+        sparkline: |node_id| format!(r#"<span v-html="sparklines['{node_id}']"></span>"#),
+        map: |node_id| format!(r#"<span v-html="maps['{node_id}']"></span>"#),
     }
 }
 use serde_json::Value;
@@ -129,10 +138,10 @@ struct EmitCtx<'a> {
 // Template expressions reference the verbatim data keys: `model.customer.name` at
 // the root, `item.sku` inside a repeat whose alias is `item` (loop scope first).
 fn vue_expression(path: &str, alias_scope: Option<&str>) -> String {
-    if let Some(scope) = alias_scope {
-        if let Some(rest) = path.strip_prefix(&format!("{scope}.")) {
-            return format!("{scope}.{rest}");
-        }
+    if let Some(scope) = alias_scope
+        && let Some(rest) = path.strip_prefix(&format!("{scope}."))
+    {
+        return format!("{scope}.{rest}");
     }
     format!("model.{path}")
 }
@@ -153,25 +162,17 @@ fn render_node(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
     // renders where the guard script is falsy — the engine-computed
     // `visibilities` prop, never the source formula. The `<template v-if>`
     // wrapper guards without an extra DOM element; an unresolved guard
-    // (`expr: null`) hides the node behind the honest comment.
+    // (`expr: null`) hides the node behind the comment.
     if let Some(visibility) = node_visibility(node) {
         let pad = "  ".repeat(depth);
         let id = escape_html(node_id(node));
-        match &visibility.expr {
-            Some(_expr) => {
-                ctx.out
-                    .push(format!(r#"{pad}<template v-if="!(visibilities['{id}'])">"#));
-                render_node_unguarded(node, depth, ctx);
-                ctx.out.push(format!("{pad}</template>"));
-                return;
-            }
-            None => {
-                ctx.out.push(format!(
-                    "{pad}<!-- rpt-studio: visibility \"{id}\" could not be lowered to Rhai; the object stays hidden -->"
-                ));
-                return;
-            }
+        if visibility.expr.is_some() {
+            ctx.out
+                .push(format!(r#"{pad}<template v-if="!(visibilities['{id}'])">"#));
+            render_node_unguarded(node, depth, ctx);
+            ctx.out.push(format!("{pad}</template>"));
         }
+        return;
     }
     render_node_unguarded(node, depth, ctx);
 }
@@ -179,7 +180,12 @@ fn render_node(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
 fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
     let pad = "  ".repeat(depth);
     let id = escape_html(node_id(node));
-    let style = style_attr(node_style_hints(node));
+    let style = if crate::resolve::node_style_when(node).is_empty() {
+        style_attr(node_style_hints(node))
+    } else {
+        let suffix = (positioned_syntax().style_when)(node_id(node));
+        crate::css::style_attr_with_suffix(node_style_hints(node), &suffix)
+    };
     match node {
         ResolvedNode::Section { children, .. } => {
             ctx.out.push(format!(
@@ -192,23 +198,40 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         }
         // v-pre keeps Text blocks literal: Vue would otherwise treat a typed
         // `{{ … }}` as an interpolation, breaking the "never evaluated" contract.
+        // A text node with inline dynamic runs drops `v-pre` (the run slots are
+        // interpolations) and escapes literal braces as entities instead.
         ResolvedNode::Text { runs, .. } => {
+            let dynamic = runs
+                .as_ref()
+                .is_some_and(|runs| runs.iter().any(|run| run.is_dynamic()));
             let body = match runs {
-                // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the shared
-                // generator under `v-pre` (spans stay static, no interpolation).
-                Some(runs) => crate::css::runs_to_html(runs),
+                // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the
+                // shared generator; inline dynamic runs emit `runs['id#index']`.
+                Some(runs) => {
+                    let syntax = positioned_syntax();
+                    if dynamic {
+                        crate::css::runs_to_html_with_literal(
+                            runs,
+                            &mut |text| escape_html(text).replace('{', "&#123;"),
+                            &mut |_, index| Some((syntax.run)(&format!("{id}#{index}"))),
+                        )
+                    } else {
+                        crate::css::runs_to_html(runs)
+                    }
+                }
                 None => match node {
                     ResolvedNode::Text { text, .. } => escape_html(text),
                     _ => unreachable!(),
                 },
             };
+            let v_pre = if dynamic { "" } else { " v-pre" };
             ctx.out.push(format!(
-                "{pad}<p v-pre class=\"rs-text\" data-node-id=\"{id}\"{style}>{body}</p>"
+                "{pad}<p{v_pre} class=\"rs-text\" data-node-id=\"{id}\"{style}>{body}</p>"
             ));
         }
         ResolvedNode::Image { asset_id, .. } => {
             // D014 / WP9 (docs/FORMAT.md §Images): the data URI is embedded;
-            // a placement without data emits the honest comment + empty box.
+            // a placement without data emits the comment + empty box.
             let uri = asset_id.as_deref().and_then(|a| ctx.assets.get(a));
             ctx.out.push(format!(
                 "{pad}{}",
@@ -250,21 +273,16 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                     .push(format!(r#"{pad}{{{{ expressions["{id}"] }}}}"#));
                 return;
             }
-            match path {
-                Some(path) => {
-                    if node_format(node).is_some() {
-                        // WP6 (docs/FORMAT.md §Formatting): the declared format
-                        // becomes the engine call — the component formats the
-                        // value by node id, never re-implementing the pattern.
-                        ctx.out.push(format!(r#"{pad}{{{{ formats["{id}"] }}}}"#));
-                    } else {
-                        let expr = vue_expression(path, ctx.alias_scope.as_deref());
-                        ctx.out.push(format!("{pad}{{{{{}}}}}", expr));
-                    }
+            if let Some(path) = path {
+                if node_format(node).is_some() {
+                    // WP6 (docs/FORMAT.md §Formatting): the declared format
+                    // becomes the engine call — the component formats the
+                    // value by node id, never re-implementing the pattern.
+                    ctx.out.push(format!(r#"{pad}{{{{ formats["{id}"] }}}}"#));
+                } else {
+                    let expr = vue_expression(path, ctx.alias_scope.as_deref());
+                    ctx.out.push(format!("{pad}{{{{{}}}}}", expr));
                 }
-                None => ctx.out.push(format!(
-                    "{pad}<!-- rpt-studio: field \"{id}\" is not bound to a data field -->"
-                )),
             }
         }
         ResolvedNode::Checkbox { path, expr, .. } => {
@@ -277,12 +295,7 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                     r#" :checked="{}""#,
                     vue_expression(path, ctx.alias_scope.as_deref())
                 ),
-                _ => {
-                    ctx.out.push(format!(
-                        "{pad}<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                    ));
-                    String::new()
-                }
+                _ => String::new(),
             };
             ctx.out.push(format!(
                 "{pad}{}",
@@ -296,12 +309,8 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         ResolvedNode::Barcode { path, expr, .. } => {
             // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call resolves
             // the node's value and symbology to the SVG on the host — the
-            // component never encodes. Unbound emits the honest comment.
-            if path.is_none() && expr.is_none() {
-                ctx.out.push(format!(
-                    "{pad}<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->"
-                ));
-            } else {
+            // component never encodes.
+            if path.is_some() || expr.is_some() {
                 ctx.out
                     .push(format!("{pad}{}", (positioned_syntax().barcode)(&id)));
             }
@@ -322,6 +331,18 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
             ctx.out
                 .push(format!("{pad}{}", (positioned_syntax().chart)(&id)));
         }
+        ResolvedNode::Gauge { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().gauge)(&id)));
+        }
+        ResolvedNode::Sparkline { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().sparkline)(&id)));
+        }
+        ResolvedNode::Map { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().map)(&id)));
+        }
         ResolvedNode::Repeat {
             collection_path,
             alias,
@@ -329,16 +350,8 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
             ..
         } => {
             if collection_path.is_empty() {
-                ctx.out.push(format!(
-                    "{pad}<!-- rpt-studio: repeat \"{id}\" has no collectionPath; rendering children once -->"
-                ));
-                ctx.out.push(format!(
-                    "{pad}<div class=\"rs-repeat\" data-node-id=\"{id}\"{style}>"
-                ));
-                for child in children {
-                    render_node(child, depth + 1, ctx);
-                }
-                ctx.out.push(format!("{pad}</div>"));
+                // A repeat without a collectionPath is a strict pre-validation
+                // error; nothing is emitted for it.
                 return;
             }
             let alias = if alias.is_empty() { "item" } else { alias };
@@ -409,29 +422,10 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                 ctx.out.push(format!("{pad}</div>"));
             }
             None => {
-                ctx.out.push(format!(
-                    "{pad}<!-- rpt-studio: condition \"{id}\" {} rendering children once -->",
-                    unbound_condition_reason(condition.as_ref())
-                ));
-                ctx.out.push(format!(
-                    "{pad}<div class=\"rs-conditional\" data-node-id=\"{id}\"{style}>"
-                ));
-                for child in children {
-                    render_node(child, depth + 1, ctx);
-                }
-                ctx.out.push(format!("{pad}</div>"));
+                // Unbound/unsupported condition: a strict pre-validation
+                // error; nothing is emitted for it.
             }
         },
-    }
-}
-
-fn unbound_condition_reason(condition: Option<&rpt_core::Condition>) -> String {
-    match condition {
-        None => "is unbound (no conditions entry);".to_string(),
-        Some(c) => format!(
-            "uses operator {:?} which is not supported here;",
-            c.operator.as_str()
-        ),
     }
 }
 
@@ -458,7 +452,20 @@ impl crate::tables::CellEmit for VueCellEmit<'_> {
     fn cell_child(&mut self, node: &ResolvedNode, out: &mut Vec<String>) {
         match node {
             ResolvedNode::Text { text, runs, .. } => out.push(match runs {
-                Some(runs) => crate::css::runs_to_html(runs),
+                Some(runs) => {
+                    let syntax = positioned_syntax();
+                    if runs.iter().any(|run| run.is_dynamic()) {
+                        crate::css::runs_to_html_with_literal(
+                            runs,
+                            &mut |text| escape_html(text).replace('{', "&#123;"),
+                            &mut |_, index| {
+                                Some((syntax.run)(&format!("{}#{index}", node_id(node))))
+                            },
+                        )
+                    } else {
+                        crate::css::runs_to_html(runs)
+                    }
+                }
                 None => escape_html(text),
             }),
             ResolvedNode::Image { asset_id, .. } => {
@@ -482,12 +489,7 @@ impl crate::tables::CellEmit for VueCellEmit<'_> {
                         r#" :checked="{}""#,
                         vue_expression(path, self.alias_scope.as_deref())
                     ),
-                    _ => {
-                        out.push(format!(
-                            "<!-- rpt-studio: checkbox \"{id}\" is not bound to a data field -->"
-                        ));
-                        String::new()
-                    }
+                    _ => String::new(),
                 };
                 out.push(crate::checkbox::checkbox_html(node_id(node), "", &slot));
             }
@@ -495,11 +497,7 @@ impl crate::tables::CellEmit for VueCellEmit<'_> {
                 // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call in
                 // cells too — the host resolves value + symbology to the SVG.
                 let id = escape_html(node_id(node));
-                if path.is_none() && expr.is_none() {
-                    out.push(format!(
-                        "<!-- rpt-studio: barcode \"{id}\" is not bound to a data field -->"
-                    ));
-                } else {
+                if path.is_some() || expr.is_some() {
                     out.push((positioned_syntax().barcode)(&id));
                 }
             }
@@ -517,6 +515,18 @@ impl crate::tables::CellEmit for VueCellEmit<'_> {
                 let id = escape_html(node_id(node));
                 out.push((positioned_syntax().chart)(&id));
             }
+            ResolvedNode::Gauge { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().gauge)(&id));
+            }
+            ResolvedNode::Sparkline { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().sparkline)(&id));
+            }
+            ResolvedNode::Map { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().map)(&id));
+            }
             ResolvedNode::Field { path, expr, .. } => {
                 if let Some(total_id) = self.totals.get(node_id(node)) {
                     out.push(format!("{{{{ totals.{total_id} }}}}"));
@@ -531,15 +541,11 @@ impl crate::tables::CellEmit for VueCellEmit<'_> {
                         escape_html(node_id(node))
                     ));
                 } else {
-                    match path {
-                        Some(path) => out.push(format!(
+                    if let Some(path) = path {
+                        out.push(format!(
                             "{{{{{}}}}}",
                             vue_expression(path, self.alias_scope.as_deref())
-                        )),
-                        None => out.push(format!(
-                            "<!-- rpt-studio: field \"{}\" is not bound to a data field -->",
-                            escape_html(node_id(node))
-                        )),
+                        ))
                     }
                 }
             }
@@ -596,6 +602,11 @@ fn render_interfaces(document: &ExportDocument) -> String {
     if document.has_expressions {
         out.push_str("type ReportExpressions = Record<string, unknown>;\n");
     }
+    // Inline dynamic runs (PR2): the engine-resolved values keyed by
+    // `<textNodeId>#<runIndex>`.
+    if document.has_runs {
+        out.push_str("type ReportRuns = Record<string, unknown>;\n");
+    }
     // Formatted fields (WP6): the engine-formatted strings keyed by node id.
     if document.has_formats {
         out.push_str("type ReportFormats = Record<string, string>;\n");
@@ -609,6 +620,11 @@ fn render_interfaces(document: &ExportDocument) -> String {
     // keyed by repeat id.
     if document.has_filters {
         out.push_str("type ReportFilters = Record<string, boolean>;\n");
+    }
+    // Conditional styles (PR5): the engine-computed CSS declarations keyed by
+    // node id.
+    if !document.style_when_nodes.is_empty() {
+        out.push_str("type ReportStyleWhen = Record<string, string>;\n");
     }
     // Group bands (D014 / WP8): the engine-computed per-row booleans keyed by
     // group id (this row opens/closes the group).
@@ -630,6 +646,17 @@ fn render_interfaces(document: &ExportDocument) -> String {
     if document.has_charts {
         out.push_str("type ReportCharts = Record<string, string>;\n");
     }
+    // CE3 visual kinds (D018, docs/FORMAT.md §Gauge/§Sparkline/§Map): the
+    // runtime SVG markup keyed by node id.
+    if document.has_gauges {
+        out.push_str("type ReportGauges = Record<string, string>;\n");
+    }
+    if document.has_sparklines {
+        out.push_str("type ReportSparklines = Record<string, string>;\n");
+    }
+    if document.has_maps {
+        out.push_str("type ReportMaps = Record<string, string>;\n");
+    }
     out.trim_end_matches('\n').to_string()
 }
 
@@ -643,11 +670,11 @@ fn vue_css(document: &ExportDocument) -> String {
     replace_report_name(&page_setup_css(&document.page_setup), &name)
 }
 
-fn render_sfc(document: &ExportDocument) -> String {
+fn render_sfc(document: &ExportDocument, diagnostics: &mut Vec<rpt_core::Diagnostic>) -> String {
     let positioned_layout = document.layout == rpt_core::Layout::Positioned;
     let assets = &document.assets;
     let body = if positioned_layout {
-        positioned::render_positioned(document, &positioned_syntax())
+        positioned::render_positioned(document, &positioned_syntax(), diagnostics)
     } else {
         let mut lines: Vec<String> = Vec::new();
         let totals = &document.totals_by_node;
@@ -674,6 +701,9 @@ fn render_sfc(document: &ExportDocument) -> String {
     if document.has_expressions {
         props.push_str("\n  expressions: ReportExpressions;");
     }
+    if document.has_runs {
+        props.push_str("\n  runs: ReportRuns;");
+    }
     if document.has_formats {
         props.push_str("\n  formats: ReportFormats;");
     }
@@ -682,6 +712,9 @@ fn render_sfc(document: &ExportDocument) -> String {
     }
     if document.has_filters {
         props.push_str("\n  filters: ReportFilters;");
+    }
+    if !document.style_when_nodes.is_empty() {
+        props.push_str("\n  styleWhen: ReportStyleWhen;");
     }
     if document.has_groups {
         props.push_str("\n  groupStarts: ReportGroupMarks;");
@@ -695,6 +728,15 @@ fn render_sfc(document: &ExportDocument) -> String {
     }
     if document.has_charts {
         props.push_str("\n  charts: ReportCharts;");
+    }
+    if document.has_gauges {
+        props.push_str("\n  gauges: ReportGauges;");
+    }
+    if document.has_sparklines {
+        props.push_str("\n  sparklines: ReportSparklines;");
+    }
+    if document.has_maps {
+        props.push_str("\n  maps: ReportMaps;");
     }
     props.push_str("\n}>();");
     format!(
@@ -744,7 +786,7 @@ const README: &str = concat!(
     "| pageSetup | `@page` CSS inside the SFC `<style>` |\n",
     "| styleHints | inline `style` attribute (lengths in mm, font sizes in pt) |\n",
     "| text (runs) | inline rich runs — `<span style=\"…\">` per styled run, `<br>` per `\"\\n\"` break (WP9, docs/FORMAT.md §Runs) |\n",
-    "| image | `<img class=\"rs-image\" data-node-id=\"…\">` — the resolved asset embeds inline as a data URI; a placement without data emits the honest comment + empty box (WP9, docs/FORMAT.md §Images) |\n",
+    "| image | `<img class=\"rs-image\" data-node-id=\"…\">` — the resolved asset embeds inline as a data URI; a placement without data emits the comment + empty box (WP9, docs/FORMAT.md §Images) |\n",
     "| table | `<table class=\"rs-table\">` with a `colgroup` (mm column widths) and authored spans/styles; cell children speak the template syntax (WP9, docs/FORMAT.md §Tables) |\n",
     "\n",
     "## Notes\n",
@@ -756,19 +798,24 @@ const README: &str = concat!(
     "- **Totals** (`totals[]`, docs/FORMAT.md): a total display node compiles to `{{ totals.id }}` — an engine call, never an in-template re-implementation. Pass the engine-computed `totals` map (keyed by total id, same engine as the rpt-studio runtime) as the `totals` prop; the component declares `totals: ReportTotals` when the report declares totals.\n",
     "- **Expressions** (`bindings[].expr`, docs/FORMAT.md §Expressions): a script binding compiles to `{{ expressions[\"nodeId\"] }}` — an engine call, never the source formula. Pass the engine-computed `expressions` map (keyed by node id, the runtime's expression engine) as the `expressions` prop; the component declares `expressions: ReportExpressions` when the report declares script bindings.\n",
     "- **Formatted fields** (`fields[].format`, docs/FORMAT.md §Formatting): a bound field with a declared display format compiles to `{{ formats[\"nodeId\"] }}` — an engine call, never an in-template re-implementation. Pass the engine-formatted `formats` map (keyed by node id, the runtime's formatter applies the same closed token grammar) as the `formats` prop; the component declares `formats: ReportFormats` when the report declares formatted fields.\n",
-    "- **Visibility guards** (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `<template v-if=\"!(visibilities['nodeId'])\"> ... </template>` — the engine-computed `visibilities` map keyed by node id (the runtime's expression engine evaluates the guard script; truthy hides the node, so the component renders where it is falsy). Pass the `visibilities` prop; a guard the import could not lower compiles to the honest comment and the node stays hidden.\n",
+    "- **Rich text runs** (`runs[]`, docs/FORMAT.md §Runs): an inline dynamic run compiles to `{{ runs['textNodeId#runIndex'] }}` (0-based run index inside the text node) — an engine call, never the source formula. Pass the engine-resolved `runs` map as the `runs` prop; the component declares `runs: ReportRuns` when the report carries dynamic runs.\n",
+    "- **Visibility guards** (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `<template v-if=\"!(visibilities['nodeId'])\"> ... </template>` — the engine-computed `visibilities` map keyed by node id (the runtime's expression engine evaluates the guard script; truthy hides the node, so the component renders where it is falsy). Pass the `visibilities` prop; a guard the import could not lower compiles to the comment and the node stays hidden.\n",
+    "- **Conditional styles** (`styleWhen[]`, docs/FORMAT.md §Conditional styles, PR5): a node with rules appends `{{ styleWhen['nodeId'] }}` to its `style` attribute. Pass the `styleWhen` prop with the CSS declarations of the first truthy rule (evaluated with the current row scopes; empty when no rule matches). The rule scripts never appear in the template.\n",
     "- **Group bands** (`repeat.groups[]`, docs/FORMAT.md §Groups): a group header/footer band compiles inside the `v-for`, wrapped in `<template v-if=\"groupStarts['groupId']\"> ... </template>` (header — this row opens the group) or `<template v-if=\"groupEnds['groupId']\"> ... </template>` (footer — this row closes it). Pass the `groupStarts`/`groupEnds` props per row with the engine-computed booleans, applying the same rules as the rpt-studio runtime paginator (rows ordered by the group keys, `sortDir` per key, consecutive-row key change opens/closes the group). Without them the groups never render — pass the maps, never the key expression.\n",
     "- **Row filters** (`repeats[].filter`, docs/FORMAT.md §Filters): a filtered repeat compiles to `<template v-if=\"filters['repeatId']\"> ... </template>` around the row content inside the `v-for` — the engine-computed `filters` prop keyed by repeat id (the runtime's expression engine evaluates the repeat's record-selection script for the current row; truthy keeps it). Pass the prop; never the source formula.\n",
-    "- **Barcodes** (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `<span v-html=\"barcodes['nodeId']\"></span>` (inside the positioned wrapper box for positioned reports) — an engine call, never an in-template encoder. Pass the `barcodes` prop with the SVG markup the rpt-studio runtime's barcode encoder produces for the node's bound value and symbology (`barcodeSvg` on the runtime facade); a barcode without a binding compiles to the honest comment and renders empty.\n",
+    "- **Barcodes** (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `<span v-html=\"barcodes['nodeId']\"></span>` (inside the positioned wrapper box for positioned reports) — an engine call, never an in-template encoder. Pass the `barcodes` prop with the SVG markup the rpt-studio runtime's barcode encoder produces for the node's bound value and symbology (`barcodeSvg` on the runtime facade); a barcode without a binding compiles to the comment and renders empty.\n",
     "- **Crosstabs** (`crosstab` nodes, docs/FORMAT.md §Crosstab): a crosstab compiles to `<span v-html=\"crosstabs['nodeId']\"></span>` (inside the positioned wrapper box for positioned reports) — an engine call, never an in-template aggregation. Pass the `crosstabs` prop with the table markup the rpt-studio runtime's crosstab walk produces for the node's def against the data (`crosstabHtmlByNode` on the runtime facade); the component declares the prop only when the report carries crosstab nodes.\n",
     "- A conditional without a `conditions` entry (or with an unsupported operator) renders its children once behind a placeholder comment — the runtime never invents data, never blanks silently.\n"
 );
 
-pub fn export(document: &ExportDocument) -> Vec<ExportedFile> {
+pub fn export(
+    document: &ExportDocument,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> Vec<ExportedFile> {
     vec![
         ExportedFile {
             path: "Report.vue".to_string(),
-            content: render_sfc(document),
+            content: render_sfc(document, diagnostics),
         },
         ExportedFile {
             path: "README.md".to_string(),

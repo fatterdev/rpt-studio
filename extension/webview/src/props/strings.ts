@@ -16,6 +16,21 @@ export const PROPS_STRINGS = {
     it: "Questo blocco non ha proprietà modificabili.",
   },
   helpLabel: { en: "Help", it: "Aiuto" },
+  pathOptions: { en: "Data paths", it: "Percorsi dati" },
+  // D020 / WP33: image asset picker.
+  assetChoose: { en: "Choose image…", it: "Scegli immagine…" },
+  assetReplace: { en: "Replace…", it: "Sostituisci…" },
+  assetReveal: { en: "Reveal", it: "Mostra nel file system" },
+  assetDelete: { en: "Delete", it: "Elimina" },
+  assetPdfUnsafe: {
+    en: "HTML only — not embeddable in PDF",
+    it: "Solo HTML — non incorporabile nel PDF",
+  },
+  assetMissing: {
+    en: "This file is not in the reportset.",
+    it: "Questo file non è nel reportset.",
+  },
+  assetList: { en: "Reportset images", it: "Immagini del reportset" },
 } satisfies Catalog;
 
 export type PropsKey = keyof typeof PROPS_STRINGS;

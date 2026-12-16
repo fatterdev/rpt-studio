@@ -88,6 +88,8 @@ check("display name resolves", localize(pkg.displayName) === "rpt-studio");
 
 // ── data-view toggle (WP24) ──────────────────────────────────────────────────
 check("toggleDataView command contributed", commands.has("rpt-studio.toggleDataView"));
+check("createProjectConfig command contributed", commands.has("rpt-studio.createProjectConfig"));
+check("openBundleFolder command contributed", commands.has("rpt-studio.openBundleFolder"));
 check(
   "toggleDataView has a keybinding",
   (contributes.keybindings ?? []).some((k) => k.command === "rpt-studio.toggleDataView")
@@ -168,6 +170,88 @@ check(
   )
 );
 
+// ── data model explorer (D019 / DM3) ───────────────────────────────────────
+const dataModelView = (contributes.views?.rptStudio ?? []).find(
+  (v) => v.id === "rptStudio.dataModel"
+);
+check("data model view exists in the activity bar", !!dataModelView);
+for (const command of [
+  "rpt-studio.importDataModel",
+  "rpt-studio.generateModelSample",
+  "rpt-studio.validateBindings",
+  "rpt-studio.editDataModel",
+  "rpt-studio.insertModelField",
+  "rpt-studio.insertModelCollection",
+  "rpt-studio.bindModelField",
+]) {
+  check(`${command} is contributed`, commands.has(command));
+}
+const titleMenus = contributes.menus?.["view/title"] ?? [];
+const explorerMenus = contributes.menus?.["explorer/context"] ?? [];
+check(
+  "newReportset is on the Explorer folder context",
+  explorerMenus.some(
+    (m) =>
+      m.command === "rpt-studio.newReportset" &&
+      String(m.when).includes("explorerResourceIsFolder")
+  )
+);
+check(
+  "importDataModel is on the data model title",
+  titleMenus.some(
+    (m) =>
+      m.command === "rpt-studio.importDataModel" &&
+      String(m.when).includes("rptStudio.dataModel")
+  )
+);
+check(
+  "validateBindings is on the data model title",
+  titleMenus.some(
+    (m) =>
+      m.command === "rpt-studio.validateBindings" &&
+      String(m.when).includes("rptStudio.dataModel")
+  )
+);
+check(
+  "insertField is on the model leaves",
+  itemMenus.some(
+    (m) =>
+      m.command === "rpt-studio.insertField" &&
+      String(m.when).includes("rptStudio.dataModel") &&
+      String(m.when).includes("modelLeaf")
+  )
+);
+check(
+  "insertModelCollection is on the model arrays",
+  itemMenus.some(
+    (m) =>
+      m.command === "rpt-studio.insertModelCollection" &&
+      String(m.when).includes("rptStudio.dataModel") &&
+      String(m.when).includes("modelArray")
+  )
+);
+check(
+  "bindModelField is gated by the selected Field",
+  itemMenus.some(
+    (m) =>
+      m.command === "rpt-studio.bindModelField" &&
+      String(m.when).includes("rptStudio.selectionKind == Field")
+  )
+);
+check(
+  "generateModelSample and editDataModel are on the data model items",
+  itemMenus.some((m) => m.command === "rpt-studio.generateModelSample") &&
+    itemMenus.some((m) => m.command === "rpt-studio.editDataModel")
+);
+check(
+  "the data model view has an import welcome",
+  (contributes.viewsWelcome ?? []).some(
+    (entry) =>
+      entry.view === "rptStudio.dataModel" &&
+      commandLinks(localize(entry.contents)).includes("rpt-studio.importDataModel")
+  )
+);
+
 // ── custom editor (WP28a) ───────────────────────────────────────────────────
 const customEditors = contributes.customEditors ?? [];
 const designerEditor = customEditors.find((e) => e.viewType === "rptStudio.designerEditor");
@@ -178,6 +262,10 @@ check(
     (designerEditor?.selector ?? []).some((s) => s.filenamePattern === "*.rptz")
 );
 check("custom editor is the default for its selector", designerEditor?.priority === "default");
+check(
+  "custom editor selectors are scoped to the file scheme",
+  (designerEditor?.selector ?? []).every((s) => s.scheme === "file")
+);
 check(
   "canvas keybindings also match the custom editor",
   (contributes.keybindings ?? []).some(
@@ -196,6 +284,27 @@ check(
   )
 );
 
+// ── diagnostics (PR10) ─────────────────────────────────────────────────────
+check("diagnostics command contributed", commands.has("rpt-studio.diagnostics"));
+check(
+  "diagnostics is on a view title",
+  [...(contributes.menus?.["view/title"] ?? [])].some(
+    (m) => m.command === "rpt-studio.diagnostics"
+  )
+);
+check(
+  "diagnostics is available from the command palette",
+  !(contributes.menus?.commandPalette ?? []).some(
+    (m) => m.command === "rpt-studio.diagnostics" && m.when === "false"
+  )
+);
+check(
+  "diagnostics title is localized",
+  typeof nlsEn["command.diagnostics"] === "string" &&
+    typeof nlsIt["command.diagnostics"] === "string" &&
+    nlsEn["command.diagnostics"] !== nlsIt["command.diagnostics"]
+);
+
 // ── viewsWelcome ─────────────────────────────────────────────────────────────
 const welcome = contributes.viewsWelcome ?? [];
 check("viewsWelcome entries exist", welcome.length >= 1);
@@ -210,7 +319,7 @@ for (const entry of welcome) {
 const walkthrough = (contributes.walkthroughs ?? []).find((w) => w.id === "rptStudio.gettingStarted");
 check("getting-started walkthrough exists", !!walkthrough);
 if (walkthrough) {
-  check("walkthrough has five steps", walkthrough.steps?.length === 5, `${walkthrough.steps?.length ?? 0}`);
+  check("walkthrough has six steps", walkthrough.steps?.length === 6, `${walkthrough.steps?.length ?? 0}`);
   for (const step of walkthrough.steps ?? []) {
     const media = step.media?.markdown;
     check(`step ${step.id}: markdown media declared`, typeof media === "string", media);

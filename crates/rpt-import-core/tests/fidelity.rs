@@ -1,12 +1,12 @@
 mod common;
 
-// Fidelity metric: `Open` occurrences per LOSS-MAP
+// Fidelity metric (EXECUTIVE-PLAN.md §5): `Open` occurrences per LOSS-MAP
 // catalogId over the pinned corpus. The corpus is the file list below — adding
 // a file is never a regression; it joins only by updating this list. All seven
-// importers are migrated to the loss ledger (crystal is code-built, see the
-// fixture below); the baseline pins the corpus counts in both directions. The
-// "cannot rise" gate arms later and only for catalogIds whose capability has
-// already merged.
+// importers produce the v2 document (crystal is code-built, see the fixture
+// below). D018 / CE6: `Open` is a defect, so the corpus gate requires **zero**
+// `Open` rows — every construct either lowers and executes end to end or is
+// `OutOfScope` for one of the four external boundaries.
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -26,72 +26,44 @@ const CORPUS: [(&str, &str, &str); 7] = [
     ("repx", "repx", "employee-list.repx"),
 ];
 
-// WP2 baseline over the corpus above (crystal is code-built, see below).
-// rdl/order-summary.rdl: page header band keeps per-object frames, Chart1
-// dropped.
-// jrxml/order-summary.jrxml: Logo image dropped, one compound variable usage
-// + the declarations note (2 rows), compound expression dropped, FROM-table
-// inference.
-// birt/order-summary.rptdesign: data sources + queries stay with the host,
-// parameter default dropped, table group dropped, Chart extended item dropped.
-// frx/order-summary.frx: Logo picture dropped, mixed text object.
-// mrt/order-summary.mrt + mrt-json/order-summary-json.mrt: JSON conversion
-// stage (json fixture only), variables resolved/dropped per usage, group bands
-// with condition keys, compound text tokens dropped.
-// repx/employee-list.repx: dotted refs de-qualified, compound/mixed controls,
-// format strings, usage-added fields.
-// WP3 (positioned layout) closed the geometry family on this corpus: every
-// importer now emits frames (schema "1"), so `loss.geometry.positions`,
-// `loss.band.page-joined` and `loss.band.page-mixed` are zero — the rows left
-// the baseline (a zero-count row is asserted by absence).
-// WP4 (totals) closed the aggregate family on this corpus: every whole-formula
-// aggregate lowers into `totals[]` (rdl `=Sum(Fields!Qty.Value)`, jrxml
-// `TotalQty` calc=Sum, birt `Total.sum(dataSetRow["Qty"])`, frx
-// `TotalQty` TotalType="Sum"), so `loss.total.summary` and
-// `loss.total.definitions` are zero — the rows left the baseline too.
-// WP5 (Rhai) closed the formula families on this corpus: every compound /
-// fieldless / print-state formula lowers to a `bindings[].expr` script that
-// compiles on the engine at import time, so `loss.formula.compound`,
-// `loss.formula.fieldless` and `loss.formula.print-state` are zero — the rows
-// left the baseline too. `loss.formula.variables` keeps one honest row per
-// mrt fixture: the `Title` variable is defined but never used, so its value
-// never enters the IR (usages resolve individually; unused definitions stay
-// visible).
+// Corpus history (the capability WPs that closed the rows; D018 / CE6 keeps
+// the record so the gate never loses its rationale).
 //
-// WP6 deltas (same change): `loss.format.patterns` left the baseline — the
-// repx XRPageInfo `TextFormatString` lowers into the page template and the
-// recognized format tokens attach to fields (`loss.format.patterns` only
-// keeps rows for tokens outside the closed grammar); `loss.param.defaults`
-// left the baseline — the birt literal `defaultValue` attaches to the field.
-// `loss.style.map`/`loss.format.page-numbers(-bool)` are zero on the corpus
-// (asserted by absence).
-// WP8 deltas (same change): the group families left the baseline — every
-// corpus group construct lowers into `repeats[].groups` (birt table group
-// `keyExpr`, mrt/mrt-json `GroupHeaderBand` Condition `{Source.Column}` with
-// the band content, repx `GroupFields` + GroupUnion=WithFirstDetail; crystal
-// fixture: the group definition pairs to its header band). What stays outside
-// the lowered shape keeps its row: crystal period/hierarchical grouping and
-// Top-N sorts (`loss.group.key`/`loss.group.sort`), pagination flags
-// (`loss.group.options`) — none occur on the corpus.
-// WP9 deltas (same change): the kind rows left the baseline — the jrxml Logo
-// `<image>` and the frx `Logo` `PictureObject` lower to image nodes (the
-// pinned sources carry no bytes: placements without data, honest empty boxes
-// at runtime, no rows).
-// WP10 chart note (same change): the two corpus charts stay `Open` because the
-// pinned sources are empty shells — the rdl `<Chart Name="QtyChart"/>` carries
-// no type/series and the birt `QtyChart` extended item carries no chart model
-// (`xmlRepresentation`); there is nothing to lower without inventing a
-// definition. The closed-shape lowering is exercised by the inline fixtures in
-// tests/rdl.rs, tests/birt.rs, tests/jrxml.rs, tests/crystal.rs and
-// tests/mrt.rs; the baseline count stays 2 by design.
-const BASELINE_OPEN_PER_CATALOG: [(&str, u32); 6] = [
-    ("loss.data.inference", 1),
-    ("loss.data.relations", 2),
-    ("loss.decode.stage", 1),
-    ("loss.formula.variables", 2),
-    ("loss.kind.chart", 2),
-    ("loss.param.inference", 2),
-];
+// WP3 (positioned layout) closed the geometry family: every importer emits
+// frames (schema "1"), so `loss.geometry.positions`, `loss.band.page-joined`
+// and `loss.band.page-mixed` emit no occurrence.
+// WP4 (totals) closed the aggregate family: every whole-formula aggregate
+// lowers into `totals[]` (rdl `=Sum(Fields!Qty.Value)`, jrxml `TotalQty`
+// calc=Sum, birt `Total.sum(dataSetRow["Qty"])`, frx `TotalQty`
+// TotalType="Sum"), so `loss.total.summary` and `loss.total.definitions`
+// emit no occurrence.
+// WP5 (Rhai) closed the formula families: every compound / fieldless /
+// print-state formula lowers to a `bindings[].expr` script that compiles on
+// the engine at import time.
+// WP6 closed `loss.format.patterns` (the repx XRPageInfo `TextFormatString`
+// lowers into the page template and the recognized format tokens attach to
+// fields) and `loss.param.defaults` (the birt literal `defaultValue` attaches
+// to the field).
+// WP8 closed the group families: every corpus group construct lowers into
+// `repeats[].groups` (birt table group `keyExpr`, mrt/mrt-json
+// `GroupHeaderBand` Condition `{Source.Column}` with the band content, repx
+// `GroupFields` + GroupUnion=WithFirstDetail; crystal fixture: the group
+// definition pairs to its header band).
+// WP9 closed the kind rows: the jrxml Logo `<image>` and the frx `Logo`
+// `PictureObject` lower to image nodes (the pinned sources carry no bytes:
+// placements without data render the empty box, no row).
+// WP10 closed the chart shape family. The two corpus charts are empty shells
+// — the rdl `<Chart Name="QtyChart"/>` carries no type/series and the birt
+// `QtyChart` extended item carries no chart model (`xmlRepresentation`); D018
+// / CE6 lowers them to the explicit empty chart (`chart: {empty: true}`), a
+// typed `decode.chart-empty` diagnostic names the source gap, and the runtime
+// draws the bare axes with the `chart.empty` warning. The closed-shape
+// lowering is exercised by the inline fixtures in tests/rdl.rs, tests/birt.rs,
+// tests/jrxml.rs, tests/crystal.rs and tests/mrt.rs.
+// CE2 closed the data-contract rows: every importer binds repeats to declared
+// sources with a model (`dataSources[].model`, `fields[].sourceId/modelPath`),
+// keeps full relation paths, namespaces columns per source, declares built-in
+// parameters and usage-derived parameters as real catalog entries.
 
 fn sample_path(dir: &str, file: &str) -> String {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/").to_string() + dir + "/" + file
@@ -157,7 +129,7 @@ fn import_pinned(importer: &str, dir: &str, file: &str) -> rpt_import_core::Impo
 }
 
 #[test]
-fn corpus_baseline_open_counts_per_catalog() {
+fn corpus_has_zero_open_rows_per_catalog() {
     let mut open_per_catalog: BTreeMap<String, u32> = BTreeMap::new();
 
     for (importer, dir, file) in CORPUS {
@@ -192,66 +164,51 @@ fn corpus_baseline_open_counts_per_catalog() {
         println!("{catalog}\t{count}");
     }
 
-    // Baseline gate (exact counts): every migrated importer's Open counts must
-    // not drift silently in either direction. A new corpus file joins by
-    // updating CORPUS + this baseline in the same PR.
+    // D018 / CE6: `Open` is a defect, never an acceptance state. Every
+    // construct on the pinned corpus lowers and executes (or is OutOfScope),
+    // so the map is empty. A new corpus file that emits an `Open` row fails
+    // here and names the construct.
     if std::env::var("FIDELITY_PROBE").is_ok() {
         return;
     }
-    for (catalog, expected) in BASELINE_OPEN_PER_CATALOG {
-        assert_eq!(
-            open_per_catalog.get(catalog).copied().unwrap_or(0),
-            expected,
-            "baseline drift for {catalog}"
-        );
-    }
+    assert!(
+        open_per_catalog.is_empty(),
+        "the pinned corpus emits Open rows (D018: coverage or error): {open_per_catalog:?}"
+    );
 }
 
-/// Acceptance gate (D014): on the pinned corpus the
-/// ledger contains only `OutOfScope` and the `Open` rows of functions the
-/// corpus does not contain. A geometry row or a ring-1/2 formula row means a
-/// capability WP is not finished; `loss.formula.variables` is the documented
-/// per-definition note for unused variables (no formula is carried), and the
-/// remaining rows are honest decode/inference diagnostics.
+/// D018 / CE6 acceptance gate: on the pinned corpus the ledger contains only
+/// `OutOfScope` entries. A geometry row or a ring-1/2 formula row means a
+/// capability WP is not finished; any `Open` row is a defect, not a note.
+/// Decode diagnostics are typed `ImportDiagnostic`s (D018 / CE4), never
+/// ledger entries.
 #[test]
-fn corpus_ledger_contains_only_out_of_scope_and_uncovered_opens() {
-    const ALLOWED_OPEN: [&str; 6] = [
-        "loss.data.inference",
-        "loss.data.relations",
-        "loss.decode.stage",
-        "loss.formula.variables",
-        "loss.kind.chart",
-        "loss.param.inference",
-    ];
-    const CLOSED_FORMULA_FAMILIES: [&str; 4] = [
-        "loss.formula.compound",
-        "loss.formula.fieldless",
-        "loss.formula.print-state",
-        "loss.formula.text-first-field",
-    ];
-
-    let check = |catalog: &str, source: &str| {
-        assert!(
-            !catalog.starts_with("loss.geometry."),
-            "{source}: geometry row {catalog} survives the corpus gate"
-        );
-        assert!(
-            !CLOSED_FORMULA_FAMILIES.contains(&catalog),
-            "{source}: ring-1/2 formula row {catalog} survives the corpus gate"
-        );
-        assert!(
-            ALLOWED_OPEN.contains(&catalog),
-            "{source}: unexpected Open row {catalog} on the pinned corpus"
-        );
+fn corpus_ledger_contains_only_out_of_scope_entries() {
+    let check = |out: &rpt_import_core::ImportedProject, source: &str| {
+        for loss in &out.ir.losses {
+            assert_ne!(
+                loss.status,
+                rpt_core::LossStatus::Open,
+                "{source}: Open row {} on the pinned corpus (D018: coverage or error)",
+                loss.catalog_id
+            );
+            assert!(
+                !loss.catalog_id.starts_with("loss.geometry."),
+                "{source}: geometry row {} survives the corpus gate",
+                loss.catalog_id
+            );
+            assert!(
+                loss.status == rpt_core::LossStatus::OutOfScope,
+                "{source}: ledger entry {} carries status {:?}",
+                loss.catalog_id,
+                loss.status
+            );
+        }
     };
 
     for (importer, dir, file) in CORPUS {
         let out = import_pinned(importer, dir, file);
-        for loss in &out.ir.losses {
-            if loss.status == rpt_core::LossStatus::Open {
-                check(&loss.catalog_id, &format!("{importer}/{file}"));
-            }
-        }
+        check(&out, &format!("{importer}/{file}"));
     }
 
     let crystal = rpt_import_core::import_crystal(
@@ -260,27 +217,22 @@ fn corpus_ledger_contains_only_out_of_scope_and_uncovered_opens() {
             source_name: "fidelity-fixture.rpt".to_string(),
             decode_notes: Vec::new(),
         },
-    );
-    for loss in &crystal.ir.losses {
-        if loss.status == rpt_core::LossStatus::Open {
-            check(&loss.catalog_id, "crystal fixture");
-        }
-    }
+    )
+    .expect("the fidelity fixture imports");
+    check(&crystal, "crystal fixture");
 }
 
-// ── Program gate (D014) ──────────────────────────────────────────────────────
+// ── WP13 gate (D014 / EXECUTIVE-PLAN §5) ─────────────────────────────────
 // The program gate, machine-checked against docs/LOSS-MAP.md §3 (the catalog
 // is the single source of truth):
 //  1. no construct in a list without a catalog row — every `loss.*` id used in
 //     any table of the document is a §3 row, every closure cell classifies,
 //     every `OutOfScope` cell cites one of the four closed reasons;
-//  2. after every capability WP, `Open` of its catalogIds on the pinned corpus
-//     = 0 — every capability row emits zero `Open` occurrences on the corpus
-//     except the two documented notes below (an unused variable definition has
-//     no usage to inline; an empty chart shell has no shape to lower without
-//     inventing a definition). The metric counts are pinned exactly, and a row
-//     for a function the corpus does not exercise is never counted covered by
-//     absence alone: `decode`/`open` rows stay in the denominator.
+//  2. on the pinned corpus every capability row emits zero `Open` occurrences
+//     (D018 / CE6: `Open` is a defect, never a note). The metric counts are
+//     pinned exactly, and a row for a function the corpus does not exercise is
+//     never counted covered by absence alone: `decode`/`open` rows stay in the
+//     denominator.
 
 /// Parses docs/LOSS-MAP.md §3 (Construct families): catalogId → closure cell,
 /// in document order. `\|` escapes inside table cells survive the split.
@@ -332,10 +284,11 @@ enum Closure {
     OutOfScope,
     /// `open`: no capability claims the row yet; stays in the denominator.
     Unclaimed,
-    /// Honest decode/diagnostic: the occurrence stays in the denominator.
+    /// A `decode` cell: not a closure under D018. Classified only so the exact
+    /// gate can fail it (`decode_rows` must be 0).
     Decode,
-    /// frame/total/rhai/style/format/template/param/groups/kind/flow (+ the
-    /// WP1/WP12 meta rows): the capability executes the construct.
+    /// frame/total/rhai/style/format/template/param/groups/kind/flow/data/import
+    /// (+ the WP1/WP12 meta rows): the capability executes the construct.
     Capability,
 }
 
@@ -347,9 +300,12 @@ fn closure_of(cell: &str) -> Closure {
     match first {
         "OutOfScope" => Closure::OutOfScope,
         "open" => Closure::Unclaimed,
+        // D018 / CE4: `decode` is not a closure — the seven decode rows are
+        // capability rows (`import`/`style`); a `decode` cell fails the exact
+        // gate instead of passing as a diagnostic state.
         "decode" => Closure::Decode,
         "frame" | "total" | "rhai" | "style" | "format" | "template" | "param" | "group"
-        | "groups" | "kind" | "flow" | "WP1" => Closure::Capability,
+        | "groups" | "kind" | "flow" | "data" | "import" | "WP1" => Closure::Capability,
         other => panic!("LOSS-MAP §3: unclassified closure {other:?} in {cell:?}"),
     }
 }
@@ -421,20 +377,15 @@ fn backticked_loss_ids(line: &str) -> Vec<String> {
 }
 
 /// WP13 gate 2: on the pinned corpus, `Open` of every capability catalogId is
-/// zero — except the two documented notes (exact counts pinned). The metric is
-/// pinned too: 68 catalog rows − 3 `OutOfScope` = 65 denominator; 49 closed;
-/// 16 honest non-closed rows (12 decode + 2 unclaimed + the 2 documented
-/// notes). Any corpus or catalog change that moves these numbers updates the
-/// gate, LOSS-MAP §21 and the README numerator in the same commit.
+/// zero (D018 / CE6). The metric is pinned too: 68 catalog rows − 3
+/// `OutOfScope` = 65 denominator; 65 closed (CE2 closed the five data-contract
+/// rows, CE3 the variables/group/kind rows, CE4 the seven decode rows as
+/// capability rows, CE6 the chart empty shells as the explicit empty chart);
+/// 0 decode cells; 0 unclaimed; 0 documented notes. Any corpus or catalog
+/// change that moves these numbers updates the gate, LOSS-MAP §21 and the
+/// README numerator in the same commit.
 #[test]
 fn catalog_coverage_gate_is_exact_on_the_pinned_corpus() {
-    // catalogId → the exact Open count the corpus may carry for a capability
-    // row (a documented note); every other capability row must be zero.
-    const DOCUMENTED_NOTES: [(&str, u32); 2] = [
-        ("loss.formula.variables", 2), // one unused definition per mrt fixture
-        ("loss.kind.chart", 2),        // empty shells: rdl + birt samples
-    ];
-
     let catalog = loss_map_catalog();
     let kinds: BTreeMap<String, Closure> = catalog
         .iter()
@@ -452,7 +403,8 @@ fn catalog_coverage_gate_is_exact_on_the_pinned_corpus() {
             source_name: "fidelity-fixture.rpt".to_string(),
             decode_notes: Vec::new(),
         },
-    );
+    )
+    .expect("the fidelity fixture imports");
     record_open(&crystal, &mut open_per_catalog);
 
     // The ledger only ever names catalog rows.
@@ -468,7 +420,6 @@ fn catalog_coverage_gate_is_exact_on_the_pinned_corpus() {
     let mut closed = 0_u32;
     let mut decode_rows = 0_u32;
     let mut unclaimed_rows = 0_u32;
-    let mut documented_rows = 0_u32;
     for (id, kind) in &kinds {
         match kind {
             Closure::OutOfScope => {
@@ -487,57 +438,40 @@ fn catalog_coverage_gate_is_exact_on_the_pinned_corpus() {
             }
             Closure::Capability => {
                 denominator += 1;
-                let expected = DOCUMENTED_NOTES
-                    .iter()
-                    .find(|(note_id, _)| note_id == id)
-                    .map(|(_, count)| *count)
-                    .unwrap_or(0);
                 let seen = open_per_catalog.get(id).copied().unwrap_or(0);
                 assert_eq!(
-                    seen, expected,
+                    seen, 0,
                     "WP13 gate: capability row {id} emits {seen} Open occurrence(s) \
-                     on the pinned corpus (expected {expected})"
+                     on the pinned corpus (D018 requires zero)"
                 );
-                if expected == 0 {
-                    closed += 1;
-                } else {
-                    documented_rows += 1;
-                }
+                closed += 1;
             }
         }
     }
 
-    // The two documented notes are exactly the two rows: no third capability
-    // row may linger Open, and no note may disappear silently.
-    let mut flagged: Vec<&str> = open_per_catalog
-        .keys()
-        .filter(|id| matches!(kinds.get(id.as_str()), Some(Closure::Capability)))
-        .map(|id| id.as_str())
-        .collect();
-    flagged.sort_unstable();
-    assert_eq!(flagged, ["loss.formula.variables", "loss.kind.chart"]);
-
     println!(
         "WP13 metric: catalog {} | closed {} | denominator {} | outOfScope {} | \
-         decode {} | unclaimed {} | documented {}",
+         decode {} | unclaimed {}",
         kinds.len(),
         closed,
         denominator,
         out_of_scope_rows,
         decode_rows,
-        unclaimed_rows,
-        documented_rows
+        unclaimed_rows
     );
 
     assert_eq!(out_of_scope_rows, 3, "OutOfScope rows");
     assert_eq!(
         denominator, 65,
-        "denominator = 68 catalog rows − 3 OutOfScope"
+        "denominator = 68 catalog rows - 3 OutOfScope"
     );
-    assert_eq!(closed, 49, "closed rows (the numerator)");
-    assert_eq!(decode_rows, 12, "decode rows");
-    assert_eq!(unclaimed_rows, 2, "open rows");
-    assert_eq!(documented_rows, 2, "documented-note rows");
+    assert_eq!(closed, 65, "closed rows (the numerator)");
+    assert_eq!(decode_rows, 0, "decode closure cells");
+    assert_eq!(unclaimed_rows, 0, "open rows");
+    assert!(
+        open_per_catalog.is_empty(),
+        "the pinned corpus emits Open rows: {open_per_catalog:?}"
+    );
 }
 
 fn record_open(
@@ -551,24 +485,15 @@ fn record_open(
     }
 }
 
-// Baseline for the migrated crystal importer, measured on the fixture below
-// (the crystal corpus is code-built: tests/crystal.rs + this scenario).
-// catalogId → expected Open occurrences on the fixture. WP5 closed the
-// print-state row on this fixture: the detail `Print Date` special field
-// lowers to a `print_date()` script binding (asserted by absence), so
-// `loss.formula.print-state` is zero and left the baseline (zero-count rows
-// are asserted by absence). WP7 closed `loss.cond.suppress` the same way:
-// the detail `Suppressed1` object's bare suppress formula lowers to the
-// `visibilities[]` guard (truthy → hidden). WP8 closed the group rows the
-// same way: the fixture's group definition pairs to its header band and
-// lowers into `repeats[].groups` (`loss.group.bands`/`loss.group.key` are
-// zero, asserted by absence). WP9 closed the kind rows the same way: the
-// `Title1` rich object lowers to `runs[]` (a bold run + a plain one) and the
-// `Picture1` OLE payload joins `assets[]` (`loss.kind.rich-text`/
-// `loss.kind.image` are zero, asserted by absence). WP12 closed the last
-// geometry row: the `Line1` line lowers to a bordered frame (the WP3
-// closure), so the fixture ledger carries no Open occurrence at all.
-const CRYSTAL_FIXTURE_BASELINE: [(&str, u32); 0] = [];
+// The crystal fixture's ledger history: WP5 closed the print-state row (the
+// detail `Print Date` special field lowers to a `print_date()` script
+// binding), WP7 closed `loss.cond.suppress` (the `Suppressed1` suppress
+// formula lowers to the `visibilities[]` guard, truthy → hidden), WP8 closed
+// the group rows (the group definition pairs to its header band and lowers
+// into `repeats[].groups`), WP9 closed the kind rows (`Title1` lowers to
+// `runs[]`, `Picture1`'s OLE payload joins `assets[]`), and WP12 closed the
+// last geometry row (`Line1` lowers to a bordered frame). The fixture ledger
+// therefore carries no `Open` occurrence at all.
 
 /// A minimal valid 2×2 PNG (8-bit RGBA) built at test time: signature +
 /// IHDR + one stored-deflate IDAT + IEND, so the picture OLE payload is a
@@ -709,6 +634,93 @@ fn crystal_fixture() -> rpt_model::Report {
                             kind: ReportObjectKind::Line(LineShape::default()),
                             ..ReportObject::default()
                         },
+                        // PR3 (docs/FORMAT.md §Layout behavior tokens): the
+                        // four layout tokens lower into the closed style struct
+                        // — rotation, grow-to-fit, drop shadow, corner radius.
+                        ReportObject {
+                            name: "Rotated1".to_string(),
+                            bounds: rpt_model::Rect {
+                                left: rpt_model::Twips(0),
+                                top: rpt_model::Twips(600),
+                                width: rpt_model::Twips(360),
+                                height: rpt_model::Twips(1200),
+                            },
+                            kind: ReportObjectKind::Text(TextObject {
+                                paragraphs: vec![Paragraph {
+                                    runs: vec![TextRun {
+                                        text: "side".to_string(),
+                                        ..TextRun::default()
+                                    }],
+                                    ..Paragraph::default()
+                                }],
+                                ..TextObject::default()
+                            }),
+                            format: ObjectFormat {
+                                text_rotation: TextRotationAngle::Rotate90,
+                                ..ObjectFormat::default()
+                            },
+                            ..ReportObject::default()
+                        },
+                        ReportObject {
+                            name: "Grow1".to_string(),
+                            bounds: rpt_model::Rect {
+                                left: rpt_model::Twips(0),
+                                top: rpt_model::Twips(1800),
+                                width: rpt_model::Twips(5000),
+                                height: rpt_model::Twips(600),
+                            },
+                            kind: ReportObjectKind::Field(Box::new(FieldObject {
+                                data_source: "{Command.name}".to_string(),
+                                ref_kind: FieldRefKind::DatabaseField,
+                                value_type: FieldValueType::String,
+                                font_color: FontColor::default(),
+                                ..FieldObject::default()
+                            })),
+                            format: ObjectFormat {
+                                can_grow: true,
+                                ..ObjectFormat::default()
+                            },
+                            ..ReportObject::default()
+                        },
+                        ReportObject {
+                            name: "Shadow1".to_string(),
+                            bounds: rpt_model::Rect {
+                                left: rpt_model::Twips(0),
+                                top: rpt_model::Twips(2400),
+                                width: rpt_model::Twips(5000),
+                                height: rpt_model::Twips(400),
+                            },
+                            kind: ReportObjectKind::Text(TextObject {
+                                paragraphs: vec![Paragraph {
+                                    runs: vec![TextRun {
+                                        text: "shadow".to_string(),
+                                        ..TextRun::default()
+                                    }],
+                                    ..Paragraph::default()
+                                }],
+                                ..TextObject::default()
+                            }),
+                            border: Border {
+                                has_drop_shadow: true,
+                                ..Border::default()
+                            },
+                            ..ReportObject::default()
+                        },
+                        ReportObject {
+                            name: "Box1".to_string(),
+                            bounds: rpt_model::Rect {
+                                left: rpt_model::Twips(0),
+                                top: rpt_model::Twips(2800),
+                                width: rpt_model::Twips(5000),
+                                height: rpt_model::Twips(2000),
+                            },
+                            kind: ReportObjectKind::Box(BoxShape {
+                                corner_ellipse_width: Twips(375),
+                                corner_ellipse_height: Twips(375),
+                                ..BoxShape::default()
+                            }),
+                            ..ReportObject::default()
+                        },
                         field_object("PrintDate1", "{Print Date}", FieldRefKind::Special),
                         ReportObject {
                             name: "Suppressed1".to_string(),
@@ -811,14 +823,15 @@ fn crystal_fixture() -> rpt_model::Report {
 }
 
 #[test]
-fn crystal_fixture_baseline_open_counts_per_catalog() {
+fn crystal_fixture_has_zero_open_rows() {
     let out = rpt_import_core::import_crystal(
         &crystal_fixture(),
         &rpt_import_core::CrystalImportOptions {
             source_name: "fidelity-fixture.rpt".to_string(),
             decode_notes: Vec::new(),
         },
-    );
+    )
+    .expect("the fidelity fixture imports");
     common::validate(&out.ir);
 
     let mut open_per_catalog: BTreeMap<String, u32> = BTreeMap::new();
@@ -831,15 +844,10 @@ fn crystal_fixture_baseline_open_counts_per_catalog() {
     for (catalog, count) in &open_per_catalog {
         println!("{catalog}\t{count}");
     }
-
-    for (catalog, expected) in CRYSTAL_FIXTURE_BASELINE {
-        assert_eq!(
-            open_per_catalog.get(catalog).copied().unwrap_or(0),
-            expected,
-            "baseline drift for {catalog}: got {:?}",
-            open_per_catalog
-        );
-    }
+    assert!(
+        open_per_catalog.is_empty(),
+        "the crystal fixture emits Open rows (D018: coverage or error): {open_per_catalog:?}"
+    );
     // The WP4 total row: the ReportFooter summary lowers into `totals[]`.
     assert!(losses_of_open(&out, "loss.total.summary").is_empty());
     assert_eq!(out.ir.totals.len(), 1);
@@ -894,7 +902,7 @@ fn crystal_fixture_baseline_open_counts_per_catalog() {
         .expect("the picture lowers to an image node");
     assert_eq!(image.kind, rpt_core::NodeKind::Image);
     assert_eq!(
-        image.image.as_ref().unwrap().source,
+        image.image.as_ref().unwrap().source.as_deref().unwrap(),
         common::image_sources(&out.ir)[0]
     );
 
@@ -963,6 +971,52 @@ fn crystal_fixture_baseline_open_counts_per_catalog() {
             .and_then(|s| s.border_top.as_ref())
             .is_some()
     );
+
+    // PR3 (docs/FORMAT.md §Layout behavior tokens): the four tokens execute
+    // end to end — rotation, grow-to-fit, drop shadow and the rounded box all
+    // ride the closed style struct, no row.
+    let nodes = common::nodes(&out.ir);
+    let rotated = nodes
+        .iter()
+        .find(|n| n.id.as_str() == "Rotated1")
+        .expect("the rotated text lowers");
+    assert_eq!(
+        rotated
+            .style_hints
+            .as_ref()
+            .and_then(|style| style.text_rotation),
+        Some(90)
+    );
+    let grow = nodes
+        .iter()
+        .find(|n| n.id.as_str() == "Grow1")
+        .expect("the growable field lowers");
+    assert_eq!(
+        grow.style_hints.as_ref().and_then(|style| style.can_grow),
+        Some(true)
+    );
+    let shadow = nodes
+        .iter()
+        .find(|n| n.id.as_str() == "Shadow1")
+        .expect("the shadowed text lowers");
+    assert_eq!(
+        shadow
+            .style_hints
+            .as_ref()
+            .and_then(|style| style.drop_shadow),
+        Some(true)
+    );
+    let boxed = nodes
+        .iter()
+        .find(|n| n.id.as_str() == "Box1")
+        .expect("the rounded box lowers");
+    assert_eq!(
+        boxed
+            .style_hints
+            .as_ref()
+            .and_then(|style| style.corner_radius),
+        Some(6.6)
+    );
 }
 
 /// The password test (D014 / WP11, §3.3): a fixture whose connection carries
@@ -995,7 +1049,8 @@ fn connection_secrets_never_reach_the_file_or_the_ledger() {
             source_name: "secrets.rpt".to_string(),
             decode_notes: Vec::new(),
         },
-    );
+    )
+    .expect("the secrets fixture imports");
     common::validate(&out.ir);
     let rpts = serde_json::to_string(&out.ir).expect("serializes");
     let ledger = serde_json::to_string(&out.ir.losses).expect("serializes");

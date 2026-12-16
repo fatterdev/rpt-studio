@@ -9,10 +9,11 @@ members = [
     "crates/rpt-export-wasm",
     "crates/rpt-runtime-core",
     "crates/rpt-runtime-wasm",
+    "crates/rpt-model-core",
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["fatterdev <dev@fatter.dev>"]
@@ -35,7 +36,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_ignored = "0.1"
 sha2 = "0.10"
-rhai = { version = "=1.27.0", features = ["decimal"] }
+# Size: the sandbox exposes the documented Rhai subset only. `no_module`
+# (no import/export), `no_custom_syntax`, `no_closure`, `no_time` (the runtime
+# registers its own date/time functions), `only_i64` (JSON integers are i64;
+# money is Decimal) and `no_position` (single-expression formulas; diagnostics
+# keep the message, not a line/column) are not language features the expression
+# docs promise. `decimal` stays: money never rides on f64.
+rhai = { version = "=1.27.0", features = [
+    "decimal",
+    "no_closure",
+    "no_custom_syntax",
+    "no_module",
+    "no_position",
+    "no_time",
+    "only_i64",
+] }
 # No `clock`: the wasm targets have no local-time zone database — `now()`/`today()`
 # derive UTC from `SystemTime` (rpt-expr dates.rs), parsing/arithmetic stay chrono.
 chrono = { version = "0.4", default-features = false, features = ["std"] }

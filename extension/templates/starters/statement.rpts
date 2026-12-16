@@ -1,0 +1,245 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "flow",
+  "meta": {
+    "name": "Statement"
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": {
+      "top": 20,
+      "right": 20,
+      "bottom": 20,
+      "left": 20
+    }
+  },
+  "dataSources": [],
+  "fields": [
+    {
+      "path": "account.name",
+      "type": "string",
+      "label": "Account"
+    },
+    {
+      "path": "statement.period",
+      "type": "string",
+      "label": "Period"
+    },
+    {
+      "path": "entry.date",
+      "type": "date",
+      "label": "Date"
+    },
+    {
+      "path": "entry.description",
+      "type": "string",
+      "label": "Description"
+    },
+    {
+      "path": "entry.debit",
+      "type": "number",
+      "label": "Debit"
+    },
+    {
+      "path": "entry.credit",
+      "type": "number",
+      "label": "Credit"
+    },
+    {
+      "path": "statement.balance",
+      "type": "number",
+      "label": "Balance"
+    }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "children": [
+      {
+        "id": "section-1",
+        "kind": "section",
+        "children": [
+          {
+            "id": "title",
+            "kind": "text",
+            "text": "Account statement",
+            "styleHints": {
+              "bold": true
+            }
+          },
+          {
+            "id": "accountName",
+            "kind": "field",
+            "data": {
+              "fieldPath": "account.name"
+            }
+          },
+          {
+            "id": "period",
+            "kind": "field",
+            "data": {
+              "fieldPath": "statement.period"
+            }
+          },
+          {
+            "id": "entriesHeading",
+            "kind": "text",
+            "text": "Entries",
+            "styleHints": {
+              "bold": true
+            }
+          },
+          {
+            "id": "entriesHeader",
+            "kind": "table",
+            "table": {
+              "columns": [
+                40,
+                60,
+                40,
+                40
+              ],
+              "rows": [
+                {
+                  "cells": [
+                    {
+                      "children": [
+                        {
+                          "id": "entriesHeaderDate",
+                          "kind": "text",
+                          "text": "Date",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "entriesHeaderDescription",
+                          "kind": "text",
+                          "text": "Description",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "entriesHeaderDebit",
+                          "kind": "text",
+                          "text": "Debit",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "entriesHeaderCredit",
+                          "kind": "text",
+                          "text": "Credit",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "entriesRepeat",
+            "kind": "repeat",
+            "children": [
+              {
+                "id": "entriesRow",
+                "kind": "table",
+                "table": {
+                  "columns": [
+                    40,
+                    60,
+                    40,
+                    40
+                  ],
+                  "rows": [
+                    {
+                      "cells": [
+                        {
+                          "children": [
+                            {
+                              "id": "entryDate",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "entry.date"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "entryDescription",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "entry.description"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "entryDebit",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "entry.debit"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "entryCredit",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "entry.credit"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "repeat": {
+              "collectionPath": "entries",
+              "alias": "entry"
+            }
+          },
+          {
+            "id": "balance",
+            "kind": "field",
+            "data": {
+              "fieldPath": "statement.balance"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "totals": [],
+  "losses": [],
+  "decisions": []
+}

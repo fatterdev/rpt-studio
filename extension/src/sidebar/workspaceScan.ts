@@ -7,6 +7,7 @@ import {
   isWorkspaceRootReportset,
   loadReportset,
 } from "../reportset";
+import { redactForLog } from "../redaction";
 
 // A reportset is any of the three canonical forms (file/container/sealed) or
 // the read-only legacy layout — the scanner treats them as one id.
@@ -60,9 +61,11 @@ export async function scanReportsets(): Promise<ReportsetEntry[]> {
       entries.push({ ...candidate, ir: loaded.ir, isWorkspaceRoot: isRoot });
     } catch (err) {
       console.warn(
-        `rpt-studio: cannot read reportset ${candidate.id}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
+        redactForLog(
+          `rpt-studio: cannot read reportset ${candidate.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        )
       );
       entries.push({ ...candidate, isWorkspaceRoot: isRoot });
     }

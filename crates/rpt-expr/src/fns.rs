@@ -1,6 +1,6 @@
 //! Ring-2 native functions of the conversion / pattern / financial /
 //! inspection categories (docs/EXPRESSIONS.md §2.4). Numeric results ride on
-//! `Decimal`; absent values are honest (`UNIT`), never invented.
+//! `Decimal`; absent values are `UNIT`, never invented.
 
 use rhai::Dynamic;
 use rust_decimal::{Decimal, MathematicalOps};
@@ -10,12 +10,17 @@ use crate::dates::dec_pow;
 pub(crate) fn register(engine: &mut rhai::Engine) {
     // ── Type conversion (Crystal "Type Conversion", SSRS Conversion) ──────
     engine.register_fn("c_str", |value: Dynamic| -> String { c_str_text(&value) });
-    engine.register_fn("c_str", |value: Dynamic, _pattern: &str| -> Dynamic {
-        // Patterned CStr is the WP6 format golden: no value is invented.
-        let _ = value;
-        Dynamic::UNIT
+    engine.register_fn("c_str", |value: Dynamic, pattern: &str| -> String {
+        format_dynamic(&value, pattern)
     });
     engine.register_fn("to_text", |value: Dynamic| -> String { c_str_text(&value) });
+    // `format_value(value, pattern)` is the PR4 lowering target of
+    // `ToText`/`CStr` with a pattern: the shared `rpt_core::format` formatter
+    // dispatches the value by its type (date string → date, number → number,
+    // boolean → boolean). An invalid pattern renders the raw value.
+    engine.register_fn("format_value", |value: Dynamic, pattern: &str| -> String {
+        format_dynamic(&value, pattern)
+    });
     engine.register_fn("c_bool", |value: Dynamic| -> bool { truthy_of(&value) });
     engine.register_fn("to_number", parse_number_dynamic);
     engine.register_fn("c_num", parse_number_dynamic);
@@ -200,6 +205,15 @@ fn c_str_text(value: &Dynamic) -> String {
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// `format_value` / patterned `CStr`: the shared formatter over the Dynamic's
+/// JSON projection. An invalid pattern renders the raw value — the importer
+/// never lowers an invalid literal pattern (it stays an `Open` row instead).
+fn format_dynamic(value: &Dynamic, pattern: &str) -> String {
+    let json = crate::dynamic_to_json(value);
+    rpt_core::format::format_value(&json, pattern)
+        .unwrap_or_else(|| rpt_core::format::value_to_string(&json))
 }
 
 fn parse_number_text(text: &str) -> Dynamic {

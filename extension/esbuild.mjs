@@ -17,6 +17,8 @@ const extensionCtx = await esbuild.context({
   external: ["vscode"],
   sourcemap: !production,
   minify: production,
+  // UTF-8 source text (Italian copy) is smaller than ASCII escapes.
+  charset: "utf8",
   logLevel: "info",
 });
 
@@ -32,6 +34,7 @@ const mcpCtx = await esbuild.context({
   outfile: "dist/mcp-server.cjs",
   sourcemap: !production,
   minify: production,
+  charset: "utf8",
   logLevel: "info",
 });
 

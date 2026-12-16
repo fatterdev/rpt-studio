@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import type * as vscode from "vscode";
 import type { ProjectIR } from "../ir";
-import type { ExportedFile, ExportOptions, Exporter } from "./types";
+import type { ExportOptions, ExportResult, Exporter } from "./types";
 
 interface RptExportWasm {
   export_report(irJson: string, exporterId: string, optionsJson: string): string;
@@ -32,14 +32,14 @@ const WASM_EXPORTERS: { id: string; name: string }[] = [
 export function createWasmExporters(extensionUri: vscode.Uri): Exporter[] {
   return WASM_EXPORTERS.map((meta) => ({
     ...meta,
-    export(ir: ProjectIR, options?: ExportOptions): ExportedFile[] {
+    export(ir: ProjectIR, options?: ExportOptions): ExportResult {
       return JSON.parse(
         loadModule(extensionUri).export_report(
           JSON.stringify(ir),
           meta.id,
           JSON.stringify(options ?? {})
         )
-      );
+      ) as ExportResult;
     },
   }));
 }

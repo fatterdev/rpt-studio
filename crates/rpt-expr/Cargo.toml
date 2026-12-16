@@ -8,6 +8,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rpt-core = { path = "../rpt-core" }
 rhai = { workspace = true }
 chrono = { workspace = true }
 rust_decimal = { workspace = true }

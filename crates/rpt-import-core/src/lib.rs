@@ -6,6 +6,14 @@
 //! closed reasons (docs/LOSS-MAP.md). All seven importers are migrated; the
 //! old three-string `Lossiness` bridge is gone.
 //!
+//! D018 / CE4 (docs/IMPORTS.md §Decode diagnostics): decode fallbacks are no
+//! longer coverage states. A malformed source fails the import with a typed
+//! [`ImportError`] (`code` + `sourceRef` + `message`) and produces nothing; an
+//! optional source value that the format documents as defaulted, or a
+//! deterministic resolution (style dedupe), is a typed [`ImportDiagnostic`]
+//! warning carried on [`ImportedProject::diagnostics`]. Neither channel is
+//! part of the `Open`/`OutOfScope` coverage ledger.
+//!
 //! WP18: the seven builders emit `rpt_core::v2::ProjectIr` directly
 //! (`schemaVersion "2"`, registries inlined on the node, `dataSources[]`
 //! declared, images self-contained as `data:` URIs). The v0/v1 model remains
@@ -24,6 +32,7 @@ mod mrt;
 mod pattern;
 mod rdl;
 mod repx;
+mod source;
 mod totals;
 mod util;
 mod v2build;
@@ -51,13 +60,102 @@ pub struct ImportReport {
     pub source: String,
 }
 
+/// A structured import failure (D018 / CE4): the source is malformed or names a
+/// construct the importer cannot lower. `code` is the stable diagnostic id
+/// documented in docs/IMPORTS.md §Decode diagnostics; the host writes nothing
+/// when an import fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportError {
+    /// Stable diagnostic id, e.g. `import.no-body`, `style.parent-unknown`.
+    pub code: String,
+    /// The source anchor the failure points at, e.g. `Report`, `Page.PageWidth`.
+    pub source_ref: String,
+    pub message: String,
+}
+
+impl ImportError {
+    pub fn new(code: &str, source_ref: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            source_ref: source_ref.into(),
+            message: message.into(),
+        }
+    }
+
+    /// The code of a `String` failure raised by the XML/encoding helpers: those
+    /// describe an unreadable source (`import.invalid-source`).
+    pub const INVALID_SOURCE: &'static str = "import.invalid-source";
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}): {}", self.code, self.source_ref, self.message)
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+impl From<String> for ImportError {
+    fn from(message: String) -> Self {
+        Self::new(Self::INVALID_SOURCE, "source", message)
+    }
+}
+
+impl From<&str> for ImportError {
+    fn from(message: &str) -> Self {
+        Self::new(Self::INVALID_SOURCE, "source", message)
+    }
+}
+
+/// Severity of an [`ImportDiagnostic`]. A `Warning` never fails the import; an
+/// `Error` diagnostic is the in-band form the callers may surface, while a
+/// failure that must abort the import is an [`ImportError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+/// A typed import diagnostic (D018 / CE4). It is **not** a coverage state: it
+/// never enters `ir.losses` and never changes the coverage denominator. It
+/// records a deterministic decode decision (an optional source value that the
+/// format documents as defaulted, a style declaration deduped) with a stable
+/// `code`, the source anchor and a human message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDiagnostic {
+    /// Stable diagnostic id, e.g. `decode.page-default`, `style.duplicate`.
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    pub source_ref: String,
+    pub message: String,
+}
+
+impl ImportDiagnostic {
+    pub fn warning(code: &str, source_ref: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            severity: DiagnosticSeverity::Warning,
+            source_ref: source_ref.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// The loss ledger under construction during one import. `catalogId` is a
 /// docs/LOSS-MAP.md row id (repeatable), `sourceRef` the stable source anchor —
 /// same-family collisions get a `#2` suffix via [`rpt_core::OccurrenceNamer`],
 /// so every `occurrenceId` stays unique within the file.
+///
+/// The ledger also carries the import's typed diagnostics ([`ImportDiagnostic`]):
+/// they are collected here during the walk and moved onto
+/// [`ImportedProject::diagnostics`] by `v2build::finish`, never into `ir.losses`.
 #[derive(Debug, Default)]
 pub struct LossLedger {
     entries: Vec<LossEntry>,
+    diagnostics: Vec<ImportDiagnostic>,
     namer: OccurrenceNamer,
 }
 
@@ -105,16 +203,18 @@ impl LossLedger {
         )
     }
 
-    /// A decode-diagnostic occurrence: honest fallback/diagnostic, message
-    /// only, no payload blob. Per LOSS-MAP §2 it stays in the denominator
-    /// whenever a corpus fixture triggers it.
-    pub fn decode(
+    /// A decode-diagnostic warning (D018 / CE4): a deterministic decode
+    /// decision that is not a coverage state. The diagnostic rides
+    /// [`ImportedProject::diagnostics`], never `ir.losses`.
+    pub fn diagnostic(
         &mut self,
-        catalog_id: &str,
+        code: &str,
         source_ref: impl Into<String>,
         message: impl Into<String>,
-    ) -> &mut LossEntry {
-        self.push(catalog_id, LossStatus::Open, source_ref, message)
+    ) -> &mut ImportDiagnostic {
+        self.diagnostics
+            .push(ImportDiagnostic::warning(code, source_ref, message));
+        self.diagnostics.last_mut().expect("just pushed")
     }
 
     fn push(
@@ -146,6 +246,20 @@ impl LossLedger {
         self.entries.push(entry);
     }
 
+    /// Adopt a nested import's typed diagnostics under the same provenance
+    /// prefix (D018 / CE4): the code and severity survive, the `sourceRef`
+    /// names the nested report so the origin is never lost.
+    pub fn adopt_diagnostics(&mut self, nested: &[ImportDiagnostic], source_ref_prefix: &str) {
+        for diagnostic in nested {
+            self.diagnostics.push(ImportDiagnostic {
+                code: diagnostic.code.clone(),
+                severity: diagnostic.severity,
+                source_ref: format!("{source_ref_prefix}{}", diagnostic.source_ref),
+                message: diagnostic.message.clone(),
+            });
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -158,18 +272,33 @@ impl LossLedger {
         &self.entries
     }
 
+    pub fn diagnostics(&self) -> &[ImportDiagnostic] {
+        &self.diagnostics
+    }
+
     pub fn take(&mut self) -> Vec<LossEntry> {
         std::mem::take(&mut self.entries)
     }
+
+    pub fn take_diagnostics(&mut self) -> Vec<ImportDiagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
 }
 
-/// One import: the produced v2 document and the import report. The loss
-/// ledger rides `ir.losses` (D014); no v0/v1 registry is ever produced.
+/// One import: the produced v2 document, the import report and the typed
+/// diagnostics. The loss ledger rides `ir.losses` (D014); decode diagnostics
+/// ride `diagnostics` (D018 / CE4) and are never coverage rows. No v0/v1
+/// registry is ever produced.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedProject {
     pub ir: rpt_core::v2::ProjectIr,
     pub report: ImportReport,
+    /// Typed decode diagnostics (warnings) — deterministic decisions, not
+    /// coverage states. Omitted when empty so existing consumers are
+    /// unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<ImportDiagnostic>,
 }
 
 #[cfg(test)]
@@ -207,17 +336,44 @@ mod tests {
             .clone();
         assert_eq!(oos.status, LossStatus::OutOfScope);
         assert_eq!(oos.message.as_deref(), Some("hostData: kept by host"));
-        let dec = ledger
-            .decode("loss.decode.fallback", "d-1", "fallback used")
-            .clone();
-        assert_eq!(dec.status, LossStatus::Open);
-        assert!(dec.payload.is_none());
+    }
+
+    /// D018 / CE4: a decode decision is a typed diagnostic, never a coverage
+    /// entry — the ledger stays empty.
+    #[test]
+    fn ledger_diagnostics_never_enter_the_coverage_ledger() {
+        let mut ledger = LossLedger::new();
+        ledger.diagnostic(
+            "decode.page-default",
+            "Page",
+            "no <Page> element found; default A4 page used",
+        );
+        assert!(ledger.entries().is_empty(), "{:?}", ledger.entries());
+        assert_eq!(ledger.diagnostics().len(), 1);
+        assert_eq!(
+            ledger.diagnostics()[0].severity,
+            DiagnosticSeverity::Warning
+        );
+        assert_eq!(ledger.diagnostics()[0].code, "decode.page-default");
+    }
+
+    #[test]
+    fn import_error_renders_code_and_source() {
+        let error = ImportError::new("import.no-body", "Report", "no <Body> found");
+        assert_eq!(
+            error.to_string(),
+            "import.no-body (Report): no <Body> found"
+        );
+        let generic: ImportError = "XML parse error: boom".to_string().into();
+        assert_eq!(generic.code, ImportError::INVALID_SOURCE);
+        assert_eq!(generic.message, "XML parse error: boom");
     }
 
     #[test]
     fn ledger_adopt_prefixes_source_ref_and_keeps_catalog() {
         let mut nested = LossLedger::new();
         let nested_entry = nested.open("loss.group.key", "g-1", "dropped").clone();
+        nested.diagnostic("decode.page-default", "Page", "no page; A4 used");
         let mut parent = LossLedger::new();
         parent.adopt(&nested_entry, "subreport 'X': ");
         let adopted = &parent.entries()[0];
@@ -228,6 +384,12 @@ mod tests {
         // Adopting the same nested entry twice suffixes the prefixed ref.
         parent.adopt(&nested_entry, "subreport 'X': ");
         assert_eq!(parent.entries()[1].source_ref, "subreport 'X': g-1#2");
+        // Nested diagnostics keep their code/severity under the prefix.
+        parent.adopt_diagnostics(nested.diagnostics(), "subreport 'X': ");
+        let diagnostic = &parent.diagnostics()[0];
+        assert_eq!(diagnostic.code, "decode.page-default");
+        assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+        assert_eq!(diagnostic.source_ref, "subreport 'X': Page");
     }
 
     #[test]

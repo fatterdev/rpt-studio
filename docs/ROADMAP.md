@@ -2,8 +2,8 @@
 
 ## Phase 0 — Bootstrap (now)
 
-- [x] Repo docs, layout, decisions
-- [x] GitHub remote + first push (user-owned credentials)
+- [x] Repo docs, layout, decisions, handoff
+- [x] Empty private GitHub remote + first push (user-owned credentials)
 - [x] Extension stub (`package.json`, commands shell, F5 tasks)
 - [x] IR v0 JSON sketch (`docs/ir-schema.json` + blank fixture)
 
@@ -36,14 +36,34 @@
 - [x] Runtime v2: pure-WASM PDF writer (`renderToPdf`, byte-direct)
 - [x] Rename workspace project files to `.rpts` (format identity; legacy `report.rptstudio.json` stays readable)
 - [x] Batch workflows: `batchImport` / `batchExport` / `batchConvert` commands (per-project folders under `batchDir`, aggregated batch reports, progress + cancellation; `extension/src/batch.ts`)
-- [x] D014 function coverage: loss ledger + closed catalog (WP0–WP14) — 49/65 in-scope rows closed on the pinned corpus, gate in `crates/rpt-import-core/tests/fidelity.rs`, per-row review in [LOSS-MAP.md](LOSS-MAP.md) §21
+- [x] D014 function coverage: loss ledger + closed catalog (WP0–WP14) — 65/65 in-scope rows closed on the pinned corpus (CE6), gate in `crates/rpt-import-core/tests/fidelity.rs`, per-row review in [LOSS-MAP.md](LOSS-MAP.md) §21
 - [ ] VS Marketplace publish when stable
 
 ## Phase 4 — User-friendliness parity (D017)
 
 - [x] WP24–WP31: user-friendly as the MCP surface is AI-friendly — parity gate,
-      direct-manipulation authoring, trust, clarity, craft. Operational plan: the
-      D017 program (WP24–WP31). WP31 (wave 4 “Craft”) closed the program:
+      direct-manipulation authoring, trust, clarity, craft. Operational plan:
+      `UX-ROADMAP.md` (internal). WP31 (wave 4 “Craft”) closed the program:
       the parity matrix is green, the axe WCAG A/AA gate passes on all webview
       apps, and English + Italian ship for the manifest, notifications and
       webview chrome.
+
+## Phase 5 — Authoring & delivery parity (D020)
+
+Program: `docs/production/D020-AUTHORING-DELIVERY.md` (internal) ·
+decision: [DECISIONS.md](DECISIONS.md) D020. Product patterns re-derived from
+`tofilagman/report-designer` (asset picker, starter wizard, project config,
+offline bundle, build-all, render log, round-trip, PDF outline) — never its
+server/Chrome/BSON architecture.
+
+- [x] WP32 — D020 decision and program skeleton (docs only)
+- [ ] WP33 — image asset pipeline (picker, `assets/`, dedupe, Problems)
+- [ ] WP34 — project config core (`rpt-studio.toml`, nearest-wins, line/column)
+- [ ] WP35 — model-driven starter wizard (Blank / sample / model / template)
+- [ ] WP36 — config surfaces, CodeLens, native diagnostics
+- [x] WP37 — offline runtime bundle + `verifyRuntimeBundle`
+- [x] WP38 — build all reportsets (preflight, static site, partial failure)
+- [x] WP39 — preview render log (stages, timings, diagnostics)
+- [x] WP40 — unknown-property round-trip (preserve or block, never silent)
+- [x] WP41 — PDF outline and metadata
+- [x] WP42 — integration gate and polish

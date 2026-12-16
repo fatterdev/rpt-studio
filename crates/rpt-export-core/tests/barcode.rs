@@ -103,11 +103,34 @@ fn ir_with_barcodes(layout: Layout) -> ProjectIr {
         ir.document.children = Some(vec![
             Node::barcode("codeBar", BarcodeSymbology::Code128).unwrap(),
             Node::barcode("scriptBar", BarcodeSymbology::Ean13).unwrap(),
-            Node::barcode("unboundBar", BarcodeSymbology::Qr).unwrap(),
         ]);
     }
     ir.validate().expect("barcode fixture validates");
     ir
+}
+
+/// D018 / CE5: a barcode without a binding is an unsupported construct — the
+/// export fails with a structured error and emits no files.
+#[test]
+fn unbound_barcode_fails_the_export() {
+    let mut ir = ir_with_barcodes(Layout::Flow);
+    ir.document
+        .children
+        .as_mut()
+        .expect("children")
+        .push(Node::barcode("unboundBar", BarcodeSymbology::Qr).unwrap());
+    ir.validate().expect("fixture validates");
+    let result = export(&ir, "handlebars", &ExportOptions::default()).expect("request is valid");
+    assert!(!result.ok);
+    assert!(result.files.is_empty());
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|d| d.code == "barcode.failed" && d.node_id == "unboundBar"),
+        "{:?}",
+        result.errors
+    );
 }
 
 fn templates(target: &str) -> String {
@@ -142,10 +165,6 @@ fn handlebars_emits_the_triple_brace_engine_call() {
     // Triple braces: the runtime-encoded SVG markup lands unescaped.
     assert!(hbs.contains("{{{rs-barcode \"codeBar\"}}}"), "{hbs}");
     assert!(hbs.contains("{{{rs-barcode \"scriptBar\"}}}"), "{hbs}");
-    assert!(
-        hbs.contains("<!-- rpt-studio: barcode \"unboundBar\" is not bound to a data field -->"),
-        "{hbs}"
-    );
     // The template never encodes: no SVG markup, no module matrix.
     assert!(!hbs.contains("<svg"), "{hbs}");
     assert!(!hbs.contains("<rect"), "{hbs}");
@@ -163,10 +182,6 @@ fn razor_emits_the_raw_dictionary_call_and_the_model_member() {
         "{razor}"
     );
     assert!(
-        razor.contains("@* rpt-studio: barcode \"unboundBar\" is not bound to a data field *@"),
-        "{razor}"
-    );
-    assert!(
         razor.contains("public Dictionary<string, string> Barcodes { get; set; } = new();"),
         "the model carries the Barcodes dictionary, {razor}"
     );
@@ -177,10 +192,6 @@ fn liquid_emits_the_interpolation() {
     let liquid = templates("liquid");
     assert!(liquid.contains("{{ barcodes[\"codeBar\"] }}"), "{liquid}");
     assert!(liquid.contains("{{ barcodes[\"scriptBar\"] }}"), "{liquid}");
-    assert!(
-        liquid.contains("<!-- rpt-studio: barcode \"unboundBar\" is not bound to a data field -->"),
-        "{liquid}"
-    );
     assert!(!liquid.contains("<svg"), "{liquid}");
 }
 
@@ -193,10 +204,6 @@ fn vue_emits_the_v_html_call_and_the_prop() {
     );
     assert!(
         vue.contains("<span v-html=\"barcodes['scriptBar']\"></span>"),
-        "{vue}"
-    );
-    assert!(
-        vue.contains("<!-- rpt-studio: barcode \"unboundBar\" is not bound to a data field -->"),
         "{vue}"
     );
     assert!(
@@ -215,8 +222,7 @@ fn positioned_exports_wrap_the_call_in_the_geometry_box() {
     // The wrapper box carries the frame geometry; the engine call sits
     // inside — the host fills it with the frame-sized SVG.
     assert!(
-        razor.contains("<!-- rpt-studio: barcode \"codeBar\" is not bound to a data field -->")
-            || razor.contains("<div class=\"rs-abs rs-barcode\" data-node-id=\"codeBar\""),
+        razor.contains("<div class=\"rs-abs rs-barcode\" data-node-id=\"codeBar\""),
         "{razor}"
     );
     let line = razor

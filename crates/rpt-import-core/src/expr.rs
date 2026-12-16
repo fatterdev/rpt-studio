@@ -21,7 +21,7 @@ use parser::Mapped;
 /// (never dropped silently), or is identified as ring 3 (`OutOfScope`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LowerError {
-    /// Ring-2 hole / unsupported construct: honest Open with a reason.
+    /// Ring-2 hole / unsupported construct: an `Open` row with a reason.
     Open(String),
     /// Positively identified ring-3 construct: OutOfScope with the closed reason.
     OutOfScope {
@@ -31,7 +31,7 @@ pub(crate) enum LowerError {
 }
 
 impl LowerError {
-    /// The honest ledger message for a lowering failure.
+    /// The ledger message for a lowering failure.
     pub(crate) fn reason_message(&self) -> String {
         match self {
             LowerError::Open(reason) => reason.clone(),
@@ -54,12 +54,6 @@ pub(crate) trait Host {
     /// Register one aggregate found inside the formula: the caller wires it
     /// into `totals[]` and returns the total id the script calls.
     fn register_aggregate(&mut self, kind: TotalKind, field_path: &str, hint: &str) -> String;
-}
-
-/// The lowered script of one formula, with the aggregates it consumed.
-#[derive(Debug, Clone)]
-pub(crate) struct Lowered {
-    pub script: String,
 }
 
 /// Compile gate (import-time mode): the script must compile on the sandboxed

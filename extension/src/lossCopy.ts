@@ -65,11 +65,11 @@ export const LOSS_CATALOG_COPY: Record<string, LossCatalogCopy> = {
   },
   "loss.data.inference": {
     title: "Inferred data shape",
-    explanation: "The reader inferred the collection shape from how fields are used.",
+    explanation: "The repeat binds a declared data source with a model; older files carry this note from an earlier import.",
   },
   "loss.data.relations": {
     title: "Related data tables",
-    explanation: "The original report follows relations between tables; rpt-studio uses flat field paths.",
+    explanation: "The original report follows relations between tables; rpt-studio keeps the full relation path and nests it in the data model.",
   },
   "loss.data.resources": {
     title: "Embedded data resource",
@@ -106,7 +106,7 @@ export const LOSS_CATALOG_COPY: Record<string, LossCatalogCopy> = {
   },
   "loss.format.dup-fields": {
     title: "Duplicate field names",
-    explanation: "Two fields share a name; the first one wins.",
+    explanation: "Two fields share a name; each source keeps its own namespace.",
   },
   "loss.format.field-types": {
     title: "Field value types",
@@ -246,7 +246,7 @@ export const LOSS_CATALOG_COPY: Record<string, LossCatalogCopy> = {
   },
   "loss.param.builtin": {
     title: "Built-in parameter",
-    explanation: "A parameter injected by the original report engine.",
+    explanation: "A parameter injected by the original report engine; it is declared like any other parameter.",
   },
   "loss.param.cascading": {
     title: "Cascading parameter",
@@ -258,7 +258,7 @@ export const LOSS_CATALOG_COPY: Record<string, LossCatalogCopy> = {
   },
   "loss.param.inference": {
     title: "Inferred parameter",
-    explanation: "A parameter inferred from how the report uses it.",
+    explanation: "A parameter declared from how the report uses it.",
   },
   "loss.param.types": {
     title: "Parameter types",
@@ -345,12 +345,12 @@ export const LOSS_CATALOG_COPY_IT: Record<string, LossCatalogCopy> = {
   },
   "loss.data.inference": {
     title: "Struttura dei dati dedotta",
-    explanation: "Il lettore ha dedotto la struttura della raccolta dall'uso dei campi.",
+    explanation: "Il repeat si lega a una sorgente dati dichiarata con il suo modello; i file più vecchi portano questa nota da un import precedente.",
   },
   "loss.data.relations": {
     title: "Tabelle di dati correlate",
     explanation:
-      "Il report originale segue le relazioni tra tabelle; rpt-studio usa percorsi di campo piatti.",
+      "Il report originale segue le relazioni tra tabelle; rpt-studio conserva il percorso completo e lo annida nel modello dati.",
   },
   "loss.data.resources": {
     title: "Risorsa dati incorporata",
@@ -389,7 +389,7 @@ export const LOSS_CATALOG_COPY_IT: Record<string, LossCatalogCopy> = {
   },
   "loss.format.dup-fields": {
     title: "Nomi di campo duplicati",
-    explanation: "Due campi hanno lo stesso nome; prevale il primo.",
+    explanation: "Due campi hanno lo stesso nome; ogni sorgente mantiene il proprio namespace.",
   },
   "loss.format.field-types": {
     title: "Tipi di valore dei campi",
@@ -536,7 +536,7 @@ export const LOSS_CATALOG_COPY_IT: Record<string, LossCatalogCopy> = {
   },
   "loss.param.builtin": {
     title: "Parametro integrato",
-    explanation: "Un parametro inserito dal motore del report originale.",
+    explanation: "Un parametro inserito dal motore del report originale; viene dichiarato come gli altri parametri.",
   },
   "loss.param.cascading": {
     title: "Parametro a cascata",
@@ -548,7 +548,7 @@ export const LOSS_CATALOG_COPY_IT: Record<string, LossCatalogCopy> = {
   },
   "loss.param.inference": {
     title: "Parametro dedotto",
-    explanation: "Un parametro dedotto da come il report lo usa.",
+    explanation: "Un parametro dichiarato da come il report lo usa.",
   },
   "loss.param.types": {
     title: "Tipi di parametro",

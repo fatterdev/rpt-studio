@@ -5,8 +5,8 @@ use crate::document::ExportDocument;
 use crate::model::{build_model_cs, pascal_path};
 use crate::positioned;
 use crate::resolve::{
-    known_condition, node_filter, node_format, node_id, node_style_hints, node_visibility,
-    root_children, ResolvedNode,
+    ResolvedNode, known_condition, node_filter, node_format, node_id, node_style_hints,
+    node_visibility, root_children,
 };
 use crate::{ExportOptions, ExportedFile};
 use rpt_core::ConditionOperator;
@@ -61,6 +61,10 @@ fn positioned_syntax() -> positioned::Syntax {
             })
         },
         field: |path, alias| Some(field_expression(path, alias)),
+        // Inline dynamic run (PR2, docs/FORMAT.md §Runs): the host fills
+        // `Model.Runs` with the engine-resolved values keyed by the composite
+        // key `<textNodeId>#<runIndex>`.
+        run: |key| format!("@Model.Runs[\"{key}\"]"),
         // Engine call (docs/FORMAT.md §Expressions): the host fills
         // `Model.Expressions` with the engine-computed script values keyed by
         // node id (D014 / WP5).
@@ -114,6 +118,10 @@ fn positioned_syntax() -> positioned::Syntax {
                 "}".to_string(),
             )
         },
+        // Conditional styles (PR5): `Model.StyleWhen["id"]` carries the CSS
+        // declarations of the first matching rule (the model declares the
+        // dictionary when the document calls it).
+        style_when: |node_id| format!("@(Model.StyleWhen[\"{node_id}\"])"),
         text: |text| razor_escape_at(&escape_html(text)),
         // D014 / WP10 (docs/FORMAT.md §Checkbox): the `checked` slot is the C#
         // truthiness ternary over the value binding (`is true` on the bound
@@ -140,6 +148,9 @@ fn positioned_syntax() -> positioned::Syntax {
         // with the runtime-aggregated SVG markup keyed by node id — the raw
         // helper outputs it verbatim (the markup must never be escaped).
         chart: |node_id| format!("@Html.Raw(Model.Charts[\"{node_id}\"])"),
+        gauge: |node_id| format!("@Html.Raw(Model.Gauges[\"{node_id}\"])"),
+        sparkline: |node_id| format!("@Html.Raw(Model.Sparklines[\"{node_id}\"])"),
+        map: |node_id| format!("@Html.Raw(Model.Maps[\"{node_id}\"])"),
     }
 }
 
@@ -169,10 +180,10 @@ fn razor_escape_at(text: &str) -> String {
 
 // C# expression without the `@` sigil — conditions compose it into `@if (…)`.
 fn csharp_expression(path: &str, alias_scope: Option<&str>) -> String {
-    if let Some(scope) = alias_scope {
-        if let Some(rest) = path.strip_prefix(&format!("{scope}.")) {
-            return format!("{scope}.{}", pascal_path(rest));
-        }
+    if let Some(scope) = alias_scope
+        && let Some(rest) = path.strip_prefix(&format!("{scope}."))
+    {
+        return format!("{scope}.{}", pascal_path(rest));
     }
     format!("Model.{}", pascal_path(path))
 }
@@ -212,27 +223,19 @@ fn render_node(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
     // Visibility guard (D014 / WP7, docs/FORMAT.md §Visibility): the node
     // renders where the guard script is false — `Model.Visibilities` carries
     // the engine-computed guard by node id, never the source formula. An
-    // unresolved guard (`expr: null`) hides the node behind the honest
-    // comment.
+    // unresolved guard is a strict pre-validation error; nothing is emitted
+    // for the node.
     if let Some(visibility) = node_visibility(node) {
         let pad = "  ".repeat(depth);
         let id = escape_html(node_id(node));
-        match &visibility.expr {
-            Some(_expr) => {
-                ctx.out
-                    .push(format!("{pad}@if (!(Model.Visibilities[\"{id}\"]))"));
-                ctx.out.push(format!("{pad}{{"));
-                render_node_unguarded(node, depth, ctx);
-                ctx.out.push(format!("{pad}}}"));
-                return;
-            }
-            None => {
-                ctx.out.push(format!(
-                    "{pad}@* rpt-studio: visibility \"{id}\" could not be lowered to Rhai; the object stays hidden *@"
-                ));
-                return;
-            }
+        if visibility.expr.is_some() {
+            ctx.out
+                .push(format!("{pad}@if (!(Model.Visibilities[\"{id}\"]))"));
+            ctx.out.push(format!("{pad}{{"));
+            render_node_unguarded(node, depth, ctx);
+            ctx.out.push(format!("{pad}}}"));
         }
+        return;
     }
     render_node_unguarded(node, depth, ctx);
 }
@@ -240,7 +243,12 @@ fn render_node(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
 fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
     let pad = "  ".repeat(depth);
     let id = escape_html(node_id(node));
-    let style = style_attr(node_style_hints(node));
+    let style = if crate::resolve::node_style_when(node).is_empty() {
+        style_attr(node_style_hints(node))
+    } else {
+        let suffix = (positioned_syntax().style_when)(node_id(node));
+        crate::css::style_attr_with_suffix(node_style_hints(node), &suffix)
+    };
     match node {
         ResolvedNode::Section { children, .. } => {
             ctx.out.push(format!(
@@ -253,9 +261,17 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         }
         ResolvedNode::Text { runs, .. } => {
             let body = match runs {
-                // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the shared
-                // generator; `@` in the content stays escaped for Razor.
-                Some(runs) => razor_escape_at(&crate::css::runs_to_html(runs)),
+                // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): literal
+                // content stays `@`-escaped for Razor; inline dynamic runs emit
+                // the target's engine call (`@Model.Runs[...]`) unescaped.
+                Some(runs) => {
+                    let syntax = positioned_syntax();
+                    crate::css::runs_to_html_with_literal(
+                        runs,
+                        &mut |text| razor_escape_at(&escape_html(text)),
+                        &mut |_, index| Some((syntax.run)(&format!("{id}#{index}"))),
+                    )
+                }
                 None => match node {
                     ResolvedNode::Text { text, .. } => razor_escape_at(&escape_html(text)),
                     _ => unreachable!(),
@@ -267,7 +283,7 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         }
         ResolvedNode::Image { asset_id, .. } => {
             // D014 / WP9 (docs/FORMAT.md §Images): the data URI is embedded;
-            // a placement without data emits the honest comment + empty box.
+            // a placement without data emits the comment + empty box.
             let uri = asset_id.as_deref().and_then(|a| ctx.assets.get(a));
             ctx.out.push(format!(
                 "{pad}{}",
@@ -299,8 +315,7 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         ResolvedNode::Field { path, expr, .. } => {
             // Total display node → engine call, never a data expression (WP4).
             if let Some(total_id) = ctx.totals.get(node_id(node)) {
-                ctx.out
-                    .push(format!("{pad}{}", format!("@Model.Totals[\"{total_id}\"]")));
+                ctx.out.push(format!("{pad}@Model.Totals[\"{total_id}\"]"));
                 return;
             }
             if expr.is_some() {
@@ -309,23 +324,18 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                 ctx.out.push(format!("{pad}@Model.Expressions[\"{id}\"]"));
                 return;
             }
-            match path {
-                Some(path) => {
-                    if node_format(node).is_some() {
-                        // WP6 (docs/FORMAT.md §Formatting): the declared format
-                        // becomes the engine call — the host formats the value
-                        // by node id, the view never re-implements the pattern.
-                        ctx.out.push(format!("{pad}@Model.Formats[\"{id}\"]"));
-                    } else {
-                        ctx.out.push(format!(
-                            "{pad}{}",
-                            field_expression(path, ctx.alias_scope.as_deref())
-                        ));
-                    }
+            if let Some(path) = path {
+                if node_format(node).is_some() {
+                    // WP6 (docs/FORMAT.md §Formatting): the declared format
+                    // becomes the engine call — the host formats the value
+                    // by node id, the view never re-implements the pattern.
+                    ctx.out.push(format!("{pad}@Model.Formats[\"{id}\"]"));
+                } else {
+                    ctx.out.push(format!(
+                        "{pad}{}",
+                        field_expression(path, ctx.alias_scope.as_deref())
+                    ));
                 }
-                None => ctx.out.push(format!(
-                    "{pad}@* rpt-studio: field \"{id}\" is not bound to a data field *@"
-                )),
             }
         }
         ResolvedNode::Checkbox { path, expr, .. } => {
@@ -341,12 +351,7 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                     "@({} is true ? \" checked\" : \"\")",
                     csharp_expression(path, ctx.alias_scope.as_deref())
                 ),
-                _ => {
-                    ctx.out.push(format!(
-                        "{pad}@* rpt-studio: checkbox \"{id}\" is not bound to a data field *@"
-                    ));
-                    String::new()
-                }
+                _ => String::new(),
             };
             ctx.out.push(format!(
                 "{pad}{}",
@@ -360,12 +365,8 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
         ResolvedNode::Barcode { path, expr, .. } => {
             // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call resolves
             // the node's value and symbology to the SVG on the host — the
-            // view never encodes. Unbound emits the honest comment.
-            if path.is_none() && expr.is_none() {
-                ctx.out.push(format!(
-                    "{pad}@* rpt-studio: barcode \"{id}\" is not bound to a data field *@"
-                ));
-            } else {
+            // view never encodes.
+            if path.is_some() || expr.is_some() {
                 ctx.out
                     .push(format!("{pad}{}", (positioned_syntax().barcode)(&id)));
             }
@@ -386,6 +387,18 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
             ctx.out
                 .push(format!("{pad}{}", (positioned_syntax().chart)(&id)));
         }
+        ResolvedNode::Gauge { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().gauge)(&id)));
+        }
+        ResolvedNode::Sparkline { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().sparkline)(&id)));
+        }
+        ResolvedNode::Map { .. } => {
+            ctx.out
+                .push(format!("{pad}{}", (positioned_syntax().map)(&id)));
+        }
         ResolvedNode::Repeat {
             collection_path,
             alias,
@@ -393,16 +406,8 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
             ..
         } => {
             if collection_path.is_empty() {
-                ctx.out.push(format!(
-                    "{pad}@* rpt-studio: repeat \"{id}\" has no collectionPath; rendering children once *@"
-                ));
-                ctx.out.push(format!(
-                    "{pad}<div class=\"rs-repeat\" data-node-id=\"{id}\"{style}>"
-                ));
-                for child in children {
-                    render_node(child, depth + 1, ctx);
-                }
-                ctx.out.push(format!("{pad}</div>"));
+                // A repeat without a collectionPath is a strict pre-validation
+                // error; nothing is emitted for it.
                 return;
             }
             let alias = if alias.is_empty() { "item" } else { alias };
@@ -487,30 +492,11 @@ fn render_node_unguarded(node: &ResolvedNode, depth: usize, ctx: &mut EmitCtx) {
                     ctx.out.push(format!("{pad}}}"));
                 }
                 None => {
-                    ctx.out.push(format!(
-                        "{pad}@* rpt-studio: condition \"{id}\" {} rendering children once *@",
-                        unbound_condition_reason(condition.as_ref())
-                    ));
-                    ctx.out.push(format!(
-                        "{pad}<div class=\"rs-conditional\" data-node-id=\"{id}\"{style}>"
-                    ));
-                    for child in children {
-                        render_node(child, depth + 1, ctx);
-                    }
-                    ctx.out.push(format!("{pad}</div>"));
+                    // Unbound/unsupported condition: a strict pre-validation
+                    // error; nothing is emitted for it.
                 }
             }
         }
-    }
-}
-
-fn unbound_condition_reason(condition: Option<&rpt_core::Condition>) -> String {
-    match condition {
-        None => "is unbound (no conditions entry);".to_string(),
-        Some(c) => format!(
-            "uses operator {:?} which is not supported here;",
-            c.operator.as_str()
-        ),
     }
 }
 
@@ -536,10 +522,18 @@ impl crate::tables::CellEmit for RazorCellEmit<'_> {
 
     fn cell_child(&mut self, node: &ResolvedNode, out: &mut Vec<String>) {
         match node {
-            ResolvedNode::Text { text, runs, .. } => out.push(match runs {
-                Some(runs) => razor_escape_at(&crate::css::runs_to_html(runs)),
-                None => razor_escape_at(&escape_html(text)),
-            }),
+            ResolvedNode::Text { text, runs, .. } => {
+                let id = escape_html(node_id(node));
+                let syntax = positioned_syntax();
+                out.push(match runs {
+                    Some(runs) => crate::css::runs_to_html_with_literal(
+                        runs,
+                        &mut |text| razor_escape_at(&escape_html(text)),
+                        &mut |_, index| Some((syntax.run)(&format!("{id}#{index}"))),
+                    ),
+                    None => razor_escape_at(&escape_html(text)),
+                });
+            }
             ResolvedNode::Image { asset_id, .. } => {
                 let uri = asset_id.as_deref().and_then(|a| self.assets.get(a));
                 out.push(crate::tables::image_html(
@@ -563,12 +557,7 @@ impl crate::tables::CellEmit for RazorCellEmit<'_> {
                         "@({} is true ? \" checked\" : \"\")",
                         csharp_expression(path, self.alias_scope.as_deref())
                     ),
-                    _ => {
-                        out.push(format!(
-                            "@* rpt-studio: checkbox \"{id}\" is not bound to a data field *@"
-                        ));
-                        String::new()
-                    }
+                    _ => String::new(),
                 };
                 out.push(crate::checkbox::checkbox_html(node_id(node), "", &slot));
             }
@@ -576,11 +565,7 @@ impl crate::tables::CellEmit for RazorCellEmit<'_> {
                 // D014 / WP10 (docs/FORMAT.md §Barcode): the engine call in
                 // cells too — the host resolves value + symbology to the SVG.
                 let id = escape_html(node_id(node));
-                if path.is_none() && expr.is_none() {
-                    out.push(format!(
-                        "@* rpt-studio: barcode \"{id}\" is not bound to a data field *@"
-                    ));
-                } else {
+                if path.is_some() || expr.is_some() {
                     out.push((positioned_syntax().barcode)(&id));
                 }
             }
@@ -598,6 +583,18 @@ impl crate::tables::CellEmit for RazorCellEmit<'_> {
                 let id = escape_html(node_id(node));
                 out.push((positioned_syntax().chart)(&id));
             }
+            ResolvedNode::Gauge { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().gauge)(&id));
+            }
+            ResolvedNode::Sparkline { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().sparkline)(&id));
+            }
+            ResolvedNode::Map { .. } => {
+                let id = escape_html(node_id(node));
+                out.push((positioned_syntax().map)(&id));
+            }
             ResolvedNode::Field { path, expr, .. } => {
                 if let Some(total_id) = self.totals.get(node_id(node)) {
                     out.push(format!("@Model.Totals[\"{total_id}\"]"));
@@ -612,12 +609,8 @@ impl crate::tables::CellEmit for RazorCellEmit<'_> {
                         escape_html(node_id(node))
                     ));
                 } else {
-                    match path {
-                        Some(path) => out.push(field_expression(path, self.alias_scope.as_deref())),
-                        None => out.push(format!(
-                            "@* rpt-studio: field \"{}\" is not bound to a data field *@",
-                            escape_html(node_id(node))
-                        )),
+                    if let Some(path) = path {
+                        out.push(field_expression(path, self.alias_scope.as_deref()))
                     }
                 }
             }
@@ -679,10 +672,14 @@ fn razor_css(document: &ExportDocument) -> String {
     )
 }
 
-fn render_cshtml(document: &ExportDocument, namespace: &str) -> String {
+fn render_cshtml(
+    document: &ExportDocument,
+    namespace: &str,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> String {
     let positioned_layout = document.layout == rpt_core::Layout::Positioned;
     let body = if positioned_layout {
-        positioned::render_positioned(document, &positioned_syntax())
+        positioned::render_positioned(document, &positioned_syntax(), diagnostics)
     } else {
         let mut out: Vec<String> = Vec::new();
         let totals = &document.totals_by_node;
@@ -739,12 +736,14 @@ const README: &str = concat!(
     "- **Totals** (`totals[]`, docs/FORMAT.md): a total display node compiles to `@Model.Totals[\"id\"]` — an engine call, never an in-template re-implementation. Fill `Model.Totals` with the engine-computed values keyed by total id (the same engine the rpt-studio runtime uses); the generated model carries the `Dictionary<string, decimal> Totals` member when the report declares totals.\n",
     "- **Expressions** (`bindings[].expr`, docs/FORMAT.md §Expressions): a script binding compiles to `@Model.Expressions[\"nodeId\"]` — an engine call, never the source formula. Fill `Model.Expressions` with the engine-computed script values keyed by node id (the runtime's expression engine); the generated model carries the `Dictionary<string, object> Expressions` member when the report declares script bindings.\n",
     "- **Formatted fields** (`fields[].format`, docs/FORMAT.md §Formatting): a bound field with a declared display format compiles to `@Model.Formats[\"nodeId\"]` — an engine call, never an in-template re-implementation. Fill `Model.Formats` with the engine-formatted strings keyed by node id (the runtime's formatter applies the same closed token grammar).\n",
-    "- **Visibility guards** (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `@if (!(Model.Visibilities[\"nodeId\"])) { ... }` — the engine-computed `Visibilities` map keyed by node id (the runtime's expression engine evaluates the guard script; truthy hides the node, so the view renders where it is false). Fill `Model.Visibilities` (`Dictionary<string, bool>`); a guard the import could not lower compiles to the honest comment and the node stays hidden.\n",
-    "- **Barcodes** (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `@Html.Raw(Model.Barcodes[\"nodeId\"])` inside the positioned wrapper box (or as a flow leaf) — an engine call, never an in-template encoder. Fill `Model.Barcodes` (`Dictionary<string, string>`) with the SVG markup the rpt-studio runtime's barcode encoder produces for the node's bound value and symbology (`@rpt-studio/runtime` exposes `barcodeSvg`); a barcode without a binding compiles to the honest comment and renders empty.\n",
+    "- **Rich text runs** (`runs[]`, docs/FORMAT.md §Runs): an inline dynamic run compiles to `@Model.Runs[\"textNodeId#runIndex\"]` (0-based run index inside the text node) — an engine call, never the source formula. Fill `Model.Runs` with the resolved values (the runtime's field/expr rules, the field's declared format included); the generated model declares the dictionary when the report carries dynamic runs.\n",
+    "- **Visibility guards** (`visibilities[]`, docs/FORMAT.md §Visibility): a guarded node compiles to `@if (!(Model.Visibilities[\"nodeId\"])) { ... }` — the engine-computed `Visibilities` map keyed by node id (the runtime's expression engine evaluates the guard script; truthy hides the node, so the view renders where it is false). Fill `Model.Visibilities` (`Dictionary<string, bool>`); a guard the import could not lower compiles to the comment and the node stays hidden.\n",
+    "- **Conditional styles** (`styleWhen[]`, docs/FORMAT.md §Conditional styles, PR5): a node with rules appends `@(Model.StyleWhen[\"nodeId\"])` to its `style` attribute. Fill `Model.StyleWhen` (`Dictionary<string, string>`) with the CSS declarations of the first truthy rule (evaluated with the current row scopes; empty when no rule matches). The rule scripts never appear in the template.\n",
+    "- **Barcodes** (`barcode` nodes, docs/FORMAT.md §Barcode): a bound barcode compiles to `@Html.Raw(Model.Barcodes[\"nodeId\"])` inside the positioned wrapper box (or as a flow leaf) — an engine call, never an in-template encoder. Fill `Model.Barcodes` (`Dictionary<string, string>`) with the SVG markup the rpt-studio runtime's barcode encoder produces for the node's bound value and symbology (`@rpt-studio/runtime` exposes `barcodeSvg`); a barcode without a binding compiles to the comment and renders empty.\n",
     "- **Crosstabs** (`crosstab` nodes, docs/FORMAT.md §Crosstab): a crosstab compiles to `@Html.Raw(Model.Crosstabs[\"nodeId\"])` inside the positioned wrapper box (or as a flow leaf) — an engine call, never an in-template aggregation. Fill `Model.Crosstabs` (`Dictionary<string, string>`) with the table markup the rpt-studio runtime's crosstab walk produces for the node's def against the data (`@rpt-studio/runtime` exposes `crosstabHtmlByNode`); the generated model carries the member only when the report declares crosstab nodes.\n",
     "- **Group bands** (`repeat.groups[]`, docs/FORMAT.md §Groups): a group header/footer band compiles inside the `@foreach`, wrapped in `@if (Model.GroupStarts[\"groupId\"]) { ... }` (header — this row opens the group) or `@if (Model.GroupEnds[\"groupId\"]) { ... }` (footer — this row closes it). Fill `Model.GroupStarts`/`Model.GroupEnds` (`Dictionary<string, bool>`) per row with the engine-computed booleans, applying the same rules as the rpt-studio runtime paginator (rows ordered by the group keys, `sortDir` per key, consecutive-row key change opens/closes the group). Without them the groups never render — fill the maps, never the key expression.\n",
     "- **Row filters** (`repeats[].filter`, docs/FORMAT.md §Filters): a filtered repeat compiles to `@if (Model.Filters[\"repeatId\"]) { ... }` around the row content inside the `@foreach` — an engine call, never the source formula. Fill `Model.Filters` (`Dictionary<string, bool>`) per row with the engine-computed record-selection booleans keyed by repeat id (the runtime's expression engine evaluates the repeat's lowered script for the current row; truthy keeps it); the generated model carries the member only when the report declares filters.\n",
-    "- **Rich runs, images and tables** (WP9, docs/FORMAT.md §Runs/§Images/§Tables): a text node's rich runs emit inline (`<span style=\"…\">` per styled run, `<br>` per `\"\\n\"` break run); an image node embeds the resolved asset inline as a data URI (`<img class=\"rs-image\" data-node-id=\"…\">` — a placement without data emits the honest comment + empty box); a table node emits the shared `<table class=\"rs-table\">` grid (`colgroup` with mm column widths, authored spans/cell styles) whose cell content speaks the same template syntax. No engine call — the span/img/table constructs exist in the target.\n",
+    "- **Rich runs, images and tables** (WP9, docs/FORMAT.md §Runs/§Images/§Tables): a text node's rich runs emit inline (`<span style=\"…\">` per styled run, `<br>` per `\"\\n\"` break run); an image node embeds the resolved asset inline as a data URI (`<img class=\"rs-image\" data-node-id=\"…\">` — a placement without data emits the comment + empty box); a table node emits the shared `<table class=\"rs-table\">` grid (`colgroup` with mm column widths, authored spans/cell styles) whose cell content speaks the same template syntax. No engine call — the span/img/table constructs exist in the target.\n",
     "- **Positioned documents** (`document.layout = \"positioned\"`): every node exports as an absolute millimetre box (`rs-abs`); repeat rows loop via `@foreach` and stack in flow inside the repeat anchor; page headers/footers (`role`) export as static stamps. Pagination is the runtime's job (docs/FORMAT.md): run the rendered view through the runtime or a browser print pipeline for paged output; `pageSetup.columns` is a paginator concern (single-column export).\n",
     "\n",
     "## Escaping notes\n",
@@ -758,7 +757,11 @@ const README: &str = concat!(
     "Configured via the `rpt-studio.razorModelNamespace` setting (default: `RptStudio.Reports`).\n"
 );
 
-pub fn export(document: &ExportDocument, options: &ExportOptions) -> Vec<ExportedFile> {
+pub fn export(
+    document: &ExportDocument,
+    options: &ExportOptions,
+    diagnostics: &mut Vec<rpt_core::Diagnostic>,
+) -> Vec<ExportedFile> {
     let namespace = options
         .razor_namespace
         .as_deref()
@@ -768,7 +771,7 @@ pub fn export(document: &ExportDocument, options: &ExportOptions) -> Vec<Exporte
     vec![
         ExportedFile {
             path: "Report.cshtml".to_string(),
-            content: render_cshtml(document, namespace),
+            content: render_cshtml(document, namespace, diagnostics),
         },
         ExportedFile {
             path: "ReportModel.cs".to_string(),

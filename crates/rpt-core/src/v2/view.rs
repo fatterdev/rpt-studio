@@ -15,11 +15,13 @@
 //!   script (the definition resource has it);
 //! - an image source is `"path"` (+ the relative path) or `"embedded"` — the
 //!   view never carries base64 bytes;
+//! - `dataSources[].model` is a depth-limited shape summary (the full model
+//!   stays in the definition resource);
 //! - the ledger counters come from `losses[]`/`decisions[]`.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::v2::{Node, ProjectIr};
+use crate::v2::{DataModel, ModelNode, Node, ProjectIr};
 use crate::{Expr, NodeKind, PageSize};
 /// The semantic view of `ir` (rpts-v2 §13). `report_id` and `form` come from
 /// the reportset resolver; `depth` is the outline recursion limit.
@@ -33,7 +35,7 @@ pub fn semantic_view(ir: &ProjectIr, report_id: &str, form: &str, depth: u32) ->
         "page": page_value(ir),
         "outline": outline_value(ir, depth),
         "totals": totals_value(ir),
-        "dataSources": data_sources_value(ir),
+        "dataSources": data_sources_value(ir, depth),
         "ledger": ledger_value(ir),
     })
 }
@@ -179,14 +181,23 @@ fn node_summary(node: &Node, depth: u32) -> Value {
         map.insert("condition".to_string(), Value::Object(value));
     }
     if let Some(image) = &node.image {
-        let embedded = image.source.starts_with("data:");
+        let source = image.source.as_deref().unwrap_or("");
+        let embedded = source.starts_with("data:");
         let mut value = Map::new();
         value.insert(
             "source".to_string(),
-            json!(if embedded { "embedded" } else { "path" }),
+            json!(if image.path.is_some() {
+                "data"
+            } else if embedded {
+                "embedded"
+            } else {
+                "path"
+            }),
         );
-        if !embedded {
-            value.insert("path".to_string(), json!(image.source));
+        if let Some(path) = &image.path {
+            value.insert("dataPath".to_string(), json!(path));
+        } else if !embedded {
+            value.insert("path".to_string(), json!(source));
         }
         value.insert("fit".to_string(), json!(image.fit().as_str()));
         map.insert("image".to_string(), Value::Object(value));
@@ -282,7 +293,7 @@ fn totals_value(ir: &ProjectIr) -> Value {
     )
 }
 
-fn data_sources_value(ir: &ProjectIr) -> Value {
+fn data_sources_value(ir: &ProjectIr, depth: u32) -> Value {
     Value::Array(
         ir.data_sources
             .iter()
@@ -296,10 +307,67 @@ fn data_sources_value(ir: &ProjectIr) -> Value {
                 if let Some(query) = &source.query {
                     value.insert("query".to_string(), json!(query));
                 }
+                // The neutral model (D019, §9.1): the declared shape, bounded
+                // by the view depth like the outline. It carries no values and
+                // no connection state.
+                if let Some(model) = &source.model {
+                    value.insert("model".to_string(), model_value(model, depth));
+                }
                 Value::Object(value)
             })
             .collect(),
     )
+}
+
+/// The `dataSources[].model` summary of the view: `version` plus the root
+/// node, depth-limited like the outline (`childrenTruncated`/`itemTruncated`
+/// when the cut hides a level). The full model stays in the definition.
+fn model_value(model: &DataModel, depth: u32) -> Value {
+    json!({
+        "version": model.version,
+        "root": model_node_value(&model.root, depth),
+    })
+}
+
+fn model_node_value(node: &ModelNode, depth: u32) -> Value {
+    let mut value = Map::new();
+    value.insert("name".to_string(), json!(node.name));
+    value.insert("kind".to_string(), json!(node.kind.as_str()));
+    if let Some(label) = &node.label {
+        value.insert("label".to_string(), json!(label));
+    }
+    if let Some(description) = &node.description {
+        value.insert("description".to_string(), json!(description));
+    }
+    if let Some(nullable) = node.nullable {
+        value.insert("nullable".to_string(), json!(nullable));
+    }
+    if let Some(source_path) = &node.source_path {
+        value.insert("sourcePath".to_string(), json!(source_path));
+    }
+    if let Some(children) = &node.children {
+        if depth > 0 {
+            value.insert(
+                "children".to_string(),
+                Value::Array(
+                    children
+                        .iter()
+                        .map(|child| model_node_value(child, depth - 1))
+                        .collect(),
+                ),
+            );
+        } else {
+            value.insert("childrenTruncated".to_string(), json!(true));
+        }
+    }
+    if let Some(item) = &node.item {
+        if depth > 0 {
+            value.insert("item".to_string(), model_node_value(item, depth - 1));
+        } else {
+            value.insert("itemTruncated".to_string(), json!(true));
+        }
+    }
+    Value::Object(value)
 }
 
 fn ledger_value(ir: &ProjectIr) -> Value {
@@ -627,6 +695,50 @@ mod tests {
     }
 
     #[test]
+    fn semantic_view_exposes_the_data_model() {
+        let mut ir = fixture();
+        let model: crate::v2::DataModel = serde_json::from_value(json!({
+            "version": 1,
+            "root": {
+                "name": "crm",
+                "kind": "array",
+                "item": { "name": "row", "kind": "object", "children": [
+                    { "name": "customer", "kind": "object", "children": [
+                        { "name": "name", "kind": "string" }
+                    ]},
+                    { "name": "qty", "kind": "number", "label": "Quantity" }
+                ] }
+            }
+        }))
+        .expect("the model parses");
+        ir.data_sources[0].model = Some(model);
+
+        let view = semantic_view(&ir, "orders", "file", 4);
+        let model = &view["dataSources"][0]["model"];
+        assert_eq!(model["version"], 1);
+        assert_eq!(model["root"]["name"], "crm");
+        assert_eq!(model["root"]["kind"], "array");
+        assert_eq!(
+            model["root"]["item"]["children"][0]["children"][0]["name"],
+            "name"
+        );
+        assert_eq!(model["root"]["item"]["children"][1]["label"], "Quantity");
+
+        // The model obeys the same depth bound as the outline: at depth 0 the
+        // root survives and the array item is marked truncated.
+        let shallow = semantic_view(&ir, "orders", "file", 0);
+        assert_eq!(
+            shallow["dataSources"][0]["model"]["root"]["itemTruncated"],
+            true
+        );
+        assert!(
+            shallow["dataSources"][0]["model"]["root"]
+                .get("item")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn semantic_view_depth_limits_the_outline() {
         let ir = fixture();
         let shallow = semantic_view(&ir, "orders", "file", 0);
@@ -648,9 +760,11 @@ mod tests {
             table["table"]["rows"][0]["cells"][0]["childrenTruncated"],
             true
         );
-        assert!(table["table"]["rows"][0]["cells"][0]
-            .get("children")
-            .is_none());
+        assert!(
+            table["table"]["rows"][0]["cells"][0]
+                .get("children")
+                .is_none()
+        );
 
         let deep = semantic_view(&ir, "orders", "file", 1);
         let lines = deep["outline"]

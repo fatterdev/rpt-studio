@@ -39,10 +39,226 @@ export const HOST_COPY = {
   actionRevert: { en: "Revert", it: "Ripristina" },
   actionKeepMyChanges: { en: "Keep My Changes", it: "Mantieni le mie modifiche" },
   actionShowDetails: { en: "Show details", it: "Mostra dettagli" },
+  actionOpenLosses: { en: "Show Losses", it: "Mostra perdite" },
+  actionCopyDiagnostics: { en: "Copy diagnostics", it: "Copia diagnostica" },
+  actionOpenLogFolder: { en: "Open log folder", it: "Apri cartella dei log" },
   actionDeleteOtherForm: {
     en: "Delete the other form",
     it: "Elimina l'altro formato",
   },
+
+  // ── image assets (D020 / WP33) ───────────────────────────────────────────
+  assetChooseTitle: { en: "Choose an image", it: "Scegli un'immagine" },
+  assetFilterImages: { en: "Images", it: "Immagini" },
+  assetFilterAll: { en: "All files", it: "Tutti i file" },
+  assetNoDesigner: {
+    en: "rpt-studio: open a reportset in the designer first.",
+    it: "rpt-studio: apri prima un reportset nel designer.",
+  },
+  assetSelectImage: {
+    en: "rpt-studio: select an Image block first.",
+    it: "rpt-studio: seleziona prima un blocco Immagine.",
+  },
+  assetAddFailed: {
+    en: "rpt-studio: could not add the image — {message}",
+    it: "rpt-studio: impossibile aggiungere l'immagine — {message}",
+  },
+  assetAdded: {
+    en: "rpt-studio: added {path}.",
+    it: "rpt-studio: aggiunta {path}.",
+  },
+  assetReused: {
+    en: "rpt-studio: this image is already in the reportset as {path}.",
+    it: "rpt-studio: questa immagine è già nel reportset come {path}.",
+  },
+  assetDeletePrompt: {
+    en: "Delete {path} from the reportset?",
+    it: "Eliminare {path} dal reportset?",
+  },
+  assetDeleteReferenced: {
+    en: "{count} block(s) use this image. Delete it anyway? They will show a missing-image problem.",
+    it: "{count} blocco/i usano questa immagine. Eliminarla comunque? Mostreranno un problema di immagine mancante.",
+  },
+  assetDeleted: {
+    en: "rpt-studio: deleted {path}.",
+    it: "rpt-studio: eliminata {path}.",
+  },
+  assetNoSource: {
+    en: "rpt-studio: this Image block has no file yet.",
+    it: "rpt-studio: questo blocco Immagine non ha ancora un file.",
+  },
+  assetRevealSealed: {
+    en: "rpt-studio: the sealed reportset has no files to reveal; unpack it first.",
+    it: "rpt-studio: il reportset sigillato non ha file da mostrare; estrailo prima.",
+  },
+  undoSetImageSource: { en: "Set image", it: "Imposta immagine" },
+  assetPdfUnsafe: {
+    en: "rpt-studio: {format} images render in HTML but not in PDF. Use PNG, JPEG or BMP for PDF output.",
+    it: "rpt-studio: le immagini {format} vengono visualizzate in HTML ma non nel PDF. Usa PNG, JPEG o BMP per il PDF.",
+  },
+
+  // ── project configuration (D020 / WP34) ─────────────────────────────────
+  configOverwritePrompt: {
+    en: "rpt-studio: {path} already exists. Overwrite it?",
+    it: "rpt-studio: {path} esiste già. Sovrascriverlo?",
+  },
+  configCreated: {
+    en: "rpt-studio: wrote {path}.",
+    it: "rpt-studio: scritto {path}.",
+  },
+
+  // ── starter wizard (D020 / WP35) ────────────────────────────────────────
+  starterPick: { en: "Choose how to start", it: "Scegli come iniziare" },
+  starterBlank: { en: "Blank report", it: "Report vuoto" },
+  starterBlankDescription: {
+    en: "A blank A4 page (the current behaviour)",
+    it: "Una pagina A4 vuota (il comportamento attuale)",
+  },
+  starterSample: { en: "From sample JSON", it: "Da un sample JSON" },
+  starterSampleDescription: {
+    en: "Infer the data model from a JSON sample and generate fields, repeats and tables",
+    it: "Deduce il modello dati da un sample JSON e genera campi, ripetizioni e tabelle",
+  },
+  starterModel: { en: "From data model", it: "Da un modello dati" },
+  starterModelDescription: {
+    en: "Import a JSON Schema, XSD/XML, CSV/TSV or dataset descriptor (or reuse the open reportset's model)",
+    it: "Importa un JSON Schema, XSD/XML, CSV/TSV o descrittore dataset (o riusa il modello del reportset aperto)",
+  },
+  starterTemplate: { en: "From starter template", it: "Da un modello di partenza" },
+  starterTemplateDescription: {
+    en: "Invoice, statement or list",
+    it: "Fattura, estratto conto o elenco",
+  },
+  starterPickModel: { en: "Choose the model source", it: "Scegli la sorgente del modello" },
+  starterUseOpenModel: {
+    en: "Use the model from the open reportset ({id})",
+    it: "Usa il modello del reportset aperto ({id})",
+  },
+  starterImportModel: { en: "Import a model file…", it: "Importa un file di modello…" },
+  starterModelFilter: { en: "Data model files", it: "File di modello dati" },
+  starterSampleFilter: { en: "JSON sample", it: "Sample JSON" },
+  starterPickTemplate: { en: "Choose a starter template", it: "Scegli un modello di partenza" },
+  starterNoTemplates: {
+    en: "rpt-studio: no starter templates are installed.",
+    it: "rpt-studio: nessun modello di partenza installato.",
+  },
+  starterImportFailed: {
+    en: "rpt-studio: could not read the data model — {message}",
+    it: "rpt-studio: impossibile leggere il modello dati — {message}",
+  },
+  starterInvalid: {
+    en: "rpt-studio: the generated starter is invalid ({count} error(s)) — {message}",
+    it: "rpt-studio: il modello generato non è valido ({count} errore/i) — {message}",
+  },
+  starterNotes: {
+    en: "rpt-studio: the starter has {count} note(s); see the rpt-studio output channel.",
+    it: "rpt-studio: il modello di partenza ha {count} nota/e; vedi il canale di output rpt-studio.",
+  },
+
+  // ── CodeLens (D020 / WP36) ──────────────────────────────────────────────
+  lensNewReportset: { en: "New reportset here", it: "Nuovo reportset qui" },
+  lensOpenBundle: { en: "Open bundle folder", it: "Apri la cartella del bundle" },
+  lensOpenDesigner: { en: "Open Designer", it: "Apri designer" },
+  lensPreview: { en: "Preview", it: "Anteprima" },
+  lensExport: { en: "Export", it: "Esporta" },
+  lensBundle: { en: "Bundle Runtime", it: "Crea bundle runtime" },
+
+  // ── runtime bundle verification (D020 / WP37) ───────────────────────────
+  actionOpenBundleFolder: { en: "Open bundle folder", it: "Apri la cartella del bundle" },
+  runtimeVerifyMissing: {
+    en: "rpt-studio: no runtime bundle at {path}; run Bundle Runtime first.",
+    it: "rpt-studio: nessun bundle runtime in {path}; esegui prima Crea bundle runtime.",
+  },
+  runtimeVerifyOk: {
+    en: "rpt-studio: runtime bundle OK — {pages} page(s), {bytes} PDF bytes, {warnings} warning(s).",
+    it: "rpt-studio: bundle runtime OK — {pages} pagina/e, {bytes} byte PDF, {warnings} avviso/i.",
+  },
+  runtimeVerifyFailed: {
+    en: "rpt-studio: runtime verification failed ({count} error(s)) — {message}",
+    it: "rpt-studio: verifica del bundle non riuscita ({count} errore/i) — {message}",
+  },
+  runtimeVerifyWarnings: {
+    en: "rpt-studio: the runtime bundle rendered with {count} warning(s); see the rpt-studio output channel.",
+    it: "rpt-studio: il bundle runtime ha generato {count} avviso/i; vedi il canale di output rpt-studio.",
+  },
+  runtimeVerifyRemote: {
+    en: "rpt-studio: index.html still loads a remote script; the default bundle is offline.",
+    it: "rpt-studio: index.html carica ancora uno script remoto; il bundle predefinito è offline.",
+  },
+  runtimeVerifySealedMismatch: {
+    en: "rpt-studio: template.rptz does not carry the same manifest as template.rpts.",
+    it: "rpt-studio: template.rptz non contiene lo stesso manifest di template.rpts.",
+  },
+  runtimeVerifySealedFailed: {
+    en: "rpt-studio: template.rptz does not render ({count} error(s)): {message}",
+    it: "rpt-studio: template.rptz non si renderizza ({count} errore/i): {message}",
+  },
+
+  // ── build all (D020 / WP38) ─────────────────────────────────────────────
+  buildAllDirtyTitle: { en: "Unsaved changes", it: "Modifiche non salvate" },
+  buildAllDirtyPrompt: {
+    en: "Some editors under the build root have unsaved changes ({count}). Save all and build?",
+    it: "Alcuni editor nella radice di build hanno modifiche non salvate ({count}). Salvare tutto e compilare?",
+  },
+  actionSaveAndBuild: { en: "Save and Build", it: "Salva e compila" },
+  actionCancel: { en: "Cancel", it: "Annulla" },
+  buildAllSaveFailed: {
+    en: "rpt-studio: could not save {paths}; build cancelled.",
+    it: "rpt-studio: impossibile salvare {paths}; compilazione annullata.",
+  },
+  buildAllPickTarget: {
+    en: "Build target — {count} reportsets found",
+    it: "Target di compilazione — {count} reportset trovati",
+  },
+  buildAllHtml: { en: "HTML", it: "HTML" },
+  buildAllHtmlDescription: {
+    en: "Static HTML site with the runtime bundle",
+    it: "Sito HTML statico con il bundle runtime",
+  },
+  buildAllHtmlPdf: { en: "HTML + PDF", it: "HTML + PDF" },
+  buildAllPdfDescription: {
+    en: "Also write each report's byte-direct PDF",
+    it: "Scrive anche il PDF byte-direct di ogni report",
+  },
+  buildAllProgress: { en: "Building reportsets", it: "Compilazione dei reportset" },
+  buildAllNothing: {
+    en: "rpt-studio: no reportsets found under the build root.",
+    it: "rpt-studio: nessun reportset trovato nella radice di build.",
+  },
+  buildAllAmbiguous: {
+    en: "the same id exists in two forms; resolve the ambiguity first",
+    it: "lo stesso id esiste in due formati; risolvi prima l'ambiguità",
+  },
+  buildAllCollision: {
+    en: "rpt-studio: two reportsets produce the same output folder: {ids}. Rename one meta.name.",
+    it: "rpt-studio: due reportset producono la stessa cartella di output: {ids}. Rinomina un meta.name.",
+  },
+  buildAllInvalidIr: {
+    en: "invalid IR: {message}",
+    it: "IR non valido: {message}",
+  },
+  buildAllMissingAssets: {
+    en: "missing assets: {paths}",
+    it: "asset mancanti: {paths}",
+  },
+  buildAllPdfFailed: {
+    en: "HTML built; PDF failed: {message}",
+    it: "HTML compilato; PDF non riuscito: {message}",
+  },
+  buildAllDone: {
+    en: "rpt-studio: build-all — {built} built, {failed} failed, {skipped} skipped.",
+    it: "rpt-studio: build-all — {built} compilati, {failed} falliti, {skipped} saltati.",
+  },
+  buildAllCancelled: {
+    en: "rpt-studio: build cancelled — {built} built, {remaining} not built.",
+    it: "rpt-studio: compilazione annullata — {built} compilati, {remaining} non compilati.",
+  },
+  buildAllFailed: {
+    en: "rpt-studio: build-all failed — {message}",
+    it: "rpt-studio: build-all non riuscito — {message}",
+  },
+  actionOpenSiteFolder: { en: "Open site folder", it: "Apri la cartella del sito" },
+  actionShowLog: { en: "Show log", it: "Mostra log" },
 
   // ── export ───────────────────────────────────────────────────────────────
   exportChooseTarget: {
@@ -200,6 +416,10 @@ export const HOST_COPY = {
   designerOpenToBindField: {
     en: "rpt-studio: open the designer to bind a field.",
     it: "rpt-studio: apri il designer per associare un campo.",
+  },
+  designerOpenToInsertModel: {
+    en: "rpt-studio: open the designer to insert data model content.",
+    it: "rpt-studio: apri il designer per inserire contenuto dal modello dati.",
   },
   designerOpenToSwitchView: {
     en: "rpt-studio: open the designer to switch design/data view.",
@@ -497,6 +717,32 @@ export const HOST_COPY = {
     it: "rpt-studio: opzioni di precisione dell'area di lavoro",
   },
 
+  // ── diagnostics (PR10 support surface) ───────────────────────────────────
+  diagnosticsCopied: {
+    en: "rpt-studio: diagnostics copied to the clipboard. It contains versions, paths and counts only — no report contents, sample data or secrets.",
+    it: "rpt-studio: diagnostica copiata negli appunti. Contiene solo versioni, percorsi e conteggi — nessun contenuto del report, dato di esempio o segreto.",
+  },
+  actionOpenDiagnosticsFolder: {
+    en: "Open bundle folder",
+    it: "Apri cartella del bundle",
+  },
+  diagnosticsBundleWritten: {
+    en: "rpt-studio: diagnostics bundle written to {path}. Review every file before sharing — it contains no report contents, sample data or secrets, and nothing was sent.",
+    it: "rpt-studio: bundle di diagnostica scritto in {path}. Controlla ogni file prima di condividerlo — non contiene il report, dati di esempio o segreti, e nulla è stato inviato.",
+  },
+  diagnosticsBundleFailed: {
+    en: "rpt-studio: cannot write the diagnostics bundle — {message}",
+    it: "rpt-studio: impossibile scrivere il bundle di diagnostica — {message}",
+  },
+
+  // ── opt-in crash file (PR12) ─────────────────────────────────────────────
+  actionOpenCrashFile: { en: "Open crash file", it: "Apri file di crash" },
+  actionRunDiagnostics: { en: "Run Diagnostics", it: "Esegui diagnostica" },
+  crashFileWritten: {
+    en: "rpt-studio: a local crash file was written ({file}). Nothing was sent; review it before attaching it to an issue.",
+    it: "rpt-studio: è stato scritto un file di crash locale ({file}). Nulla è stato inviato; controllalo prima di allegarlo a una segnalazione.",
+  },
+
   // ── MCP info ─────────────────────────────────────────────────────────────
   mcpInfo: {
     en: 'rpt-studio MCP server (stdio, JSON-RPC 2.0)\n\nServer: {server}\nLaunch: {launch}\nWorkspace root: {workspace}\n\nVS Code registers the server through the "rpt-studio.mcp" provider;\nmanual clients use the launch command above. See docs/MCP.md.',
@@ -529,6 +775,11 @@ export const HOST_COPY = {
     en: "rpt-studio: report not saved — {count} validation error(s).",
     it: "rpt-studio: report non salvato — {count} errore/i di validazione.",
   },
+  editorUnknownProperties: {
+    en: "rpt-studio: this file has {count} unknown propert(ies) written by a newer version. Saving rewrites the document and drops them. Save anyway?",
+    it: "rpt-studio: questo file ha {count} proprietà sconosciute scritte da una versione più recente. Il salvataggio riscrive il documento e le elimina. Salvare comunque?",
+  },
+  actionSaveAnyway: { en: "Save anyway", it: "Salva comunque" },
   editorValidationThrown: {
     en: "report not saved: validation failed",
     it: "report non salvato: validazione non riuscita",
@@ -548,11 +799,157 @@ export const HOST_COPY = {
     it: "rpt-studio: nessun report trovato. Pubblica prima dal designer — anteprima di un progetto vuoto.",
   },
   previewTitle: { en: "rpt-studio Preview", it: "Anteprima rpt-studio" },
+  previewLogCopied: {
+    en: "rpt-studio: render diagnostics copied.",
+    it: "rpt-studio: diagnostica del render copiata.",
+  },
   previewTitleWithName: {
     en: "rpt-studio Preview — {name}",
     it: "Anteprima rpt-studio — {name}",
   },
   previewSavePdf: { en: "Save PDF", it: "Salva PDF" },
+
+  // ── data model (D019 / DM3) ──────────────────────────────────────────────
+  insertCollectionsSeparator: {
+    en: "Collections",
+    it: "Elenchi",
+  },
+  undoInsertModel: { en: "Insert data model field", it: "Inserisci campo del modello dati" },
+  undoSetDataSource: { en: "Update data source", it: "Aggiorna origine dati" },
+  designerModelSampleFailed: {
+    en: "model sample generation failed: {message}",
+    it: "generazione dei dati di esempio dal modello non riuscita: {message}",
+  },
+  modelInsertRefused: {
+    en: "rpt-studio: {message}",
+    it: "rpt-studio: {message}",
+  },
+  modelBindOutOfScope: {
+    en: "The field is not in the selected block's scope. Select a Repeat over its collection first.",
+    it: "Il campo non è nello scope del blocco selezionato. Seleziona prima una ripetizione sulla sua raccolta.",
+  },
+  modelImportNoDesigner: {
+    en: "Open the designer to import a data model.",
+    it: "Apri il designer per importare un modello dati.",
+  },
+  actionGenerateSample: {
+    en: "Generate sample",
+    it: "Genera esempio",
+  },
+  modelImportFilter: { en: "Data model", it: "Modello dati" },
+  modelInsertPickField: {
+    en: "Choose a model field",
+    it: "Scegli un campo del modello",
+  },
+  modelInsertPickCollection: {
+    en: "Choose a model collection",
+    it: "Scegli un elenco del modello",
+  },
+  modelNoPaths: {
+    en: "rpt-studio: the data model has no {kind} to insert.",
+    it: "rpt-studio: il modello dati non ha {kind} da inserire.",
+  },
+  modelImportUnsupported: {
+    en: "rpt-studio: unsupported data model file {name}. Use JSON Schema, JSON, XSD, XML, CSV or TSV.",
+    it: "rpt-studio: file del modello dati non supportato {name}. Usa JSON Schema, JSON, XSD, XML, CSV o TSV.",
+  },
+  modelImportSourcePlaceholder: {
+    en: "Choose the data source that receives the model",
+    it: "Scegli l'origine dati che riceve il modello",
+  },
+  modelImportNewSource: {
+    en: "New data source…",
+    it: "Nuova origine dati…",
+  },
+  modelImportSourcePrompt: {
+    en: "Data source id",
+    it: "Id dell'origine dati",
+  },
+  modelImportSourceInvalid: {
+    en: "Use letters, digits, underscores or dashes.",
+    it: "Usa lettere, cifre, underscore o trattini.",
+  },
+  modelImportSourceExists: {
+    en: "A data source with this id already exists.",
+    it: "Esiste già un'origine dati con questo id.",
+  },
+  modelImportDone: {
+    en: "rpt-studio: data model imported into source {source}.",
+    it: "rpt-studio: modello dati importato nell'origine {source}.",
+  },
+  modelImportDoneWithProblems: {
+    en: "rpt-studio: the data model was applied with {count} validation problem(s). See Problems.",
+    it: "rpt-studio: il modello dati è stato applicato con {count} problema/i di convalida. Vedi Problemi.",
+  },
+  modelImportFailed: {
+    en: "rpt-studio: data model import failed — {message}",
+    it: "rpt-studio: importazione del modello dati non riuscita — {message}",
+  },
+  modelSampleNoModel: {
+    en: "rpt-studio: this reportset has no data model to generate a sample from.",
+    it: "rpt-studio: questo reportset non ha un modello dati da cui generare un esempio.",
+  },
+  modelSampleNoDesigner: {
+    en: "Open the designer to generate the model sample.",
+    it: "Apri il designer per generare i dati di esempio dal modello.",
+  },
+  modelSampleDone: {
+    en: "rpt-studio: sample-data.json generated from the data model.",
+    it: "rpt-studio: sample-data.json generato dal modello dati.",
+  },
+  modelSampleOverwritePrompt: {
+    en: "sample-data.json already exists. Replace it with the model-generated sample?",
+    it: "sample-data.json esiste già. Sostituirlo con l'esempio generato dal modello?",
+  },
+  modelSampleSealed: {
+    en: "The data model lives inside the packed reportset. Unpack it to generate the sample.",
+    it: "Il modello dati è dentro il reportset compattato. Estrailo per generare l'esempio.",
+  },
+  modelSampleFailed: {
+    en: "rpt-studio: could not generate the model sample — {message}",
+    it: "rpt-studio: impossibile generare l'esempio dal modello — {message}",
+  },
+  validateBindingsNoDocument: {
+    en: "rpt-studio: open a reportset to validate its bindings.",
+    it: "rpt-studio: apri un reportset per convalidarne le associazioni.",
+  },
+  validateBindingsClean: {
+    en: "rpt-studio: no validation problems.",
+    it: "rpt-studio: nessun problema di convalida.",
+  },
+  validateBindingsSummary: {
+    en: "rpt-studio: {errors} error(s) and {warnings} warning(s).",
+    it: "rpt-studio: {errors} errore/i e {warnings} avviso/i.",
+  },
+  actionShowProblems: { en: "Show Problems", it: "Mostra problemi" },
+  dataModelNoModel: {
+    en: "rpt-studio: this reportset has no data model yet. Import one first.",
+    it: "rpt-studio: questo reportset non ha ancora un modello dati. Importane uno prima.",
+  },
+  dataModelNoDocument: {
+    en: "Open the designer to edit the data model.",
+    it: "Apri il designer per modificare il modello dati.",
+  },
+  dataModelEditDone: {
+    en: "data-model.json holds the current model. Saving it re-applies the model.",
+    it: "data-model.json contiene il modello corrente. Salvandolo il modello viene riapplicato.",
+  },
+  dataModelEditInvalid: {
+    en: "rpt-studio: data-model.json is not a valid model file — {message}. The previous model is kept.",
+    it: "rpt-studio: data-model.json non è un file di modello valido — {message}. Il modello precedente viene mantenuto.",
+  },
+  dataModelEditApplied: {
+    en: "rpt-studio: the data model was re-applied from data-model.json. Save the report to keep it.",
+    it: "rpt-studio: il modello dati è stato riapplicato da data-model.json. Salva il report per conservarlo.",
+  },
+  dataModelEditAppliedWithProblems: {
+    en: "rpt-studio: the data model was re-applied with {count} validation problem(s). See Problems.",
+    it: "rpt-studio: il modello dati è stato riapplicato con {count} problema/i di convalida. Vedi Problemi.",
+  },
+  dataModelEditFailed: {
+    en: "rpt-studio: could not apply data-model.json — {message}",
+    it: "rpt-studio: impossibile applicare data-model.json — {message}",
+  },
 } satisfies Catalog;
 
 let locale: Locale = "en";

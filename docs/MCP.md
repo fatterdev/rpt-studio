@@ -29,8 +29,9 @@ The server is built by `extension/npm run compile` into
 `extension/dist/ir-schema-v2.json` (served at `reports://schema/v2`). The
 vendored node wasm (`extension/vendor/rpt-runtime`, built with the `host`
 feature) provides migration, validation, writing, the semantic view, grid
-recompute, pack/unpack and rendering. No format logic is reimplemented in
-TypeScript.
+recompute, pack/unpack and rendering; `extension/vendor/rpt-import` provides the
+model parsers (`import_data_model` / `model_sample_data`, D019). No format logic
+is reimplemented in TypeScript.
 
 ### VS Code integration
 
@@ -48,7 +49,7 @@ launch command and the workspace root for manual clients.
 | `initialize` | Returns `{ protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "rpt-studio", version } }`. A client version in `2024-11-05`, `2025-03-26`, `2025-06-18` is echoed; anything else gets `2025-06-18` |
 | `notifications/initialized` | No response |
 | `ping` | `{}` |
-| `tools/list` | The six tools with JSON Schema input schemas |
+| `tools/list` | The seven tools with JSON Schema input schemas |
 | `tools/call` | `{ name, arguments }` → `{ content: [{ type: "text", text: <JSON> }] }`; failures set `isError: true` and carry the structured findings |
 | `resources/list` | The schema + `definition` / `semantic-view` / `artifact` for every reportset |
 | `resources/templates/list` | The node-level template `reports://{id}/nodes/{nodeId}` |
@@ -62,7 +63,7 @@ ambiguity, validation error) is **not** a transport error: it is a successful
 `tools/call` response with `isError: true` and a findings payload. A resource
 failure (dangling node id, ambiguous id) is a JSON-RPC error.
 
-## 2. The six tools
+## 2. The seven tools
 
 All tools operate on the workspace and are **form-transparent**: the caller
 addresses a reportset by `id` and never branches on file/container/sealed.
@@ -137,15 +138,56 @@ Result: `{ id, form, path, changed: { ops, patched, gridFrames }, semanticView }
     { "path": "order.customer", "type": "string", "label": "Customer", "sourceId": "crm" },
     { "path": "order.total", "type": "number",
       "format": { "kind": "number", "pattern": "#,##0.00" } }
-  ]
+  ],
+  "model": {                            // optional, D019 §9.1
+    "version": 1,
+    "root": {
+      "name": "order", "kind": "object",
+      "children": [
+        { "name": "customer", "kind": "string" },
+        { "name": "total", "kind": "number" }
+      ]
+    }
+  }
 }
 ```
 
 Upserts `dataSources[]` by id and `fields[]` by path, preserving untouched
 members; then validates and writes the canonical form. `dataSources[]` is
 **declarative and inert** (rpts-v2 §9): the server never opens a connection,
-never runs a query, never resolves a host. Result:
-`{ id, dataSources, fields, semanticView }`.
+never runs a query, never resolves a host. `model` is optional: absent keeps
+the current model, `null` clears it, an object replaces it (the Rust core
+validates the tree; an invalid model is a structured failure and nothing is
+written). Result: `{ id, dataSources, fields, semanticView }`.
+
+### `import_data_model`
+
+```jsonc
+{
+  "id": "orders",
+  "sourceId": "ordersCsv",
+  "format": "csv",                      // json-schema | json-sample | xsd | xml | csv | tsv | dataset
+  "content": "name,qty\nA,1\nB,2\n",    // UTF-8 text …
+  // "contentBase64": "bmFtZSxxdHkK",   // … or base64 bytes (exactly one)
+  "kind": "csv",                        // optional source-kind override
+  "description": "Orders export",
+  "declareFields": true                 // default: project the model leaves into fields[]
+}
+```
+
+Parses the input through `rpt-model-core` (`import_data_model` on the import
+wasm) and upserts `dataSources[].model`; the source kind defaults from the
+format (`json`, `xsd`, `xml`, `csv` or `dataset`). With `declareFields` (the
+default) the model leaves are added to `fields[]` when the path is missing —
+existing fields are never overwritten. A root array binds
+`{defaultAlias(root)}.{leaf}` (the same alias the designer gives a repeat over
+that collection; the source-id alias is the fallback when the path is already
+taken) with `modelPath` `{root}.{leaf}`; an object root binds its absolute
+path; nested arrays stay repeat scopes (no leaf fields). The tool validates and
+writes the canonical form and returns
+`{ id, dataSources, fields, declaredFields, sample, semanticView }`, where
+`sample` is the deterministic model sample (`model_sample_data`, D019 §2.4).
+Parser failures are structured (`model.parse`, message `code at path: …`).
 
 ### `validate_report`
 
@@ -170,8 +212,7 @@ warnings, never silent.
 Loads the document and its assets (sealed assets come from the container),
 defaults `data` to the deterministic `sample_data` and calls `render_to_html`
 on the node wasm. Result: `{ id, html, warnings }`. Warnings are the runtime's
-honest degradations (`unboundField`, `missingAsset`, `filterFailed`, …) —
-never silent.
+diagnostics (`unboundField`, `missingAsset`, `filterFailed`, …) — never silent.
 
 ### `package_report`
 
@@ -250,7 +291,15 @@ The semantic view is the AI-facing **projection** of the v2 document (rpts-v2
     }
   ],
   "totals": [{ "id": "totalQty", "kind": "sum", "fieldPath": "line.qty", "scope": "report" }],
-  "dataSources": [{ "id": "crm", "kind": "sql", "description": "…", "query": "…" }],
+  "dataSources": [{
+    "id": "crm", "kind": "sql", "description": "…", "query": "…",
+    "model": {                          // depth-limited summary, never stored
+      "version": 1,
+      "root": { "name": "crm", "kind": "array",
+                "item": { "name": "row", "kind": "object",
+                          "children": [ … ], "childrenTruncated": true } }
+    }
+  }],
   "ledger": { "losses": 0, "open": 0, "outOfScope": 0, "decisions": 0 }
 }
 ```
@@ -269,6 +318,8 @@ Rules:
   view **never carries base64 bytes**.
 - `data` carries the `fieldPath` or the expression (`lang`/`source`); the
   expression is part of the AI-facing view by design.
+- `dataSources[].model` is the depth-limited model summary (the definition
+  resource carries the full tree); it never carries values or connection state.
 - The ledger counters come from `losses[]`/`decisions[]`. Imported data-source
   queries are redacted at import (the WP11 rule); the view is a projection of
   the stored document, so it never invents or re-serializes a secret.
@@ -295,16 +346,22 @@ is written as the file form on save.
   under `export/mcp/`; they never create a second canonical form beside the
   reportset.
 
-## 6. Honest boundaries
+## 6. Hard boundaries
 
+- **No `Open` state (D018).** A construct the tool cannot execute is a
+  structured error (`validate_report` / `render_preview`), never a placeholder;
+  the ledger is an import audit. The four `OutOfScope` boundaries are closed
+  (`hostData`, `fontLicense`, `foreignRuntime`, `nativeLibrary`).
 - **No execution.** `dataSources[]` is documentation; the server never runs a
-  query, opens a connection or resolves a host. Expression scripts are
-  sandboxed by the IR engine (D014) and only executed during rendering.
+  query, opens a connection or resolves a host. The neutral `model` is shape
+  only (D019): parsing it through `rpt-model-core` opens nothing and executes
+  nothing. Expression scripts are sandboxed by the IR engine (D014) and only
+  executed during rendering.
 - **No duplicated semantics.** Migration, validation, writing, the semantic
-  view, grid recompute, pack/unpack and rendering all go through the Rust
-  core / wasm facades. The server only orchestrates the filesystem and JSON;
-  the TypeScript canvas ops and merge patch are the editing surface, not a
-  second renderer.
+  view, grid recompute, pack/unpack, model parsing (`rpt-model-core`) and
+  rendering all go through the Rust core / wasm facades. The server only
+  orchestrates the filesystem and JSON; the TypeScript canvas ops and merge
+  patch are the editing surface, not a second renderer.
 - **The semantic view is never stored.** It is computed live for every tool
   result and resource read.
 - **The loss ledger is never packed.** `loss-ledger.md` is a generated
@@ -319,7 +376,7 @@ is written as the file form on save.
 ## 7. Manual smoke
 
 The stdio test (`extension/scripts/test-mcp.cjs`, part of `npm test`) spawns
-the bundled server and covers the protocol, the six tools, the resources, the
+the bundled server and covers the protocol, the seven tools, the resources, the
 three forms, ambiguity and the one-canonical-form/ledger rules. A manual
 client can speak the same protocol:
 
@@ -327,6 +384,7 @@ client can speak the same protocol:
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_report","arguments":{"id":"orders"}}}
-{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"reports://orders/semantic-view"}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"import_data_model","arguments":{"id":"orders","sourceId":"ordersCsv","format":"csv","content":"name,qty\nA,1\n"}}}
+{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"reports://orders/semantic-view"}}
 {"jsonrpc":"2.0","method":"exit"}
 ```

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "name": "data",
+  "label": "Orders",
+  "tables": [
+    {
+      "name": "orders",
+      "label": "Orders",
+      "columns": [
+        { "name": "id", "type": "number" },
+        { "name": "created", "type": "date", "nullable": true },
+        { "name": "customer", "type": "string" },
+        { "name": "paid", "type": "boolean", "nullable": true }
+      ]
+    },
+    {
+      "name": "lines",
+      "label": "Lines",
+      "columns": [
+        { "name": "orderId", "type": "number" },
+        { "name": "sku", "type": "string" },
+        { "name": "qty", "type": "number" }
+      ]
+    }
+  ]
+}

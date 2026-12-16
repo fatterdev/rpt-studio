@@ -90,7 +90,7 @@ body {
 
 .rs-props-field input:focus-visible,
 .rs-props-field select:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
   outline-offset: -1px;
 }
 
@@ -133,3 +133,152 @@ body {
   color: var(--vscode-descriptionForeground);
   font-style: italic;
 }
+/* DM3 rich path picker: a combobox with the scoped model suggestions. The
+   list floats over the panel; the input keeps the free-form path behaviour. */
+.rs-combo {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.rs-combo-list {
+  position: absolute;
+  z-index: 20;
+  top: 100%;
+  left: 0;
+  right: 0;
+  max-height: 220px;
+  overflow: auto;
+  margin: 2px 0 0;
+  padding: 2px;
+  list-style: none;
+  background: var(--vscode-editorWidget-background, #252526);
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.45));
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+
+.rs-combo-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.rs-combo-option--active,
+.rs-combo-option:hover {
+  background: var(--vscode-list-activeSelectionBackground, #094771);
+  color: var(--vscode-list-activeSelectionForeground, #ffffff);
+}
+
+.rs-combo-path {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--rs-text-sm);
+}
+
+.rs-combo-meta {
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  font-size: var(--rs-text-xs);
+}
+
+.rs-combo-option--active .rs-combo-meta,
+.rs-combo-option:hover .rs-combo-meta {
+  color: inherit;
+  opacity: 0.85;
+}
+
+@media (forced-colors: active) {
+  .rs-combo-list {
+    border: 1px solid CanvasText;
+  }
+
+  .rs-combo-option--active,
+  .rs-combo-option:hover {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+
+/* D020 / WP33: image asset picker. The input keeps the free-form path; the
+   buttons route to the host commands and the current asset shows its preview. */
+.rs-asset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rs-asset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rs-asset-actions button {
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-button-border, var(--vscode-input-border, transparent));
+  border-radius: 2px;
+  padding: 2px 8px;
+  font-family: inherit;
+  font-size: var(--rs-text-sm);
+  cursor: pointer;
+}
+
+.rs-asset-actions button:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+
+.rs-asset-actions button:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+.rs-asset-current {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--rs-text-sm);
+  color: var(--vscode-descriptionForeground);
+}
+
+.rs-asset-current img {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  border: 1px solid var(--vscode-panel-border, var(--vscode-input-border, transparent));
+  background: var(--vscode-editor-background);
+}
+
+.rs-asset-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px dashed var(--vscode-descriptionForeground);
+  font-size: 1rem;
+}
+
+.rs-asset-name {
+  font-family: var(--vscode-editor-font-family, monospace);
+  color: var(--vscode-foreground);
+  word-break: break-all;
+}
+
+.rs-asset-warn,
+.rs-asset-missing {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground));
+}
+
+@media (forced-colors: active) {
+  .rs-asset-actions button,
+  .rs-asset-current img,
+  .rs-asset-icon {
+    border: 1px solid ButtonText;
+  }
+}
+

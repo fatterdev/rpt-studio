@@ -9,8 +9,7 @@
 use std::collections::BTreeMap;
 
 use rpt_runtime_core::{
-    RuntimeTemplate, WarningCode, render_template_to_html, render_template_to_pdf,
-    supported_format_versions,
+    RuntimeTemplate, render_template_to_html, render_template_to_pdf, supported_format_versions,
 };
 use serde_json::{Value, json};
 
@@ -99,9 +98,7 @@ fn flow_v2() -> Value {
                         { "id": "positive", "kind": "text", "text": "positive" }
                     ] },
                     { "id": "hidden", "kind": "text", "text": "hidden when qty > 1",
-                      "hideWhen": { "lang": "rhai", "source": "field(\"item.qty\") > 1" } },
-                    { "id": "unresolved", "kind": "text", "text": "unresolved guard",
-                      "hideWhen": null }
+                      "hideWhen": { "lang": "rhai", "source": "field(\"item.qty\") > 1" } }
                 ] },
                 { "id": "grid", "kind": "table", "table": {
                     "columns": [30, 30],
@@ -204,63 +201,64 @@ fn v2_flow_executes_inline_constructs() {
     assert!(html.contains("rs-crosstab") && html.contains("<td>Q1</td>"));
     assert!(html.contains("rs-chart") && html.contains("data-node-id=\"chart\""));
 
-    // image: external map + embedded data URI + placement without data.
+    // image: external map + embedded data URI + placement without a source.
     assert!(html.contains(&format!("src=\"data:image/png;base64,{PNG_BASE64}\"")));
-    assert!(html.contains("data-node-id=\"noData\""));
+    // PR5 closure: a data-less placement keeps its box (empty span), never an
+    // `<img>` with a guessed or empty source.
+    assert!(html.contains("class=\"rs-image rs-image--empty\" data-node-id=\"noData\""));
+    assert!(!html.contains("<img class=\"rs-image\" data-node-id=\"noData\""));
 
-    // Honest warnings: the unresolved guard and the data-less image.
-    assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.code == WarningCode::VisibilityFailed)
-    );
-    assert!(out
-        .warnings
-        .iter()
-        .any(|warning| warning.code == WarningCode::MissingAsset && warning.node_id == "noData"));
+    // The data-less image is a missing optional value.
+    assert!(out.warnings.iter().any(|warning| warning.code
+        == rpt_runtime_core::codes::VALUE_MISSING
+        && warning.node_id == "noData"));
 }
 
 #[test]
-fn v2_external_asset_map_resolves_and_missing_file_degrades() {
+fn v2_external_asset_map_resolves_and_missing_file_fails() {
     let template = load_flow();
     let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
     assert!(out.html.contains("src=\"data:image/png;base64,iVBORw0KGgo"));
-    // Remove the external file: the node degrades, the render still succeeds.
+    // Remove the external file: the declared source cannot resolve — a
+    // structured error, never a guessed or empty image.
     let without = RuntimeTemplate::from_json_value(flow_v2(), &BTreeMap::new()).unwrap();
     let out = render_template_to_html(&without, &flow_data(), &Default::default()).unwrap();
+    assert!(!out.ok);
+    assert!(out.html.is_empty());
     assert!(
-        out.warnings
+        out.errors
             .iter()
-            .any(|warning| warning.code == WarningCode::MissingAsset && warning.node_id == "logo")
-    );
-    assert!(out.html.contains("data-node-id=\"logo\""));
-    assert!(
-        !out.html.contains("data-node-id=\"logo\" src="),
-        "the missing external file renders the empty box, not a guessed image"
+            .any(|error| error.code == rpt_runtime_core::codes::IMAGE_ASSET
+                && error.node_id == "logo"),
+        "{:?}",
+        out.errors
     );
 }
 
 #[test]
-fn v2_pdf_is_deterministic_and_honest() {
+fn v2_pdf_is_deterministic_and_explicit() {
     let template = load_flow();
     let data = flow_data();
     let first = render_template_to_pdf(&template, &data, &Default::default()).unwrap();
     let second = render_template_to_pdf(&template, &data, &Default::default()).unwrap();
     assert_eq!(first.bytes, second.bytes, "PDF is byte-deterministic");
+    assert!(first.ok, "{:?}", first.errors);
     assert!(first.bytes.starts_with(b"%PDF-1.4"));
-    // The honesty signals ride both surfaces (the flow PDF layout has no
-    // totals engine — a documented v1 limit, so the warning lists are not
-    // asserted equal here; the v1/v2 parity gate compares them 1:1).
-    for code in [WarningCode::VisibilityFailed, WarningCode::MissingAsset] {
-        assert!(first.warnings.iter().any(|warning| warning.code == code));
-        assert!(
-            render_template_to_html(&template, &data, &Default::default())
-                .unwrap()
-                .warnings
-                .iter()
-                .any(|warning| warning.code == code)
-        );
-    }
+    // The data-less image is the only degradation; both surfaces report it.
+    assert!(
+        first
+            .warnings
+            .iter()
+            .any(|warning| warning.code == rpt_runtime_core::codes::VALUE_MISSING)
+    );
+    assert!(
+        render_template_to_html(&template, &data, &Default::default())
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.code == rpt_runtime_core::codes::VALUE_MISSING)
+    );
 }
 
 fn positioned_v2() -> Value {
@@ -382,87 +380,119 @@ fn v2_positioned_roles_groups_and_grid() {
 }
 
 #[test]
-fn v2_unknown_property_and_enum_warn_but_render() {
+fn v2_unknown_property_and_inert_role_warn_but_render() {
     let mut value = flow_v2();
     value["document"]["futureProperty"] = json!(true);
-    value["document"]["children"][0]["hideWhen"] = json!({ "lang": "rhai", "source": "false" });
     // An unknown additive role is inert; the reader warns.
     let mut positioned = positioned_v2();
     positioned["document"]["children"][3]["role"] = json!("futureRole");
     positioned["document"]["children"][3]["behavior"] = json!({ "overflow": "clip" });
-    let template = RuntimeTemplate::from_json_value(positioned, &BTreeMap::new()).unwrap();
+    let mut assets = BTreeMap::new();
+    assets.insert("assets/logo.png".to_string(), png_bytes());
+    let template = RuntimeTemplate::from_json_value(positioned, &assets).unwrap();
     let out = render_template_to_html(&template, &positioned_data(), &Default::default()).unwrap();
-    assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.code == WarningCode::UnknownProperty
-                || warning.code == WarningCode::UnsupportedValue)
-    );
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(out.warnings.iter().any(|warning| warning.code
+        == rpt_runtime_core::codes::PROPERTY_UNKNOWN
+        || warning.code == rpt_runtime_core::codes::ROLE_UNKNOWN));
     assert!(
         out.html.contains(">inert detail</p>"),
         "inert unknown role renders normally"
     );
 
-    let template = RuntimeTemplate::from_json_value(value, &BTreeMap::new()).unwrap();
+    let mut assets = BTreeMap::new();
+    assets.insert("assets/logo.png".to_string(), png_bytes());
+    let template = RuntimeTemplate::from_json_value(value, &assets).unwrap();
     let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
     assert!(
         out.warnings
             .iter()
-            .any(|warning| warning.code == WarningCode::UnknownProperty)
+            .any(|warning| warning.code == rpt_runtime_core::codes::PROPERTY_UNKNOWN)
     );
 }
 
 #[test]
-fn v2_unknown_expression_engine_is_not_executed_as_rhai() {
+fn v2_unknown_expression_engine_fails_the_render() {
     let mut value = flow_v2();
-    // `gross` is the third child of the repeat: its script would succeed in
-    // Rhai, but the declared engine is unknown — the field stays unbound.
+    // `gross` is the third child of the repeat: its declared engine is unknown,
+    // so the construct cannot execute.
     value["document"]["children"][4]["children"][2]["data"]["expr"]["lang"] = json!("javascript");
     let template = RuntimeTemplate::from_json_value(value, &BTreeMap::new()).unwrap();
     let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(!out.ok);
+    assert!(out.html.is_empty());
     assert!(
-        out.warnings
+        out.errors
             .iter()
-            .any(|warning| warning.code == WarningCode::UnsupportedValue)
+            .any(|error| error.code == rpt_runtime_core::codes::ENUM_UNSUPPORTED)
     );
-    assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.code == WarningCode::UnboundField && warning.node_id == "gross")
-    );
-    assert!(!out.html.contains(">6</span>"));
 }
 
 #[test]
-fn v2_unknown_barcode_symbology_renders_the_honest_placeholder() {
+fn v2_unknown_barcode_symbology_fails_the_render() {
     let mut value = flow_v2();
     value["document"]["children"][7]["barcode"]["symbology"] = json!("datamatrix");
     let template = RuntimeTemplate::from_json_value(value, &BTreeMap::new()).unwrap();
     let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(!out.ok);
     assert!(
-        out.warnings
+        out.errors
             .iter()
-            .any(|warning| warning.code == WarningCode::UnsupportedValue)
-    );
-    assert!(
-        out.warnings
-            .iter()
-            .any(|warning| warning.code == WarningCode::BarcodeFailed && warning.node_id == "code")
+            .any(|error| error.code == rpt_runtime_core::codes::ENUM_UNSUPPORTED)
     );
 }
 
 #[test]
-fn v2_unknown_chart_kind_degrades_to_the_placeholder() {
+fn v2_unknown_chart_kind_fails_the_render() {
     let mut value = flow_v2();
     value["document"]["children"][9]["chart"]["kind"] = json!("radar");
     let template = RuntimeTemplate::from_json_value(value, &BTreeMap::new()).unwrap();
     let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|error| error.code == rpt_runtime_core::codes::ENUM_UNSUPPORTED)
+    );
+}
+
+/// D018 / CE6: a source chart placement with no definition lowers to the
+/// explicit empty chart - the render succeeds, draws the bare axes and carries
+/// the `chart.empty` warning (a source fact, never a coverage row).
+#[test]
+fn v2_explicit_empty_chart_renders_bare_axes_with_the_source_warning() {
+    let mut value = flow_v2();
+    value["document"]["children"][9]["chart"] = json!({
+        "kind": "bar",
+        "categoryPath": "",
+        "series": [],
+        "empty": true
+    });
+    let mut assets = BTreeMap::new();
+    assets.insert("assets/logo.png".to_string(), png_bytes());
+    let template = RuntimeTemplate::from_json_value(value, &assets).unwrap();
+    let out = render_template_to_html(&template, &flow_data(), &Default::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(
+        out.html.contains("class=\"rs-chart\""),
+        "the empty chart renders its axes: {}",
+        out.html
+    );
     assert!(
         out.warnings
             .iter()
-            .any(|warning| warning.code == WarningCode::UnsupportedValue)
+            .any(|warning| warning.code == rpt_runtime_core::codes::CHART_EMPTY),
+        "{:?}",
+        out.warnings
     );
-    assert!(out.html.contains("data-node-id=\"chart\""));
+    assert!(
+        !out.errors
+            .iter()
+            .any(|error| error.code == rpt_runtime_core::codes::CHART_FAILED),
+        "{:?}",
+        out.errors
+    );
 }
 
 #[test]
@@ -482,4 +512,69 @@ fn legacy_ir_labelled_v2_does_not_render_through_v1_registries() {
     ir.schema_version = "2".to_string();
     let error = rpt_runtime_core::render_to_html(&ir, &json!({}), &Default::default()).unwrap_err();
     assert!(error.to_string().contains("unsupported schemaVersion"));
+}
+
+#[test]
+fn v2_nested_relation_paths_and_parameters_execute() {
+    // CE2 (D019): a repeat binds a declared source with a model; the relation
+    // path `employees.Person.Office` resolves row-relative through the nested
+    // object, and a parameter field (`?Title`, prompt/default) resolves from
+    // the data root — the same contract the importers project.
+    let template_json = json!({
+        "$schema": "https://example.test/ir-schema-v2.json",
+        "schemaVersion": "2",
+        "layout": "flow",
+        "meta": { "name": "Employees" },
+        "pageSetup": {
+            "size": "A4",
+            "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 }
+        },
+        "dataSources": [{
+            "id": "Employees",
+            "kind": "dataset",
+            "model": { "version": 1, "root": {
+                "name": "Employees",
+                "kind": "array",
+                "item": { "name": "row", "kind": "object", "children": [
+                    { "name": "Floor", "kind": "string" },
+                    { "name": "Person", "kind": "object", "children": [
+                        { "name": "Office", "kind": "string" }
+                    ] }
+                ] }
+            } }
+        }],
+        "fields": [
+            { "path": "employees.Floor", "type": "string",
+              "sourceId": "Employees", "modelPath": "Employees.Floor" },
+            { "path": "employees.Person.Office", "type": "string",
+              "sourceId": "Employees", "modelPath": "Employees.Person.Office" },
+            { "path": "?Title", "type": "string", "prompt": "Title", "default": "Q3" }
+        ],
+        "document": { "id": "root", "kind": "section", "children": [
+            { "id": "title", "kind": "field", "data": { "fieldPath": "?Title" } },
+            { "id": "rows", "kind": "repeat",
+              "repeat": { "collectionPath": "Employees", "alias": "employees" },
+              "children": [
+                  { "id": "floor", "kind": "field",
+                    "data": { "fieldPath": "employees.Floor" } },
+                  { "id": "office", "kind": "field",
+                    "data": { "fieldPath": "employees.Person.Office" } }
+              ] }
+        ] }
+    });
+    let data = json!({
+        "?Title": "Q3",
+        "Employees": [
+            { "Floor": "3", "Person": { "Office": "Rome" } },
+            { "Floor": "4", "Person": { "Office": "Milan" } }
+        ]
+    });
+    let template = RuntimeTemplate::from_json_value(template_json, &BTreeMap::new())
+        .expect("v2 model validates");
+    let out = render_template_to_html(&template, &data, &Default::default()).unwrap();
+    let html = &out.html;
+    assert!(html.contains("Q3"), "{html}");
+    assert!(html.contains("Rome"), "{html}");
+    assert!(html.contains("Milan"), "{html}");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }

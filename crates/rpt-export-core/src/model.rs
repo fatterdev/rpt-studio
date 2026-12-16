@@ -264,6 +264,10 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
     // Script bindings (D014 / WP5): the host fills the engine-computed script
     // values keyed by node id; the view reads `@Model.Expressions["nodeId"]`.
     let with_expressions = document.has_expressions;
+    // Inline dynamic runs (PR2, docs/FORMAT.md §Runs): the host fills the
+    // engine-resolved values keyed by `<textNodeId>#<runIndex>`; the view
+    // reads `@Model.Runs["textId#2"]`.
+    let with_runs = document.has_runs;
     // Visibility guards (D014 / WP7): the host fills the engine-computed
     // guards keyed by node id; the view reads `@Model.Visibilities["nodeId"]`.
     let with_visibilities = document.has_visibilities;
@@ -275,6 +279,10 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
     // engine-computed record-selection booleans keyed by repeat id; the view
     // reads `@Model.Filters["repeatId"]`.
     let with_filters = document.has_filters;
+    // Conditional styles (PR5, docs/FORMAT.md §Conditional styles): the host
+    // fills the engine-computed CSS declarations keyed by node id; the view
+    // reads `@(Model.StyleWhen["nodeId"])` inside the style attribute.
+    let with_style_when = !document.style_when_nodes.is_empty();
     // Barcodes (D014 / WP10, docs/FORMAT.md §Barcode): the host fills the
     // runtime-encoded SVG markup keyed by node id; the view reads
     // `@Html.Raw(Model.Barcodes["nodeId"])`.
@@ -287,6 +295,11 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
     // runtime-aggregated SVG markup keyed by node id; the view reads
     // `@Html.Raw(Model.Charts["nodeId"])`.
     let with_charts = document.has_charts;
+    // CE3 visual kinds (D018, docs/FORMAT.md §Gauge/§Sparkline/§Map): the host
+    // fills the runtime SVG markup keyed by node id.
+    let with_gauges = document.has_gauges;
+    let with_sparklines = document.has_sparklines;
+    let with_maps = document.has_maps;
     for (index, cls) in build_model(document).into_iter().enumerate() {
         lines.push(format!("public class {}", cls.name));
         lines.push("{".to_string());
@@ -299,6 +312,11 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
             lines.push(
                 "    public Dictionary<string, object> Expressions { get; set; } = new();"
                     .to_string(),
+            );
+        }
+        if index == 0 && with_runs {
+            lines.push(
+                "    public Dictionary<string, object> Runs { get; set; } = new();".to_string(),
             );
         }
         if index == 0 && with_visibilities {
@@ -321,6 +339,12 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
                 "    public Dictionary<string, bool> Filters { get; set; } = new();".to_string(),
             );
         }
+        if index == 0 && with_style_when {
+            lines.push(
+                "    public Dictionary<string, string> StyleWhen { get; set; } = new();"
+                    .to_string(),
+            );
+        }
         if index == 0 && with_barcodes {
             lines.push(
                 "    public Dictionary<string, string> Barcodes { get; set; } = new();".to_string(),
@@ -335,6 +359,22 @@ pub fn build_model_cs(document: &ExportDocument, namespace: &str) -> String {
         if index == 0 && with_charts {
             lines.push(
                 "    public Dictionary<string, string> Charts { get; set; } = new();".to_string(),
+            );
+        }
+        if index == 0 && with_gauges {
+            lines.push(
+                "    public Dictionary<string, string> Gauges { get; set; } = new();".to_string(),
+            );
+        }
+        if index == 0 && with_sparklines {
+            lines.push(
+                "    public Dictionary<string, string> Sparklines { get; set; } = new();"
+                    .to_string(),
+            );
+        }
+        if index == 0 && with_maps {
+            lines.push(
+                "    public Dictionary<string, string> Maps { get; set; } = new();".to_string(),
             );
         }
         for prop in cls.props() {
