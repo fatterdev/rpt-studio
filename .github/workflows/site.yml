@@ -1,0 +1,182 @@
+name: Site
+
+# Builds the public Astro/Starlight site from the public repository, runs every
+# gate and (on main / workflow_dispatch) deploys dist/ to GitHub Pages.
+#
+# Pages prerequisite: Settings → Pages → Source "GitHub Actions". A Pages site
+# on a private repository requires a paid plan; until the public repository is
+# public and Pages is enabled, the deploy job cannot publish (the build and all
+# gates still run on every push and pull request).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "assets/**"
+      - "samples/**"
+      - "extension/CHANGELOG.md"
+      - "extension/runtime/**"
+      - "crates/**"
+      - "LICENSE"
+      - "NOTICE"
+      - "public-paths.txt"
+      - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "assets/**"
+      - "samples/**"
+      - "extension/CHANGELOG.md"
+      - "extension/runtime/**"
+      - "crates/**"
+      - "LICENSE"
+      - "NOTICE"
+      - "public-paths.txt"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build site
+    runs-on: ubuntu-latest
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      # Project Pages by default. A custom domain is a repository variable:
+      # SITE_URL=https://<domain>, BASE_PATH=/, CNAME=<domain>. write-cname
+      # validates the three together and fails on a mismatch.
+      SITE_URL: ${{ vars.SITE_URL || 'https://fatterdev.github.io' }}
+      BASE_PATH: ${{ vars.BASE_PATH || '/rpt-studio' }}
+      CNAME: ${{ vars.CNAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node 24, not 22: the extension toolchain pins wasm-opt 2.0.1, which
+      # requires Node >= 24.14. The site job uses the same line so the later
+      # example/playground steps can share one toolchain.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            site/package-lock.json
+            extension/package-lock.json
+            extension/runtime/package-lock.json
+
+      # build:api runs `cargo doc --workspace --no-deps` (fallback target:
+      # wasm32-unknown-unknown if a wasm-only crate refuses to document on the
+      # host) before the Astro build, so rustdoc is copied into public/api and
+      # indexed by Pagefind.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
+
+      - name: Cache Rust documentation builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: site-rustdoc
+
+      # build-examples renders the .rpts samples with the Node runtime; the
+      # site build sets REQUIRE_RUNTIME=1 so a missing runtime fails the job
+      # instead of silently publishing no examples.
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm run bootstrap
+
+      - name: Build the web runtime
+        working-directory: extension
+        run: npm run build:wasm:web
+
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci --no-audit --no-fund
+
+      - name: Build site
+        working-directory: site
+        env:
+          REQUIRE_RUNTIME: "1"
+        run: npm run build
+
+      - name: Check internal links
+        working-directory: site
+        run: npm run check:links
+
+      - name: Private content gate
+        working-directory: site
+        run: npm run check:private
+
+      - name: Accessibility gate
+        working-directory: site
+        env:
+          A11Y_CHANNEL: chrome
+        run: npm run test:a11y
+
+      - name: Budget gate
+        working-directory: site
+        run: npm run test:budget
+
+      # The playground E2E serves dist/ locally and drives the installed Chrome;
+      # it asserts the sample render, the %PDF download, the diagnostics, the
+      # explicit invalid-input errors and zero external requests.
+      - name: Playground gate
+        working-directory: site
+        env:
+          PLAYGROUND_CHANNEL: chrome
+        run: npm run test:playground
+
+      # The Pages artifact is what the deploy job publishes; the plain artifact
+      # keeps a downloadable preview for pull requests.
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+      - name: Upload preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: site/dist
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+
+  # Pages source must be "GitHub Actions" (Settings → Pages). The job stays
+  # inert on pull requests and on the scheduled run, and until the repository
+  # variable PAGES_ENABLED is set to true (after Pages is enabled). Without the
+  # variable the first push would fail in deploy-pages on a repository whose
+  # Pages site does not exist yet.
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: vars.PAGES_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

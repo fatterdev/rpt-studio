@@ -1,0 +1,174 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { ogUrlFor } from "../../data/og.mjs";
+import { siteUrl, withBase } from "../../data/site.mjs";
+import { jsonLdHead, socialHead, techArticleLd } from "../../data/structured-data.mjs";
+
+const title = "API reference";
+const description =
+  "Generated API surfaces for rpt-studio: rustdoc for the Rust workspace, TypeDoc for @rpt-studio/runtime and the readable IR v2 schema.";
+
+const imageUrl = new URL(ogUrlFor("api"), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(techArticleLd({ title, description, slug: "api" })),
+];
+
+const cards = [
+  {
+    title: "Rust API",
+    href: withBase("/api/rust/"),
+    kicker: "rustdoc",
+    body: "Nine workspace crates: the IR core, importers, exporters, expression engine, model and the WASM facades. Generated with cargo doc --workspace --no-deps.",
+    meta: "crates/rpt-*",
+  },
+  {
+    title: "Runtime TypeScript",
+    href: withBase("/api/runtime/"),
+    kicker: "TypeDoc",
+    body: "The @rpt-studio/runtime package: createRuntime, renderToHtml, renderToPdf, loadBytes for sealed .rptz files, the diagnostics contract and the Paged.js page-token handler.",
+    meta: "extension/runtime/src",
+  },
+  {
+    title: "IR schema",
+    href: withBase("/api/schema/ir/"),
+    kicker: "JSON Schema",
+    body: "The readable IR v2 contract: every top-level property, every definition and the constraints the readers enforce. The raw JSON Schema is one click away.",
+    meta: "docs/formats/ir-schema-v2.json",
+  },
+];
+---
+
+<StarlightPage frontmatter={{ title, description, head }}>
+  <p>
+    These pages are generated at build time from the sources, never edited by
+    hand: <code>cargo doc</code> for the Rust workspace, TypeDoc for the runtime
+    package and a rendered view of the machine schema. The hand-written reference
+    (architecture, format, runtime) stays under <a href={withBase("/reference/")}>Reference</a>.
+  </p>
+
+  <h2>Generated surfaces</h2>
+
+  <div class="api-grid">
+    {cards.map((card) => (
+      <a class="api-card" href={card.href}>
+        <span class="api-kicker">{card.kicker}</span>
+        <h3>{card.title}</h3>
+        <p>{card.body}</p>
+        <code>{card.meta}</code>
+      </a>
+    ))}
+  </div>
+
+  <h2>What is generated, and from where</h2>
+  <table class="api-table">
+    <thead>
+      <tr><th scope="col">Surface</th><th scope="col">Command</th><th scope="col">Source</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><a href={withBase("/api/rust/")}>Rust API</a></td>
+        <td><code>cargo doc --workspace --no-deps</code></td>
+        <td><code>crates/</code></td>
+      </tr>
+      <tr>
+        <td><a href={withBase("/api/runtime/")}>Runtime TypeScript</a></td>
+        <td><code>typedoc</code></td>
+        <td><code>extension/runtime/src</code></td>
+      </tr>
+      <tr>
+        <td><a href={withBase("/api/schema/ir/")}>IR schema</a></td>
+        <td><code>site/scripts/build-api.mjs</code></td>
+        <td><code>docs/formats/ir-schema-v2.json</code></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p class="api-note">
+    Versioning is <strong>latest only</strong> until v1: these URLs always describe
+    the current <code>main</code>. The stable <code>/latest/</code> alias points
+    at the current docs and <code>/versions.json</code> lists the published
+    snapshots (none before v1); both are generated at build time. The format
+    compatibility policy — which <code>schemaVersion</code> values a reader
+    accepts — is documented in the
+    <a href={withBase("/reference/format/")}>template format</a> and the
+    <a href={withBase("/formats/rpts-v2/")}>v2 specification</a>.
+  </p>
+</StarlightPage>
+
+<style>
+  .api-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1rem;
+    margin: 1.5rem 0;
+  }
+
+  .api-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.75rem;
+    background: var(--sl-color-bg-nav);
+    color: var(--sl-color-text);
+    text-decoration: none;
+  }
+
+  .api-card:hover {
+    border-color: var(--sl-color-accent-high);
+  }
+
+  .api-card h3 {
+    margin: 0;
+    font-size: var(--sl-text-h4);
+  }
+
+  .api-card p {
+    margin: 0;
+    color: var(--sl-color-text);
+    line-height: 1.55;
+  }
+
+  .api-card code {
+    margin-top: auto;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+  }
+
+  .api-kicker {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .api-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .api-table th,
+  .api-table td {
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .api-table th {
+    font-size: var(--sl-text-sm);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--sl-color-text-accent);
+  }
+
+  .api-note {
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+  }
+</style>

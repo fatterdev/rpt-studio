@@ -1,0 +1,350 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { examples, legacySources, readExamplesStatus } from "../../data/examples.mjs";
+import { ogUrlFor } from "../../data/og.mjs";
+import { site, siteUrl, withBase } from "../../data/site.mjs";
+import { jsonLdHead, socialHead, techArticleLd } from "../../data/structured-data.mjs";
+
+const title = "Examples";
+const description =
+  "Generated examples from the rpt-studio sample corpus: runtime-rendered HTML and byte-direct PDF, plus the legacy report fixtures each importer accepts.";
+
+const imageUrl = new URL(ogUrlFor("examples"), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(techArticleLd({ title, description, slug: "examples" })),
+];
+
+const status = readExamplesStatus();
+const rendered = status?.rendered === true;
+const renderedById = new Map((status?.examples ?? []).map((example) => [example.id, example]));
+const legacyAvailable = new Set(status?.legacySources ?? []);
+const renderedExamples = examples.filter((example) => renderedById.has(example.id));
+const pendingExamples = examples.filter((example) => !renderedById.has(example.id));
+const formatVersions = status?.formatVersions ?? [];
+
+const size = (bytes) => `${(bytes / 1024).toFixed(1)} KiB`;
+const plural = (count, singular) => `${count} ${count === 1 ? singular : `${singular}s`}`;
+const legacyHref = (legacy) =>
+  legacyAvailable.has(legacy.source)
+    ? withBase(`/examples/sources/${legacy.download}`)
+    : `${site.repo}/blob/main/${legacy.source}`;
+---
+
+<StarlightPage frontmatter={{ title, description, head }}>
+  <p>
+    Every preview on this page is generated at build time from the neutral
+    <code>.rpts</code> samples with the same WASM runtime web clients embed:
+    template plus data become a self-contained HTML page and a byte-direct PDF.
+    Nothing is uploaded, nothing is fetched at view time, and no timestamp is
+    written into the output.
+  </p>
+
+  <div class="ex-facts">
+    <div>
+      <span>Runtime</span>
+      <strong>@rpt-studio/runtime</strong>
+    </div>
+    <div>
+      <span>Format versions</span>
+      <strong>{formatVersions.length > 0 ? formatVersions.join(", ") : "not built"}</strong>
+    </div>
+    <div>
+      <span>Rendered examples</span>
+      <strong>{renderedExamples.length} of {examples.length}</strong>
+    </div>
+  </div>
+
+  {
+    !rendered && (
+      <div class="ex-notice" role="status">
+        <strong>Generated examples are not part of this build.</strong>
+        <p>
+          The web runtime was not built in this checkout, so
+          <code>scripts/build-examples.mjs</code> skipped the previews. Build it
+          and rerun the site build:
+        </p>
+        <pre><code>cd extension
+npm run bootstrap
+npm run build:wasm:web
+cd ../site
+REQUIRE_RUNTIME=1 npm run build</code></pre>
+      </div>
+    )
+  }
+
+  <h2 id="rendered-examples">Rendered examples</h2>
+
+  {
+    renderedExamples.length > 0 ? (
+      <div class="ex-grid">
+        {renderedExamples.map((example) => {
+          const entry = renderedById.get(example.id);
+          return (
+            <article class="ex-card">
+              <p class="ex-kicker">
+                Format v{entry.formatVersion} · {entry.layout}
+              </p>
+              <h3>{example.title}</h3>
+              <p>{example.summary}</p>
+              <ul class="ex-counts">
+                <li>{plural(entry.pages, "page")}</li>
+                <li>{plural(entry.warnings, "warning")}</li>
+                <li>{plural(entry.errors, "error")}</li>
+              </ul>
+              <p class="ex-sizes">
+                HTML {size(entry.bytes.html)} · PDF {size(entry.bytes.pdf)} · template{" "}
+                {size(entry.bytes.template)}
+              </p>
+              <nav class="ex-links" aria-label={`${example.title} files`}>
+                <a href={withBase(`/examples/${example.id}/`)}>Preview</a>
+                <a href={withBase(`/examples/${example.id}/${example.id}.pdf`)}>PDF</a>
+                <a href={withBase(`/examples/${example.id}/template.rpts`)}>Template</a>
+                <a href={withBase(`/examples/${example.id}/data.json`)}>Data</a>
+                <a href={withBase(`/examples/${example.id}/meta.json`)}>Metadata</a>
+              </nav>
+              <p class="ex-data-note">
+                {entry.dataSource === example.data
+                  ? `Rendered with ${example.data}.`
+                  : example.dataNote}
+              </p>
+            </article>
+          );
+        })}
+      </div>
+    ) : (
+      <ul class="ex-pending">
+        {pendingExamples.map((example) => (
+          <li>
+            <strong>{example.title}</strong> — {example.summary}{" "}
+            <a href={`${site.repo}/blob/main/${example.source}`}>source</a>
+          </li>
+        ))}
+      </ul>
+    )
+  }
+
+  <h2 id="legacy-sources">Legacy sources (importable)</h2>
+  <p>
+    These are not <code>.rpts</code> documents: they are the neutral fixtures
+    each importer lowers into the same IR, with the loss ledger recording every
+    decision. They are offered as downloads and named with their import command,
+    never rendered live on this page.
+  </p>
+
+  <div class="ex-grid">
+    {legacySources.map((legacy) => (
+      <article class="ex-card">
+        <p class="ex-kicker">{legacy.format}</p>
+        <h3>{legacy.title}</h3>
+        <p>{legacy.summary}</p>
+        <p class="ex-importer"><code>{legacy.importer}</code></p>
+        <nav class="ex-links" aria-label={`${legacy.title} links`}>
+          <a href={legacyHref(legacy)}>Download fixture</a>
+          <a href={withBase("/guide/import/")}>Import guide</a>
+          <a href={withBase("/reference/import-support/")}>Import support</a>
+        </nav>
+      </article>
+    ))}
+  </div>
+
+  <p class="ex-note">
+    The Crystal importer is exercised with a local, uncommitted <code>.rpt</code>
+    file: the repository ships no Crystal fixture because the binary format has
+    no neutral sample. The <a href={withBase("/guide/samples/")}>sample gallery</a>
+    lists every fixture and the test it drives.
+  </p>
+
+  <h2 id="how">How these are generated</h2>
+  <p>
+    <code>site/scripts/build-examples.mjs</code> loads
+    <code>extension/runtime/dist/index.js</code> with the bytes of
+    <code>extension/runtime/wasm/rpt-runtime_bg.wasm</code>, renders each sample
+    and writes the files under <code>public/examples/&lt;id&gt;/</code>.
+  </p>
+  <pre><code>cd extension
+npm run bootstrap
+npm run build:wasm:web
+cd ../site
+REQUIRE_RUNTIME=1 npm run build</code></pre>
+  <ul>
+    <li>
+      HTML and PDF are byte-identical across two consecutive builds: the
+      renderer is deterministic and no timestamp is written.
+    </li>
+    <li>
+      The preview inlines its CSS and makes no network request: no CDN, no remote
+      font, no script.
+    </li>
+    <li>
+      <code>meta.json</code> records the runtime diagnostics (warnings and
+      errors), the page count and the byte size of every file.
+    </li>
+    <li>
+      <code>REQUIRE_RUNTIME=1</code> turns a missing runtime into a build
+      failure; without it, a local build warns and publishes only the legacy
+      sources.
+    </li>
+  </ul>
+  <p>
+    Read the <a href={withBase("/reference/runtime/")}>client template runtime</a>
+    contract or the <a href={withBase("/guide/print-pdf/")}>print and PDF</a>
+    guide for what the two output paths guarantee.
+  </p>
+</StarlightPage>
+
+<style>
+  .ex-facts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+    margin: 1.5rem 0;
+  }
+
+  .ex-facts div {
+    display: grid;
+    gap: 0.25rem;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+  }
+
+  .ex-facts span {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .ex-notice {
+    margin: 1.5rem 0;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+  }
+
+  .ex-notice p {
+    margin: 0.5rem 0;
+  }
+
+  .ex-notice pre {
+    margin: 0.75rem 0 0;
+    padding: 0.75rem 1rem;
+    overflow: auto;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.4rem;
+  }
+
+  .ex-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    margin: 1.25rem 0;
+  }
+
+  .ex-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.75rem;
+    background: var(--sl-color-bg-nav);
+  }
+
+  .ex-card h3 {
+    margin: 0;
+    font-size: var(--sl-text-h4);
+  }
+
+  .ex-card p {
+    margin: 0;
+    color: var(--sl-color-text);
+    line-height: 1.55;
+  }
+
+  .ex-kicker {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .ex-counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.9rem;
+    margin: 0;
+    padding: 0;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    list-style: none;
+  }
+
+  .ex-sizes,
+  .ex-data-note {
+    font-size: var(--sl-text-sm);
+  }
+
+  .ex-importer {
+    margin-top: auto;
+  }
+
+  .ex-importer code {
+    font-size: var(--sl-text-xs);
+  }
+
+  .ex-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: auto;
+    padding-top: 0.25rem;
+  }
+
+  .ex-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.25rem;
+    padding: 0.35rem 0.7rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.4rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .ex-links a:hover {
+    border-color: var(--sl-color-accent-high);
+    color: var(--sl-color-text-accent);
+  }
+
+  .ex-links a:focus-visible {
+    outline: 2px solid var(--sl-color-accent-high);
+    outline-offset: 2px;
+  }
+
+  .ex-pending {
+    display: grid;
+    gap: 0.5rem;
+    margin: 1rem 0;
+    padding-left: 1.25rem;
+  }
+
+  .ex-note {
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  @media (max-width: 50rem) {
+    .ex-facts,
+    .ex-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

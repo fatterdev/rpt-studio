@@ -1,0 +1,116 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { ogUrlFor } from "../../data/og.mjs";
+import { readRepoFile } from "../../data/repo.mjs";
+import { site, siteUrl, withBase } from "../../data/site.mjs";
+import { jsonLdHead, socialHead, techArticleLd } from "../../data/structured-data.mjs";
+
+const title = "License and notices";
+const description =
+  "rpt-studio is licensed under the Apache License 2.0. The NOTICE attribution must be retained in redistributions and derivative works.";
+
+const licenseText = readRepoFile("LICENSE").trimEnd();
+const noticeText = readRepoFile("NOTICE").trimEnd();
+
+const imageUrl = new URL(ogUrlFor("license"), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(techArticleLd({ title, description, slug: "license" })),
+];
+
+const summary = [
+  { label: "Project license", value: site.license },
+  { label: "Runtime package", value: "@rpt-studio/runtime, Apache-2.0" },
+  { label: "Attribution", value: "The NOTICE file must be retained (Apache-2.0 §4(d))" },
+  { label: "Third-party work", value: "rpt-rs, used for Crystal .rpt decoding" },
+];
+---
+
+<StarlightPage frontmatter={{ title, description, head }}>
+  <p>
+    <strong>rpt-studio</strong> is released under the {site.license} license. Every
+    package in the repository — the VS Code extension, the Rust crates and the
+    <code>@rpt-studio/runtime</code> package — carries the same license. Redistributions
+    and derivative works must retain the attribution notices in the NOTICE file,
+    as required by Section 4(d) of the license.
+  </p>
+
+  <dl class="license-facts">
+    {summary.map((row) => (
+      <>
+        <dt>{row.label}</dt>
+        <dd>{row.value}</dd>
+      </>
+    ))}
+  </dl>
+
+  <h2 id="notice">NOTICE</h2>
+  <pre class="license-text" tabindex="0">{noticeText}</pre>
+
+  <h2 id="apache-license-2-0">Apache License 2.0</h2>
+  <p>
+    The full license text follows, verbatim from the repository
+    <a href={`${site.repo}/blob/main/LICENSE`}>LICENSE</a> file. The canonical copy
+    is also available at
+    <a href="https://www.apache.org/licenses/LICENSE-2.0">apache.org/licenses/LICENSE-2.0</a>.
+  </p>
+  <pre class="license-text license-text-long" tabindex="0">{licenseText}</pre>
+
+  <p class="license-foot">
+    <a href={withBase("/reference/packaging/")}>Packaging</a> describes what a
+    redistribution ships; <a href={withBase("/reference/releasing/")}>Releasing</a>
+    lists the artifacts and their licenses.
+  </p>
+</StarlightPage>
+
+<style>
+  .license-facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 0.35rem 1.25rem;
+    margin: 1.5rem 0;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+  }
+
+  .license-facts dt {
+    color: var(--sl-color-text-accent);
+    font-weight: 600;
+  }
+
+  .license-facts dd {
+    margin: 0;
+  }
+
+  .license-text {
+    max-height: 32rem;
+    overflow: auto;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .license-text-long {
+    max-height: 40rem;
+  }
+
+  .license-foot {
+    margin-top: 1.5rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  @media (max-width: 40rem) {
+    .license-facts {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

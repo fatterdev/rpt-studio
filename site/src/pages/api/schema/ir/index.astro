@@ -1,0 +1,186 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { ogUrlFor } from "../../../../data/og.mjs";
+import { readRepoJson } from "../../../../data/repo.mjs";
+import { renderSchema } from "../../../../data/schema-view.mjs";
+import { siteUrl, withBase } from "../../../../data/site.mjs";
+import { jsonLdHead, socialHead, techArticleLd } from "../../../../data/structured-data.mjs";
+
+const title = "IR schema (v2)";
+const description =
+  "The machine contract for a rpt-studio .rpts document: every top-level property, every definition and the constraints readers enforce (docs/formats/ir-schema-v2.json).";
+
+const schema = readRepoJson("docs/formats/ir-schema-v2.json");
+const body = renderSchema(schema);
+
+const imageUrl = new URL(ogUrlFor("api/schema/ir"), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(techArticleLd({ title, description, slug: "api/schema/ir" })),
+];
+---
+
+<StarlightPage frontmatter={{ title, description, head }}>
+  <p>
+    This page is a readable view of the normative JSON Schema that validates
+    <code>schemaVersion: "2"</code> documents. It is generated from
+    <code>docs/formats/ir-schema-v2.json</code> at build time — the JSON is the
+    contract, this page is the rendering. The prose specification is{" "}
+    <a href={withBase("/formats/rpts-v2/")}>Template format v2</a>.
+  </p>
+
+  <p class="schema-actions">
+    <a class="schema-button" href={withBase("/api/schema/ir-schema-v2.json")}>
+      Raw JSON Schema
+    </a>
+    <a class="schema-button schema-button-quiet" href={withBase("/reference/format/")}>
+      .rpts format reference
+    </a>
+  </p>
+
+  <blockquote>
+    <p>
+      Legacy <code>"0"</code> (flow) and <code>"1"</code> (positioned) files are
+      migrated in memory before validation; readers refuse newer versions loudly.
+      The compatibility policy lives in the{" "}
+      <a href={withBase("/formats/rpts-v2/")}>v2 specification</a>.
+    </p>
+  </blockquote>
+
+  <div class="schema-view" set:html={body} />
+</StarlightPage>
+
+<style>
+  .schema-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 1.25rem 0;
+  }
+
+  .schema-button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.5rem;
+    padding: 0.5rem 1rem;
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.5rem;
+    background: var(--sl-color-accent);
+    color: #fff;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .schema-button:hover {
+    background: var(--sl-color-accent-high);
+    color: var(--sl-color-black);
+  }
+
+  .schema-button-quiet {
+    border-color: var(--sl-color-hairline);
+    background: transparent;
+    color: var(--sl-color-text);
+  }
+
+  .schema-button-quiet:hover {
+    border-color: var(--sl-color-accent-high);
+    background: transparent;
+    color: var(--sl-color-text-accent);
+  }
+
+  .schema-view :global(.schema-facts) {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 0.35rem 1.25rem;
+    margin: 1.5rem 0;
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.6rem;
+    background: var(--sl-color-bg-nav);
+  }
+
+  .schema-view :global(.schema-facts dt) {
+    color: var(--sl-color-text-accent);
+    font-weight: 600;
+  }
+
+  .schema-view :global(.schema-facts dd) {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .schema-view :global(.schema-table) {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.75rem 0 1.5rem;
+    font-size: var(--sl-text-sm);
+  }
+
+  .schema-view :global(.schema-table th),
+  .schema-view :global(.schema-table td) {
+    padding: 0.45rem 0.65rem;
+    border-bottom: 1px solid var(--sl-color-hairline);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .schema-view :global(.schema-table thead th) {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .schema-view :global(.schema-table tbody th) {
+    white-space: nowrap;
+  }
+
+  .schema-view :global(.schema-table p) {
+    margin: 0 0 0.35rem;
+    line-height: 1.5;
+  }
+
+  .schema-view :global(.schema-table p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .schema-view :global(.schema-required) {
+    display: inline-block;
+    margin-left: 0.35rem;
+    padding: 0 0.35rem;
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.3rem;
+    color: var(--sl-color-text-accent);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .schema-view :global(.schema-constraints code) {
+    color: var(--sl-color-text-accent);
+  }
+
+  .schema-view :global(details) {
+    margin-top: 0.5rem;
+  }
+
+  .schema-view :global(summary) {
+    cursor: pointer;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-sm);
+  }
+
+  .schema-view :global(.schema-def) {
+    margin-top: 2rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--sl-color-hairline);
+  }
+
+  @media (max-width: 50rem) {
+    .schema-view :global(.schema-table) {
+      display: block;
+      overflow-x: auto;
+    }
+  }
+</style>

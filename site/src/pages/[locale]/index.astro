@@ -1,0 +1,34 @@
+---
+// Locale root (/it/, /pt-BR/, ...): Starlight's site-title link points here for
+// a non-default locale, but the docs collection has no localized root page
+// (the landing lives outside the collection and is English-only). Send the
+// reader to the localized user guide, which is either a real translation or
+// Starlight's clearly-marked fallback page. No locale, no route: with English
+// only this page generates nothing.
+import { enabledLocales } from "../../data/i18n.mjs";
+import { basePath, siteUrl } from "../../data/site.mjs";
+
+export function getStaticPaths() {
+  return enabledLocales().map((locale) => ({ params: { locale: locale.code } }));
+}
+
+const locale = Astro.params.locale;
+const root = basePath === "/" ? "/" : `${basePath}/`;
+const target = `${root}${locale}/guide/`;
+const canonical = new URL(target, `${siteUrl}/`).href;
+---
+
+<!doctype html>
+<html lang={locale}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta http-equiv="refresh" content={`0; url=${target}`} />
+    <link rel="canonical" href={canonical} />
+    <title>rpt-studio</title>
+  </head>
+  <body>
+    <p><a href={target}>rpt-studio</a></p>
+  </body>
+</html>
