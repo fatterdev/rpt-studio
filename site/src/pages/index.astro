@@ -1,0 +1,520 @@
+---
+import { Image } from "astro:assets";
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import mark from "../assets/mark.svg";
+import designer from "../assets/screenshots/designer.png";
+import { readExamplesStatus } from "../data/examples.mjs";
+import { ogUrlFor } from "../data/og.mjs";
+import { site, siteUrl, withBase } from "../data/site.mjs";
+import {
+  jsonLdHead,
+  socialHead,
+  softwareApplicationLd,
+} from "../data/structured-data.mjs";
+
+const title = "rpt-studio — Design reports without the bands";
+const description =
+  "Open-source visual report designer for VS Code and Cursor. A paginated WYSIWYG canvas, an engine-neutral .rpts format, legacy report import, template export and a client-side HTML/PDF runtime.";
+
+const imageUrl = new URL(ogUrlFor(""), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(softwareApplicationLd()),
+];
+
+const features = [
+  {
+    title: "Designer",
+    href: withBase("/guide/first-report/"),
+    body: "A paginated WYSIWYG canvas over real page sheets: sections, fields, repeats and conditionals — not PageHeader/Detail/GroupFooter bands.",
+  },
+  {
+    title: "Import",
+    href: withBase("/reference/imports/"),
+    body: "Crystal, SSRS RDL, JasperReports, BIRT, FastReport, Stimulsoft and DevExpress sources lower into the same IR, with a typed loss ledger.",
+  },
+  {
+    title: "Export",
+    href: withBase("/reference/exports/"),
+    body: "One project, four template targets: Handlebars, Razor, Liquid and Vue. The IR is the contract; the exporters are plugins.",
+  },
+  {
+    title: "Runtime",
+    href: withBase("/reference/runtime/"),
+    body: "Embed the WASM interpreter in a web client: template plus data becomes HTML or byte-direct PDF, entirely in the browser.",
+  },
+  {
+    title: "MCP",
+    href: withBase("/reference/mcp/"),
+    body: "A local stdio JSON-RPC surface exposes the reportset, semantic view and render tools to editors and agents. No server.",
+  },
+  {
+    title: "Coverage",
+    href: withBase("/reference/loss-map/"),
+    body: "Coverage or error: every catalogued construct executes end to end or is OutOfScope for one of four external boundaries.",
+  },
+];
+
+const examplesStatus = readExamplesStatus();
+const exampleHref = (id) =>
+  examplesStatus?.rendered &&
+  (examplesStatus.examples ?? []).some((example) => example.id === id)
+    ? withBase(`/examples/${id}/`)
+    : withBase("/examples/");
+
+const samples = [
+  {
+    title: "Blank reportset",
+    href: exampleHref("blank"),
+    body: "A4 page setup, a title and a repeated block: the designer's starting point, rendered to HTML and PDF.",
+  },
+  {
+    title: "Periods",
+    href: exampleHref("periods"),
+    body: "A positioned report with month and quarter period groups and first-match conditional styles.",
+  },
+  {
+    title: "Legacy sources",
+    href: withBase("/examples/#legacy-sources"),
+    body: "Neutral RDL, JRXML, BIRT, FRX, MRT and REPX fixtures for every importer.",
+  },
+];
+---
+
+<StarlightPage
+  frontmatter={{ title, description, template: "splash", head }}
+  hasSidebar={false}
+>
+  <div class="rs-landing">
+    <section class="rs-hero" aria-labelledby="rs-hero-title">
+      <div class="rs-hero-copy">
+        <p class="rs-eyebrow">
+          <Image src={mark} alt="" width={28} height={28} class="rs-mark" />
+          Open source · {site.license}
+        </p>
+        <h1 id="rs-hero-title">Design reports without the bands.</h1>
+        <p class="rs-lede">
+          rpt-studio is a visual report designer for VS Code and Cursor. Design
+          on real page sheets, keep the layout in one neutral
+          <code>.rpts</code> file, import legacy reports, export templates for
+          your stack, and render HTML or PDF in the client.
+        </p>
+        <div class="rs-actions">
+          <a class="rs-button rs-button-primary" href={withBase("/guide/install/")}>
+            Install rpt-studio
+          </a>
+          <a class="rs-button" href={withBase("/reference/")}>Read the docs</a>
+          <a class="rs-button" href={withBase("/playground/")}>Try the playground</a>
+          <a class="rs-button rs-button-quiet" href={site.releases}>GitHub releases</a>
+        </div>
+        <p class="rs-note">
+          No telemetry, no network calls, no server. The runtime and importers
+          are pure WASM.
+        </p>
+      </div>
+      <figure class="rs-hero-figure">
+        <Image
+          src={designer}
+          alt="The rpt-studio designer: a paginated WYSIWYG canvas with rulers, grid and a selected text block."
+          widths={[640, 960, 1280]}
+          sizes="(max-width: 60rem) 100vw, 42rem"
+          loading="eager"
+        />
+        <figcaption>
+          The paginated canvas: real page sheets, direct manipulation, print
+          preview.
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="rs-section" aria-labelledby="rs-how-title">
+      <h2 id="rs-how-title">How it works</h2>
+      <ol class="rs-pipeline">
+        <li class="rs-pipeline-stage">
+          <span class="rs-pipeline-kicker">Sources</span>
+          <strong>Legacy reports</strong>
+          <span>Crystal, RDL, JRXML, BIRT, FRX, MRT, REPX</span>
+        </li>
+        <li class="rs-pipeline-arrow" aria-hidden="true">→</li>
+        <li class="rs-pipeline-stage rs-pipeline-core">
+          <span class="rs-pipeline-kicker">The contract</span>
+          <strong>Neutral IR</strong>
+          <span>One <code>.rpts</code> document: sections, fields, repeats, conditionals, totals</span>
+        </li>
+        <li class="rs-pipeline-arrow" aria-hidden="true">→</li>
+        <li class="rs-pipeline-stage">
+          <span class="rs-pipeline-kicker">Destinations</span>
+          <strong>Templates and runtime</strong>
+          <span>Handlebars, Razor, Liquid, Vue, HTML, PDF</span>
+        </li>
+      </ol>
+    </section>
+
+    <section class="rs-section" aria-labelledby="rs-features-title">
+      <h2 id="rs-features-title">What ships</h2>
+      <div class="rs-grid">
+        {features.map((feature) => (
+          <a class="rs-card" href={feature.href}>
+            <h3>{feature.title}</h3>
+            <p>{feature.body}</p>
+          </a>
+        ))}
+      </div>
+    </section>
+
+    <section class="rs-section" aria-labelledby="rs-samples-title">
+      <h2 id="rs-samples-title">Start from a real report</h2>
+      <div class="rs-grid rs-grid-three">
+        {samples.map((sample) => (
+          <a class="rs-card rs-card-compact" href={sample.href}>
+            <h3>{sample.title}</h3>
+            <p>{sample.body}</p>
+          </a>
+        ))}
+      </div>
+    </section>
+
+    <section class="rs-strip" aria-labelledby="rs-coverage-title">
+      <div>
+        <p class="rs-strip-kicker">Coverage or error</p>
+        <h2 id="rs-coverage-title">65 of 65 in-scope constructs closed. Zero Open.</h2>
+        <p>
+          68 catalog rows, 3 <code>OutOfScope</code> for the four external
+          boundaries, and no baseline: the Rust fidelity gate requires zero
+          <code>Open</code> rows on the pinned corpus.
+        </p>
+      </div>
+      <a class="rs-button" href={withBase("/reference/loss-map/")}>Read the loss catalog</a>
+    </section>
+
+    <section class="rs-strip rs-strip-quiet" aria-labelledby="rs-security-title">
+      <div>
+        <p class="rs-strip-kicker">Security and privacy</p>
+        <h2 id="rs-security-title">No telemetry. No network. No server.</h2>
+        <p>
+          Strict webview CSP, a bounded host boundary, validated
+          <code>.rptz</code> containers and shared secret redaction. Diagnostics
+          stay local and redacted.
+        </p>
+      </div>
+      <a class="rs-button" href={withBase("/reference/security/")}>Read the security model</a>
+    </section>
+
+    <footer class="rs-footer">
+      <p>
+        <strong>rpt-studio</strong> is licensed under {site.license}.
+        Redistributions retain the <a href={site.noticeUrl}>NOTICE</a>.
+      </p>
+      <nav aria-label="Project links">
+        <a href={site.repo}>GitHub</a>
+        <a href={site.issues}>Issues</a>
+        <a href={withBase("/api/")}>API reference</a>
+        <a href={withBase("/license/")}>License</a>
+        <a href={withBase("/reference/roadmap/")}>Roadmap</a>
+      </nav>
+    </footer>
+  </div>
+</StarlightPage>
+
+<style>
+  .rs-landing {
+    --rs-border: var(--sl-color-hairline);
+    --rs-card-bg: var(--sl-color-bg-nav);
+    display: grid;
+    gap: 4rem;
+    padding-block: 1rem 3rem;
+  }
+
+  .rs-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 2.5rem;
+    align-items: center;
+  }
+
+  .rs-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0 0 1rem;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-sm);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .rs-mark {
+    width: 1.75rem;
+    height: 1.75rem;
+  }
+
+  .rs-hero h1 {
+    margin: 0;
+    max-width: 18ch;
+    font-size: clamp(2.4rem, 6vw, 4.25rem);
+    line-height: 1.02;
+    letter-spacing: -0.035em;
+  }
+
+  .rs-lede {
+    max-width: 52ch;
+    margin: 1.25rem 0 0;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-lg);
+    line-height: 1.6;
+  }
+
+  .rs-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1.75rem;
+  }
+
+  .rs-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding: 0.6rem 1.1rem;
+    border: 1px solid var(--rs-border);
+    border-radius: 0.5rem;
+    color: var(--sl-color-text);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .rs-button:hover {
+    border-color: var(--sl-color-accent-high);
+    color: var(--sl-color-text-accent);
+  }
+
+  .rs-button-primary {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent);
+    color: #fff;
+  }
+
+  .rs-button-primary:hover {
+    background: var(--sl-color-accent-high);
+    color: var(--sl-color-black);
+  }
+
+  .rs-button-quiet {
+    border-color: transparent;
+  }
+
+  .rs-note {
+    margin: 1rem 0 0;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  .rs-hero-figure {
+    margin: 0;
+  }
+
+  .rs-hero-figure img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--rs-border);
+    border-radius: 0.75rem;
+    box-shadow: 0 1.5rem 3rem rgb(0 0 0 / 0.18);
+  }
+
+  .rs-hero-figure figcaption {
+    margin-top: 0.6rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  .rs-section h2 {
+    margin: 0 0 1.25rem;
+    font-size: clamp(1.5rem, 3vw, 2rem);
+    letter-spacing: -0.02em;
+  }
+
+  .rs-pipeline {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr auto 1fr;
+    gap: 0.75rem;
+    align-items: stretch;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .rs-pipeline-stage {
+    display: grid;
+    gap: 0.35rem;
+    padding: 1.1rem;
+    border: 1px solid var(--rs-border);
+    border-radius: 0.75rem;
+    background: var(--rs-card-bg);
+  }
+
+  .rs-pipeline-core {
+    border-color: var(--sl-color-accent);
+  }
+
+  .rs-pipeline-kicker {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .rs-pipeline-stage strong {
+    font-size: var(--sl-text-lg);
+  }
+
+  .rs-pipeline-stage span:last-child {
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    line-height: 1.5;
+  }
+
+  .rs-pipeline-arrow {
+    align-self: center;
+    color: var(--sl-color-accent-high);
+    font-size: 1.5rem;
+  }
+
+  .rs-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+  }
+
+  .rs-card {
+    display: block;
+    padding: 1.25rem;
+    border: 1px solid var(--rs-border);
+    border-radius: 0.75rem;
+    background: var(--rs-card-bg);
+    color: var(--sl-color-text);
+    text-decoration: none;
+  }
+
+  .rs-card:hover {
+    border-color: var(--sl-color-accent-high);
+  }
+
+  .rs-card h3 {
+    margin: 0 0 0.5rem;
+    font-size: var(--sl-text-lg);
+  }
+
+  .rs-card p {
+    margin: 0;
+    color: var(--sl-color-text);
+    line-height: 1.55;
+  }
+
+  .rs-card-compact {
+    padding-block: 1rem;
+  }
+
+  .rs-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.5rem;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1.75rem;
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.9rem;
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--sl-color-accent) 18%, transparent),
+      transparent 70%
+    );
+  }
+
+  .rs-strip-quiet {
+    border-color: var(--rs-border);
+    background: var(--rs-card-bg);
+  }
+
+  .rs-strip > div {
+    max-width: 58ch;
+  }
+
+  .rs-strip h2 {
+    margin: 0.25rem 0 0.5rem;
+    font-size: clamp(1.3rem, 2.5vw, 1.75rem);
+    letter-spacing: -0.02em;
+  }
+
+  .rs-strip p:last-child {
+    margin-bottom: 0;
+    color: var(--sl-color-text);
+  }
+
+  .rs-strip-kicker {
+    margin: 0;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .rs-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem 2rem;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--rs-border);
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  .rs-footer p {
+    margin: 0;
+  }
+
+  .rs-footer nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+
+  @media (max-width: 60rem) {
+    .rs-hero {
+      grid-template-columns: 1fr;
+    }
+
+    .rs-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .rs-pipeline {
+      grid-template-columns: 1fr;
+    }
+
+    .rs-pipeline-arrow {
+      justify-self: center;
+      transform: rotate(90deg);
+    }
+  }
+
+  @media (max-width: 38rem) {
+    .rs-landing {
+      gap: 2.75rem;
+    }
+
+    .rs-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .rs-strip {
+      padding: 1.25rem;
+    }
+  }
+</style>

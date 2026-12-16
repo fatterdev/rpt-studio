@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Node 20+ and npm.
+- Node 24.14+ and npm (the `wasm-opt` 2.x dev dependency requires it).
 - Rust 1.92+ with the `wasm32-unknown-unknown` target.
 - `wasm-pack` 0.15.
 - The `wasm-opt` binary comes from the `wasm-opt` npm devDependency

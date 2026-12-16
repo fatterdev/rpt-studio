@@ -1,0 +1,593 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { ogUrlFor } from "../../data/og.mjs";
+import { readPlaygroundPreset, readPlaygroundRuntime } from "../../data/playground.mjs";
+import { site, siteUrl, withBase } from "../../data/site.mjs";
+import { jsonLdHead, socialHead, techArticleLd } from "../../data/structured-data.mjs";
+
+const title = "Playground";
+const description =
+  "Open a .rpts template, render it to HTML and download a byte-direct PDF entirely in your browser. No upload, no server, no network request.";
+
+const imageUrl = new URL(ogUrlFor("playground"), `${siteUrl}/`).href;
+const head = [
+  ...socialHead({ imageUrl, title, description }),
+  ...jsonLdHead(techArticleLd({ title, description, slug: "playground" })),
+];
+
+const preset = readPlaygroundPreset();
+const runtime = readPlaygroundRuntime();
+const runtimeSize =
+  runtime.bytes.total > 0 ? `${(runtime.bytes.total / (1024 * 1024)).toFixed(2)} MiB` : "not built";
+
+// The preset is embedded into the page: loading the sample makes no request.
+// `\u003c` keeps a template string from closing the script element early.
+const presetJson = JSON.stringify({
+  id: preset.id,
+  title: preset.title,
+  source: preset.source,
+  dataSource: preset.dataSource,
+  template: preset.template,
+  data: preset.data,
+}).replace(/</g, "\\u003c");
+
+const presetSourceUrl = `${site.repo}/blob/main/${preset.source}`;
+const presetDataUrl = `${site.repo}/blob/main/${preset.dataSource}`;
+---
+
+<StarlightPage
+  frontmatter={{ title, description, template: "splash", head }}
+  hasSidebar={false}
+>
+  <div
+    id="playground"
+    class="pg"
+    data-state="loading"
+    data-runtime-available={runtime.available ? "true" : "false"}
+  >
+    <header class="pg-header">
+      <p class="pg-kicker">Client-side · no upload</p>
+      <h1>Playground</h1>
+      <p class="pg-lede">
+        Open a <code>.rpts</code> template, optionally supply JSON data, and
+        render it to HTML and PDF with the same WASM runtime web clients embed.
+        The template and the data never leave this browser tab: nothing is
+        uploaded, stored or fetched from another origin.
+      </p>
+      <ul class="pg-facts" aria-label="Playground facts">
+        <li><span>Runtime</span><strong>@rpt-studio/runtime</strong></li>
+        <li><span>Payload</span><strong>{runtimeSize}</strong></li>
+        <li><span>Network</span><strong>None</strong></li>
+        <li><span>Upload</span><strong>None</strong></li>
+      </ul>
+    </header>
+
+    {
+      !runtime.available && (
+        <div class="pg-notice" role="status">
+          <strong>The web runtime is not part of this build.</strong>
+          <p>
+            The playground page is present, but the runtime glue and wasm were
+            not copied into <code>public/playground/runtime/</code>. Build the
+            runtime and rebuild the site:
+          </p>
+          <pre><code>cd extension
+npm run bootstrap
+npm run build:wasm:web
+cd ../site
+REQUIRE_RUNTIME=1 npm run build</code></pre>
+        </div>
+      )
+    }
+
+    <div class="pg-layout">
+      <div class="pg-controls">
+        <section aria-labelledby="pg-template-title">
+          <h2 id="pg-template-title">Template</h2>
+          <p class="pg-hint">
+            A <code>.rpts</code> document (JSON, format version 0, 1 or 2).
+            Maximum 5 MiB.
+          </p>
+          <div id="playground-drop" class="pg-drop">
+            <label for="playground-rpts">Choose a .rpts file</label>
+            <input
+              id="playground-rpts"
+              type="file"
+              accept=".rpts,application/json"
+              aria-describedby="pg-file-hint"
+            />
+            <p id="pg-file-hint" class="pg-hint">
+              Or drag and drop a file into this box. A <code>.rptz</code>
+              container is not accepted: unseal it in the extension first.
+            </p>
+          </div>
+          <div class="pg-actions">
+            <button id="playground-reset" class="pg-button" type="button">
+              Load the periods sample
+            </button>
+          </div>
+          <p class="pg-hint">
+            Sample: <strong>{preset.title}</strong> — source
+            <a href={presetSourceUrl}>{preset.source}</a>, data
+            <a href={presetDataUrl}>{preset.dataSource}</a>. It is embedded in
+            this page, so loading it makes no request.
+          </p>
+        </section>
+
+        <section aria-labelledby="pg-data-title">
+          <h2 id="pg-data-title">Data (JSON, optional)</h2>
+          <label for="playground-data">Data payload</label>
+          <textarea
+            id="playground-data"
+            rows="10"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-describedby="pg-data-hint"></textarea>
+          <div class="pg-data-file">
+            <label for="playground-data-file">Load a JSON data file</label>
+            <input
+              id="playground-data-file"
+              type="file"
+              accept=".json,application/json"
+            />
+          </div>
+          <p id="pg-data-hint" class="pg-hint">
+            Leave it empty to render with missing values: every absent optional
+            value appears in the diagnostics with the <code>value.missing</code>
+            code.
+          </p>
+        </section>
+
+        <div class="pg-actions pg-actions-main">
+          <button id="playground-render" class="pg-button pg-button-primary" type="button">
+            Render preview
+          </button>
+          <button id="playground-pdf" class="pg-button" type="button" disabled>
+            Download PDF
+          </button>
+        </div>
+      </div>
+
+      <div class="pg-output">
+        <section aria-labelledby="pg-preview-title">
+          <h2 id="pg-preview-title">Preview</h2>
+          <p id="playground-status" class="pg-status" role="status" aria-live="polite">
+            Loading the sample and the WASM runtime…
+          </p>
+          <div id="playground-error" class="pg-error" role="alert" hidden></div>
+          <div class="pg-preview">
+            <p id="playground-preview-fallback" class="pg-preview-fallback">
+              The preview appears here after the template renders. The
+              playground needs JavaScript; without it, use the
+              <a href={withBase("/examples/")}>static examples</a> instead.
+            </p>
+            <iframe
+              id="playground-preview"
+              title="Rendered report preview"
+              sandbox=""
+              referrerpolicy="no-referrer"
+              hidden></iframe>
+          </div>
+          <p id="playground-summary" class="pg-summary"></p>
+          <p class="pg-hint">
+            The preview runs in a sandboxed iframe with scripts disabled. It is
+            the runtime's HTML, including its inline CSS; no stylesheet or font
+            is fetched.
+          </p>
+        </section>
+
+        <section aria-labelledby="pg-diagnostics-title">
+          <h2 id="pg-diagnostics-title">Diagnostics</h2>
+          <p id="playground-diagnostic-counts" class="pg-counts">
+            No diagnostics yet.
+          </p>
+          <ul
+            id="playground-diagnostic-list"
+            class="pg-diag-list"
+            aria-label="Runtime diagnostics"></ul>
+        </section>
+      </div>
+    </div>
+
+    <section class="pg-about" aria-labelledby="pg-about-title">
+      <h2 id="pg-about-title">What this page guarantees</h2>
+      <ul>
+        <li>
+          <strong>No upload and no persistence.</strong> The file input is read
+          with the browser's File API; there is no server, no analytics and no
+          local storage. Reloading the page discards everything.
+        </li>
+        <li>
+          <strong>No external request.</strong> The runtime glue and wasm are
+          served from this origin, and only this page loads them. The docs, the
+          landing page and the generated examples do not.
+        </li>
+        <li>
+          <strong>Coverage or error.</strong> Invalid JSON, an invalid IR
+          document, an unsupported <code>schemaVersion</code> or a missing image
+          asset stops the render with an explicit message and a diagnostics
+          entry; the preview is never silently blank.
+        </li>
+        <li>
+          <strong>Two output paths, one evaluation.</strong> The HTML preview and
+          the byte-direct PDF are rendered from the same template and data; the
+          PDF uses base-14 fonts. See the
+          <a href={withBase("/reference/runtime/")}>runtime contract</a> and the
+          <a href={withBase("/reference/format/")}>template format</a>.
+        </li>
+      </ul>
+      <p class="pg-hint">
+        The <a href={withBase("/reference/security/")}>security model</a> covers
+        the runtime's no-network guarantee; the
+        <a href={withBase("/examples/")}>examples</a> show the same samples
+        rendered at build time.
+      </p>
+    </section>
+
+    <script
+      type="application/json"
+      id="playground-preset"
+      is:inline
+      set:html={presetJson}
+    ></script>
+  </div>
+</StarlightPage>
+
+<script>
+  import "../../scripts/playground";
+</script>
+
+<style>
+  .pg {
+    --pg-border: var(--sl-color-hairline);
+    --pg-panel: var(--sl-color-bg-nav);
+    display: grid;
+    gap: 2rem;
+    padding-block: 1rem 3rem;
+  }
+
+  .pg-header {
+    max-width: 72ch;
+  }
+
+  .pg-kicker {
+    margin: 0 0 0.75rem;
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-sm);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .pg h1 {
+    margin: 0;
+    font-size: clamp(2.2rem, 5vw, 3.4rem);
+    line-height: 1.05;
+    letter-spacing: -0.03em;
+  }
+
+  .pg-lede {
+    max-width: 66ch;
+    margin: 1rem 0 0;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-lg);
+    line-height: 1.6;
+  }
+
+  .pg-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    margin: 1.25rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .pg-facts li {
+    display: flex;
+    gap: 0.4rem;
+    align-items: baseline;
+    font-size: var(--sl-text-sm);
+  }
+
+  .pg-facts span {
+    color: var(--sl-color-text-accent);
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .pg-notice {
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--sl-color-accent);
+    border-radius: 0.6rem;
+    background: var(--pg-panel);
+  }
+
+  .pg-notice p {
+    margin: 0.5rem 0;
+  }
+
+  .pg-notice pre {
+    margin: 0.75rem 0 0;
+    padding: 0.75rem 1rem;
+    overflow: auto;
+    border: 1px solid var(--pg-border);
+    border-radius: 0.4rem;
+  }
+
+  .pg-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 22rem) minmax(0, 1fr);
+    gap: 1.5rem;
+    align-items: start;
+  }
+
+  .pg-controls,
+  .pg-output {
+    display: grid;
+    gap: 1.25rem;
+    min-width: 0;
+  }
+
+  .pg-controls section,
+  .pg-output section,
+  .pg-about {
+    padding: 1.1rem 1.25rem;
+    border: 1px solid var(--pg-border);
+    border-radius: 0.75rem;
+    background: var(--pg-panel);
+  }
+
+  .pg h2 {
+    margin: 0 0 0.75rem;
+    font-size: var(--sl-text-h4);
+  }
+
+  .pg label {
+    display: block;
+    margin-bottom: 0.35rem;
+    font-weight: 600;
+  }
+
+  .pg input[type="file"] {
+    display: block;
+    width: 100%;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+  }
+
+  .pg textarea {
+    display: block;
+    width: 100%;
+    min-height: 12rem;
+    padding: 0.6rem 0.7rem;
+    border: 1px solid var(--pg-border);
+    border-radius: 0.4rem;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-text);
+    font-family: var(--sl-font-mono);
+    font-size: var(--sl-text-sm);
+    line-height: 1.5;
+    resize: vertical;
+  }
+
+  .pg-drop {
+    padding: 0.9rem;
+    border: 2px dashed var(--pg-border);
+    border-radius: 0.6rem;
+  }
+
+  .pg-drop.is-dragover {
+    border-color: var(--sl-color-accent-high);
+    background: color-mix(in srgb, var(--sl-color-accent) 12%, transparent);
+  }
+
+  .pg-data-file {
+    margin-top: 0.9rem;
+  }
+
+  .pg-hint {
+    margin: 0.6rem 0 0;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    line-height: 1.55;
+  }
+
+  .pg-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.9rem;
+  }
+
+  .pg-actions-main {
+    margin-top: 0;
+  }
+
+  .pg-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding: 0.55rem 1rem;
+    border: 1px solid var(--pg-border);
+    border-radius: 0.5rem;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .pg-button:hover:not(:disabled) {
+    border-color: var(--sl-color-accent-high);
+    color: var(--sl-color-text-accent);
+  }
+
+  .pg-button-primary {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent);
+    color: #fff;
+  }
+
+  .pg-button-primary:hover:not(:disabled) {
+    background: var(--sl-color-accent-high);
+    color: var(--sl-color-black);
+  }
+
+  .pg-button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .pg-status {
+    margin: 0 0 0.75rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    font-weight: 600;
+  }
+
+  .pg[data-state="error"] .pg-status {
+    color: var(--sl-color-text);
+  }
+
+  .pg-error {
+    margin: 0 0 0.75rem;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid #b91c1c;
+    border-left-width: 6px;
+    border-radius: 0.4rem;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    line-height: 1.55;
+  }
+
+  .pg-error[hidden],
+  .pg-preview-fallback[hidden],
+  .pg-preview iframe[hidden] {
+    display: none;
+  }
+
+  .pg-preview {
+    min-height: 26rem;
+    overflow: hidden;
+    border: 1px solid var(--pg-border);
+    border-radius: 0.6rem;
+    background: #fff;
+  }
+
+  .pg-preview iframe {
+    display: block;
+    width: 100%;
+    height: 70vh;
+    min-height: 26rem;
+    border: 0;
+    background: #fff;
+  }
+
+  .pg-preview-fallback {
+    margin: 0;
+    padding: 1.25rem;
+    color: #1f2937;
+    background: #fff;
+    line-height: 1.55;
+  }
+
+  .pg-summary {
+    margin: 0.75rem 0 0;
+    color: var(--sl-color-text);
+    font-family: var(--sl-font-mono);
+    font-size: var(--sl-text-xs);
+    line-height: 1.5;
+  }
+
+  .pg-counts {
+    margin: 0 0 0.75rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-sm);
+    font-weight: 600;
+  }
+
+  .pg-diag-list {
+    display: grid;
+    gap: 0.5rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .pg-diag {
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--pg-border);
+    border-left: 4px solid var(--pg-border);
+    border-radius: 0.4rem;
+    background: var(--sl-color-bg);
+    font-size: var(--sl-text-sm);
+    line-height: 1.5;
+  }
+
+  .pg-diag-error {
+    border-left-color: #b91c1c;
+  }
+
+  .pg-diag-warning {
+    border-left-color: #b45309;
+  }
+
+  .pg-diag-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.6rem;
+    align-items: baseline;
+    margin: 0;
+  }
+
+  .pg-diag-severity {
+    font-size: var(--sl-text-xs);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .pg-diag-code {
+    font-size: var(--sl-text-xs);
+  }
+
+  .pg-diag-message {
+    display: block;
+    margin-top: 0.25rem;
+  }
+
+  .pg-diag-where,
+  .pg-diag-hint {
+    display: block;
+    margin-top: 0.25rem;
+    color: var(--sl-color-text);
+    font-size: var(--sl-text-xs);
+  }
+
+  .pg-diag-empty {
+    color: var(--sl-color-text);
+  }
+
+  .pg-about ul {
+    display: grid;
+    gap: 0.5rem;
+    margin: 0;
+    padding-left: 1.25rem;
+  }
+
+  .pg-about li {
+    line-height: 1.55;
+  }
+
+  @media (max-width: 60rem) {
+    .pg-layout {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

@@ -1,0 +1,96 @@
+---
+import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
+import { withBase } from "../data/site.mjs";
+---
+
+<StarlightPage
+  frontmatter={{
+    title: "Page not found",
+    template: "splash",
+    pagefind: false,
+    head: [{ tag: "meta", attrs: { name: "robots", content: "noindex" } }],
+  }}
+  hasSidebar={false}
+>
+  <div class="rs-notfound">
+    <p class="rs-code">404</p>
+    <h1>That page is not here.</h1>
+    <p>
+      The link may be old, or the page may have moved. The documentation index
+      is the fastest way back.
+    </p>
+    <div class="rs-actions">
+      <a class="rs-button rs-button-primary" href={withBase("/")}>Home</a>
+      <a class="rs-button" href={withBase("/reference/")}>Documentation</a>
+      <a class="rs-button rs-button-quiet" href={withBase("/guide/install/")}>Install</a>
+    </div>
+  </div>
+</StarlightPage>
+
+<style>
+  .rs-notfound {
+    max-width: 42rem;
+    margin: 3rem auto;
+    text-align: center;
+  }
+
+  .rs-code {
+    margin: 0;
+    color: var(--sl-color-accent-high);
+    font-size: clamp(3rem, 12vw, 6rem);
+    font-weight: 700;
+    letter-spacing: -0.05em;
+    line-height: 1;
+  }
+
+  .rs-notfound h1 {
+    margin: 1rem 0 0.75rem;
+    font-size: clamp(1.6rem, 4vw, 2.25rem);
+  }
+
+  .rs-notfound p {
+    color: var(--sl-color-text);
+    line-height: 1.6;
+  }
+
+  .rs-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    justify-content: center;
+    margin-top: 1.5rem;
+  }
+
+  .rs-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.75rem;
+    padding: 0.6rem 1.1rem;
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.5rem;
+    color: var(--sl-color-text);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .rs-button:hover {
+    border-color: var(--sl-color-accent-high);
+    color: var(--sl-color-text-accent);
+  }
+
+  .rs-button-primary {
+    border-color: var(--sl-color-accent);
+    background: var(--sl-color-accent);
+    color: #fff;
+  }
+
+  .rs-button-primary:hover {
+    background: var(--sl-color-accent-high);
+    color: var(--sl-color-black);
+  }
+
+  .rs-button-quiet {
+    border-color: transparent;
+  }
+</style>
