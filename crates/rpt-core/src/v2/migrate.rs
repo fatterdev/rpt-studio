@@ -14,10 +14,10 @@ use std::fmt;
 
 use crate::v2::assets::migrated_asset_path;
 use crate::v2::{
-    validate, BarcodeDef, BarcodeSymbology, ChartDef, ChartKind, ChartSeries, ConditionSpec,
-    DataSource, Field, FieldFormat, FormatKind, GroupDef, ImageFit, ImageSpec, Meta, Node,
-    NodeData, PageSetup, ProjectIr, RepeatSpec, TableCell, TableDef, TableRow, TotalDef,
-    SCHEMA_URL, SCHEMA_VERSION,
+    BarcodeDef, BarcodeSymbology, ChartDef, ChartKind, ChartSeries, ConditionSpec, DataSource,
+    Field, FieldFormat, FormatKind, GroupDef, ImageFit, ImageSpec, Meta, Node, NodeData, PageSetup,
+    ProjectIr, RepeatSpec, SCHEMA_URL, SCHEMA_VERSION, TableCell, TableDef, TableRow, TotalDef,
+    validate,
 };
 use crate::{Binding, Condition, FieldType, Repeat, SectionRole, Visibility};
 
@@ -151,6 +151,7 @@ pub fn migrate(legacy: &crate::ProjectIr) -> Result<Migrated, MigrateError> {
                 label: field.label.clone(),
                 description: None,
                 source_id: None,
+                model_path: None,
                 format: field.format.as_ref().map(|format| FieldFormat {
                     kind: match format.kind {
                         crate::FormatKind::Number => FormatKind::Number,
@@ -158,6 +159,8 @@ pub fn migrate(legacy: &crate::ProjectIr) -> Result<Migrated, MigrateError> {
                         crate::FormatKind::Boolean => FormatKind::Boolean,
                     },
                     pattern: format.pattern.clone(),
+                    suppress_if_zero: format.suppress_if_zero,
+                    reverse_sign: format.reverse_sign,
                 }),
                 prompt: field.prompt.clone(),
                 default: field.default.clone(),
@@ -176,6 +179,7 @@ pub fn migrate(legacy: &crate::ProjectIr) -> Result<Migrated, MigrateError> {
                 reset_on: total.reset_on.clone(),
             })
             .collect(),
+        variables: Vec::new(),
         losses: legacy.losses.clone(),
         decisions: legacy.decisions.clone(),
     };
@@ -257,7 +261,8 @@ fn migrate_node(node: &crate::Node, context: &Context<'_>) -> Result<Node, Migra
             }
         })?;
         out.image = Some(ImageSpec {
-            source: path.clone(),
+            source: Some(path.clone()),
+            path: None,
             fit: Some(ImageFit::Contain),
         });
     }
@@ -293,6 +298,7 @@ fn migrate_node(node: &crate::Node, context: &Context<'_>) -> Result<Node, Migra
                     agg: series.agg.clone(),
                 })
                 .collect(),
+            empty: chart.empty,
         });
     }
     Ok(out)
@@ -346,8 +352,19 @@ fn migrate_repeat(repeat: &Repeat, context: &Context<'_>) -> Result<RepeatSpec, 
                 Ok(GroupDef {
                     id: group.id.clone(),
                     key_path: group.key_path.clone(),
+                    // The legacy model has no period bucket; v1 files keep the
+                    // plain field-value key.
+                    period: group.period,
                     sort_dir: group.sort_dir.clone(),
                     repeat_header: group.repeat_header,
+                    // The legacy model has no group pagination options; a
+                    // migrated document keeps the paginator defaults.
+                    keep_together: None,
+                    visible_groups_per_page: None,
+                    start_new_page: None,
+                    union: None,
+                    min_height_to_start_new_page: None,
+                    reset_page_number: None,
                     header: match &group.header {
                         Some(band) => Some(migrate_node(band, context)?),
                         None => None,

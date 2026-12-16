@@ -65,10 +65,64 @@ pub enum Op {
     /// One filled polygon (D014 / WP10, docs/FORMAT.md §Chart): the pie
     /// slices — top-based points, closed and filled with one color (the
     /// polygonal approximation of the SVG arc the HTML surface draws).
-    Polygon {
-        points: Vec<(f64, f64)>,
+    Polygon { points: Vec<(f64, f64)>, color: Rgb },
+    /// One rotated text placement (PR3, docs/FORMAT.md §Layout behavior
+    /// tokens): the same slot as [`Op::Text`] with the text matrix rotated by
+    /// `rotation` degrees counter-clockwise (0|90|180|270). The origin is the
+    /// rotated baseline start in top-based page coordinates.
+    TextRotated {
+        face: Face,
+        size: f64,
+        x: f64,
+        y: f64,
+        bytes: Vec<u8>,
         color: Rgb,
+        letter_spacing: f64,
+        rotation: u16,
     },
+    /// One vector path (PR3): rounded-rectangle fills/strokes and the drop
+    /// shadow. Segments are top-based page coordinates.
+    Path(Path),
+}
+
+/// One path segment (top-based page coordinates).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PathSeg {
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Line {
+        x: f64,
+        y: f64,
+    },
+    /// Cubic bezier: two control points then the end point.
+    Curve {
+        c1x: f64,
+        c1y: f64,
+        c2x: f64,
+        c2y: f64,
+        x: f64,
+        y: f64,
+    },
+}
+
+/// A stroked path outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathStroke {
+    pub width: f64,
+    pub color: Rgb,
+    pub dash: Option<Dash>,
+}
+
+/// One vector path: an optional fill (with an optional constant alpha) and/or
+/// an optional stroke. The fill closes the subpath before painting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Path {
+    pub segments: Vec<PathSeg>,
+    pub fill: Option<Rgb>,
+    pub fill_alpha: Option<f64>,
+    pub stroke: Option<PathStroke>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,8 +133,27 @@ pub struct PageContent {
     pub foreground: Vec<Op>,
 }
 
+/// One deterministic PDF bookmark (D020 / WP41): a section title and the
+/// zero-based page it starts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfOutline {
+    pub title: String,
+    pub page: usize,
+}
+
+/// The document metadata the writer embeds (`/Info`), all optional except the
+/// title. No timestamp is ever written.
+#[derive(Debug, Clone, Default)]
+pub struct PdfMeta {
+    pub title: String,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub outlines: Vec<PdfOutline>,
+}
+
 /// Encode text as WinAnsi bytes (the base-14 encoding used by the writer).
-/// Characters with no WinAnsi byte become `?` and are counted — the honesty
+/// Characters with no WinAnsi byte become `?` and are counted - the PDF
 /// rule makes the substitution observable through `warnings`.
 pub struct Encoded {
     pub bytes: Vec<u8>,
@@ -272,6 +345,112 @@ fn content_stream(
                     escape_string(bytes)
                 ));
             }
+            Op::TextRotated {
+                face,
+                size,
+                x,
+                y,
+                bytes,
+                color: c,
+                letter_spacing,
+                rotation,
+            } => {
+                let Some(id) = font_id(*face) else {
+                    continue;
+                };
+                // PDF's `Tm` maps text space to page space: the text x-axis is
+                // the baseline direction, the y-axis the glyph up direction.
+                // 90° CCW reads bottom-to-top (up / left), 270° reads
+                // top-to-bottom (down / right), 180° is upside down.
+                let (a, b, c_, d) = match rotation % 360 {
+                    90 => (0, 1, -1, 0),
+                    180 => (-1, 0, 0, -1),
+                    270 => (0, -1, 1, 0),
+                    _ => (1, 0, 0, 1),
+                };
+                s.push_str(&format!(
+                    "BT /F{id} {} Tf {} rg {} Tc {a} {b} {c_} {d} {} {} Tm ({}) Tj ET\n",
+                    num(*size),
+                    color(*c),
+                    num(*letter_spacing),
+                    num(*x),
+                    num(page_h - y),
+                    escape_string(bytes)
+                ));
+            }
+            Op::Path(path) => {
+                for segment in &path.segments {
+                    match segment {
+                        PathSeg::Move { x, y } => {
+                            s.push_str(&format!("{} {} m ", num(*x), num(page_h - y)));
+                        }
+                        PathSeg::Line { x, y } => {
+                            s.push_str(&format!("{} {} l ", num(*x), num(page_h - y)));
+                        }
+                        PathSeg::Curve {
+                            c1x,
+                            c1y,
+                            c2x,
+                            c2y,
+                            x,
+                            y,
+                        } => {
+                            s.push_str(&format!(
+                                "{} {} {} {} {} {} c ",
+                                num(*c1x),
+                                num(page_h - c1y),
+                                num(*c2x),
+                                num(page_h - c2y),
+                                num(*x),
+                                num(page_h - y)
+                            ));
+                        }
+                    }
+                }
+                let fill = path.fill;
+                let stroke = path.stroke;
+                if let Some(fill) = fill {
+                    if path.fill_alpha.is_some() {
+                        s.push_str("q /GS1 gs ");
+                    }
+                    s.push_str(&format!("h {} rg ", color(fill)));
+                    if let Some(stroke) = stroke {
+                        // Fill and stroke in one paint (the current path is
+                        // consumed by `f`/`S` separately).
+                        s.push_str(&format!(
+                            "{} RG {} w ",
+                            color(stroke.color),
+                            num(stroke.width)
+                        ));
+                        if let Some(Dash(on, off)) = stroke.dash {
+                            s.push_str(&format!("[{} {}] 0 d ", num(on), num(off)));
+                        }
+                        s.push('B');
+                    } else {
+                        s.push('f');
+                    }
+                    if path.fill_alpha.is_some() {
+                        s.push_str(" Q");
+                    }
+                    s.push('\n');
+                    if stroke.is_some() {
+                        s.push_str("[] 0 d\n");
+                    }
+                } else if let Some(stroke) = stroke {
+                    s.push_str(&format!(
+                        "{} RG {} w ",
+                        color(stroke.color),
+                        num(stroke.width)
+                    ));
+                    if let Some(Dash(on, off)) = stroke.dash {
+                        s.push_str(&format!("[{} {}] 0 d ", num(on), num(off)));
+                    }
+                    s.push_str("S\n");
+                    if stroke.dash.is_some() {
+                        s.push_str("[] 0 d\n");
+                    }
+                }
+            }
             Op::Image { x, y, w, h, image } => {
                 let Some(id) = image_id(image) else {
                     continue;
@@ -294,7 +473,7 @@ fn content_stream(
 /// asset ids to decoded media; only ids referenced by an `Op::Image` become
 /// XObjects, numbered in first-use order.
 pub fn finish(
-    title: &str,
+    meta: &PdfMeta,
     pages: &[(f64, f64, PageContent)],
     images: &std::collections::BTreeMap<String, PdfImage>,
 ) -> Vec<u8> {
@@ -302,10 +481,12 @@ pub fn finish(
     let mut used: Vec<Face> = Vec::new();
     for (_, _, page) in pages {
         for op in page.background.iter().chain(page.foreground.iter()) {
-            if let Op::Text { face, .. } = op {
-                if !used.contains(face) {
-                    used.push(*face);
-                }
+            let face = match op {
+                Op::Text { face, .. } | Op::TextRotated { face, .. } => Some(*face),
+                _ => None,
+            };
+            if let Some(face) = face.filter(|face| !used.contains(face)) {
+                used.push(face);
             }
         }
     }
@@ -313,10 +494,11 @@ pub fn finish(
     let mut used_images: Vec<String> = Vec::new();
     for (_, _, page) in pages {
         for op in page.background.iter().chain(page.foreground.iter()) {
-            if let Op::Image { image, .. } = op {
-                if !used_images.contains(image) && images.contains_key(image) {
-                    used_images.push(image.clone());
-                }
+            if let Op::Image { image, .. } = op
+                && !used_images.contains(image)
+                && images.contains_key(image)
+            {
+                used_images.push(image.clone());
             }
         }
     }
@@ -347,6 +529,19 @@ pub fn finish(
             Some(id)
         })
         .collect();
+    let image_object_count: u32 = used_images
+        .iter()
+        .map(|image| {
+            if smask_of(images, image).is_some() {
+                2
+            } else {
+                1
+            }
+        })
+        .sum();
+    // D020 / WP41: the outline objects follow the image XObjects. Their numbers
+    // are fixed before the Catalog is written so `/Outlines` can point at them.
+    let outline_root = image_base + image_object_count;
     // Object bodies are bytes: image streams carry raw media data.
     let mut objects: Vec<Vec<u8>> = Vec::new();
     fn push(objects: &mut Vec<Vec<u8>>, body: String) {
@@ -357,9 +552,14 @@ pub fn finish(
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", page_base + i as u32 * 2))
         .collect();
+    let outlines_entry = if meta.outlines.is_empty() {
+        String::new()
+    } else {
+        format!(" /Outlines {outline_root} 0 R")
+    };
     push(
         &mut objects,
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Catalog /Pages 2 0 R{outlines_entry} >>"),
     );
     push(
         &mut objects,
@@ -369,14 +569,37 @@ pub fn finish(
             pages.len()
         ),
     );
-    let title_enc = encode_winansi(title);
-    push(
-        &mut objects,
-        format!(
-            "<< /Title ({}) /Producer (rpt-studio runtime) >>",
-            escape_string(&title_enc.bytes)
-        ),
+    let title_enc = encode_winansi(&meta.title);
+    let mut info = format!(
+        "<< /Title ({}) /Producer (rpt-studio runtime)",
+        escape_string(&title_enc.bytes)
     );
+    if let Some(author) = meta
+        .author
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let encoded = encode_winansi(author);
+        info.push_str(&format!(" /Author ({})", escape_string(&encoded.bytes)));
+    }
+    if let Some(subject) = meta
+        .subject
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let encoded = encode_winansi(subject);
+        info.push_str(&format!(" /Subject ({})", escape_string(&encoded.bytes)));
+    }
+    if let Some(keywords) = meta
+        .keywords
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let encoded = encode_winansi(keywords);
+        info.push_str(&format!(" /Keywords ({})", escape_string(&encoded.bytes)));
+    }
+    info.push_str(" >>");
+    push(&mut objects, info);
 
     for (i, face) in used.iter().enumerate() {
         let _obj = font_base + i as u32;
@@ -429,9 +652,24 @@ pub fn finish(
                 xobject_dict.push_str(&format!("/Im{} {} 0 R ", idx + 1, image_object_ids[idx]));
             }
         }
+        // The drop-shadow preset (PR3) paints through one constant-alpha
+        // ExtGState; only pages that carry a translucent fill declare it.
+        let alpha = page
+            .background
+            .iter()
+            .chain(page.foreground.iter())
+            .find_map(|op| match op {
+                Op::Path(path) => path.fill_alpha,
+                _ => None,
+            });
+        let extgstate = match alpha {
+            Some(alpha) => format!("/ExtGState << /GS1 << /ca {} >> >> ", num(alpha)),
+            None => String::new(),
+        };
         let resources = format!(
-            "<< /Font << {} >> {}>>",
+            "<< /Font << {} >> {}{}>>",
             font_dict.trim_end(),
+            extgstate,
             if xobject_dict.is_empty() {
                 String::new()
             } else {
@@ -542,6 +780,34 @@ pub fn finish(
         }
     }
 
+    // D020 / WP41: deterministic outline objects (document order, page /Fit).
+    if !meta.outlines.is_empty() {
+        let count = meta.outlines.len() as u32;
+        let first = outline_root + 1;
+        let last = outline_root + count;
+        push(
+            &mut objects,
+            format!("<< /Type /Outlines /First {first} 0 R /Last {last} 0 R /Count {count} >>"),
+        );
+        for (index, outline) in meta.outlines.iter().enumerate() {
+            let page_index = outline.page.min(pages.len().saturating_sub(1));
+            let page_obj = page_base + page_index as u32 * 2;
+            let title = encode_winansi(&outline.title);
+            let mut body = format!(
+                "<< /Title ({}) /Parent {outline_root} 0 R /Dest [ {page_obj} 0 R /Fit ]",
+                escape_string(&title.bytes)
+            );
+            if index > 0 {
+                body.push_str(&format!(" /Prev {} 0 R", outline_root + index as u32));
+            }
+            if index + 1 < meta.outlines.len() {
+                body.push_str(&format!(" /Next {} 0 R", outline_root + index as u32 + 2));
+            }
+            body.push_str(" >>");
+            push(&mut objects, body);
+        }
+    }
+
     // Assemble the file with a classic xref table.
     let mut out = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -592,7 +858,9 @@ mod tests {
         let enc = encode_winansi("àéè ü ñ — … €");
         assert_eq!(
             enc.bytes,
-            vec![0xE0, 0xE9, 0xE8, 32, 0xFC, 32, 0xF1, 32, 0x97, 32, 0x85, 32, 0x80]
+            vec![
+                0xE0, 0xE9, 0xE8, 32, 0xFC, 32, 0xF1, 32, 0x97, 32, 0x85, 32, 0x80
+            ]
         );
         assert_eq!(enc.unsupported, 0);
     }
@@ -615,7 +883,14 @@ mod tests {
     #[test]
     fn minimal_document_is_valid_shape() {
         let page = (595.28, 841.89, PageContent::default());
-        let bytes = finish("t", &[page], &std::collections::BTreeMap::new());
+        let bytes = finish(
+            &PdfMeta {
+                title: "t".to_string(),
+                ..Default::default()
+            },
+            &[page],
+            &std::collections::BTreeMap::new(),
+        );
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.ends_with("%%EOF\n"));

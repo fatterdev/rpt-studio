@@ -3,6 +3,15 @@
 // core and feeds the report here; the Problems tree and the canvas inline
 // markers both read the same normalized items.
 import type { CoreFinding, CoreValidationReport } from "./coreWasm";
+import type { ProjectIR } from "./ir";
+import { walkNodes } from "./ir";
+import {
+  MAX_ASSET_BYTES,
+  formatBytes,
+  isPdfSafeFormat,
+  missingAssetPaths,
+  sniffImage,
+} from "./assets";
 import { translator } from "./i18n";
 import type { Catalog, Locale } from "./i18n";
 
@@ -80,6 +89,114 @@ function item(finding: CoreFinding, index: number): ProblemItem {
 /** Errors first, then warnings, each in the core's report order. */
 export function problemsFromReport(report: CoreValidationReport): ProblemItem[] {
   return [...report.errors, ...report.warnings].map(item);
+}
+
+/** One schema/model binding finding (the shared `BindingDiagnostic` shape,
+ * structurally typed so this module stays independent of the model helpers). */
+export interface BindingProblem {
+  code: string;
+  severity: ProblemSeverity;
+  message: string;
+  path?: string;
+  nodeId?: string;
+}
+
+/**
+ * Model binding findings (D019 / DM3) as Problems items. A schema-invalid
+ * binding is an error: it is never downgraded to a silent warning.
+ */
+export function problemsFromBindings(
+  diagnostics: BindingProblem[]
+): ProblemItem[] {
+  return diagnostics.map((entry, index) => ({
+    id: `${entry.severity}:${entry.code}:${entry.path ?? entry.nodeId ?? index}`,
+    severity: entry.severity,
+    code: entry.code,
+    message: entry.message,
+    path: entry.path,
+    nodeId: entry.nodeId,
+    detail: [
+      `Code: ${entry.code}`,
+      entry.path ? `Path: ${entry.path}` : undefined,
+      entry.nodeId ? `Block: ${entry.nodeId}` : undefined,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  }));
+}
+
+/**
+ * Image asset findings (D020 / WP33). The asset map is the reportset's truth:
+ * a referenced path with no bytes is `asset.missing` (error, D018), a format
+ * the PDF writer cannot embed is `asset.encoding` (warning: HTML renders it),
+ * and an oversized companion is `asset.tooLarge` (warning). Every item carries
+ * the image node so the Problems view and the canvas markers can jump to it.
+ */
+export function problemsFromAssets(
+  ir: ProjectIR,
+  assets: Record<string, string>
+): ProblemItem[] {
+  const items: ProblemItem[] = [];
+  const missing = new Set(missingAssetPaths(ir, assets));
+  walkNodes(ir, (node) => {
+    if (node.kind !== "image") {
+      return;
+    }
+    const source = node.image?.source;
+    if (!source || source.startsWith("data:")) {
+      return;
+    }
+    const detail = (code: string, extra: string[]): string =>
+      [`Code: ${code}`, `Image: ${source}`, `Block: ${node.id}`, ...extra]
+        .filter(Boolean)
+        .join("\n");
+    if (missing.has(source)) {
+      items.push({
+        id: `error:asset.missing:${node.id}`,
+        severity: "error",
+        code: "asset.missing",
+        message: `image "${source}" is not in the reportset`,
+        path: source,
+        nodeId: node.id,
+        hint: "Choose image…",
+        detail: detail("asset.missing", ["Hint: Choose the image again or restore the file."]),
+      });
+      return;
+    }
+    const encoded = assets[source] ?? "";
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.length > MAX_ASSET_BYTES) {
+      items.push({
+        id: `warning:asset.tooLarge:${node.id}`,
+        severity: "warning",
+        code: "asset.tooLarge",
+        message: `image "${source}" is ${formatBytes(bytes.length)} (limit ${formatBytes(MAX_ASSET_BYTES)})`,
+        path: source,
+        nodeId: node.id,
+        detail: detail("asset.tooLarge", [
+          `Size: ${formatBytes(bytes.length)}`,
+          `Limit: ${formatBytes(MAX_ASSET_BYTES)}`,
+        ]),
+      });
+    }
+    const sniffed = sniffImage(bytes);
+    if (sniffed && !isPdfSafeFormat(sniffed.format)) {
+      items.push({
+        id: `warning:asset.encoding:${node.id}`,
+        severity: "warning",
+        code: "asset.encoding",
+        message: `${sniffed.format.toUpperCase()} images render in HTML but not in PDF`,
+        path: source,
+        nodeId: node.id,
+        hint: "Use PNG, JPEG or BMP for PDF output.",
+        detail: detail("asset.encoding", [
+          `Format: ${sniffed.format}`,
+          "Hint: use PNG, JPEG or BMP for PDF output.",
+        ]),
+      });
+    }
+  });
+  return items;
 }
 
 export function groupProblems(items: ProblemItem[], locale: Locale = "en"): ProblemGroup[] {

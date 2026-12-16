@@ -17,8 +17,19 @@ function check(name, cond) {
   }
 }
 
-const exp = (id, ir, options) =>
+const raw = (id, ir, options) =>
   JSON.parse(wasm.export_report(JSON.stringify(ir), id, JSON.stringify(options ?? {})));
+
+// The structured result (D018 / CE5): a construct error fails the export.
+const exp = (id, ir, options) => {
+  const result = raw(id, ir, options);
+  if (!result.ok) {
+    throw new Error(
+      `${id}: ${result.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`
+    );
+  }
+  return result.files;
+};
 
 const fixture = JSON.parse(
   fs.readFileSync(path.join(repoRoot, "samples", "blank", "report.rpts"), "utf8")
@@ -122,35 +133,20 @@ check(
     .content.includes("namespace Acme.Print;")
 );
 
-// --- Synthetic IR: unbound nodes, styleHints, custom page size ---------------
+// --- Synthetic IR: styleHints, custom page size -----------------------------
 const custom = JSON.parse(JSON.stringify(fixture));
 custom.pageSetup.size = { width: 210, height: 297 };
 custom.pageSetup.margins = { top: 10, right: 10, bottom: 10, left: 10 };
-custom.document.children.push({ id: "looseField", kind: "field" });
 custom.document.children.push({
   id: "styledTitle",
   kind: "text",
   text: 'Hi <there> & "friends"',
-  // Closed styleHints struct: the legacy map keys
+  // WP6 closed styleHints struct (EXECUTIVE-PLAN §3.5): the pre-WP6 map keys
   // (textAlign, marginTop…) no longer read — struct keys only.
   styleHints: { fontSize: 14, hAlign: "center", color: "#036", bold: true },
 });
-custom.document.children.push({
-  id: "looseRepeat",
-  kind: "repeat",
-  children: [{ id: "looseChild", kind: "text", text: "once" }],
-});
 
 const hbs2 = exp("handlebars", custom).find((f) => f.path === "report.hbs").content;
-check(
-  "unbound field placeholder (hbs)",
-  hbs2.includes('<!-- rpt-studio: field "looseField" is not bound to a data field -->')
-);
-check(
-  "unbound repeat placeholder (hbs)",
-  hbs2.includes('<!-- rpt-studio: repeat "looseRepeat" has no collectionPath; rendering children once -->') &&
-    hbs2.includes(">once</p>")
-);
 check(
   "styleHints to inline css (hbs)",
   hbs2.includes("font-size: 14pt; font-weight: 700; text-align: center; color: #036")
@@ -167,16 +163,37 @@ check(
 const rz2 = exp("razor", custom);
 const cshtml2 = rz2.find((f) => f.path === "Report.cshtml").content;
 check(
-  "unbound placeholders (razor)",
-  cshtml2.includes('@* rpt-studio: field "looseField" is not bound to a data field *@') &&
-    cshtml2.includes('rpt-studio: repeat "looseRepeat" has no collectionPath')
-);
-check(
   "styleHints to inline css (razor)",
   cshtml2.includes("font-size: 14pt; font-weight: 700; text-align: center; color: #036")
 );
 
-// WP6 honesty: the retired styleHints sinks (`margin*`, `width`, `display`)
+// D018 / CE5: an unbound field / repeat without a collection is a structured
+// error — the export fails and emits no files (no comment placeholder).
+const strictCustom = JSON.parse(JSON.stringify(custom));
+strictCustom.document.children.push({ id: "looseField", kind: "field" });
+strictCustom.document.children.push({
+  id: "looseRepeat",
+  kind: "repeat",
+  children: [{ id: "looseChild", kind: "text", text: "once" }],
+});
+const strictResult = raw("handlebars", strictCustom);
+check("unbound field fails the export", strictResult.ok === false && strictResult.files.length === 0);
+check(
+  "unbound field error code",
+  strictResult.errors.some((error) => error.code === "field.unbound" && error.nodeId === "looseField")
+);
+check(
+  "repeat without collection error code",
+  strictResult.errors.some(
+    (error) => error.code === "repeat.collection" && error.nodeId === "looseRepeat"
+  )
+);
+check(
+  "no placeholder comment in the failed export",
+  !JSON.stringify(strictResult.files).includes("rpt-studio:")
+);
+
+// WP6 strictness: the retired styleHints sinks (`margin*`, `width`, `display`)
 // and unknown keys fail the read loudly - the export rejects the IR instead of
 // silently dropping the declaration.
 const retired = JSON.parse(JSON.stringify(fixture));
@@ -205,13 +222,7 @@ condIr.fields.push(
 );
 condIr.document.children.push(
   { id: "ifVip", kind: "conditional", children: [{ id: "vipNote", kind: "text", text: "VIP" }] },
-  { id: "ifPaid", kind: "conditional", children: [{ id: "paidNote", kind: "text", text: "paid" }] },
-  {
-    id: "ifQty",
-    kind: "conditional",
-    children: [{ id: "qtyNote", kind: "text", text: "ten" }],
-  },
-  { id: "looseCond", kind: "conditional", children: [{ id: "looseNote", kind: "text", text: "fallback" }] }
+  { id: "ifPaid", kind: "conditional", children: [{ id: "paidNote", kind: "text", text: "paid" }] }
 );
 condIr.document.children.find((n) => n.id === "itemsBlock").children.push({
   id: "ifQtyNode",
@@ -234,13 +245,20 @@ check(
     hbs3t.includes("{{/if}}")
 );
 check(
-  "conditional: unbound renders children once (hbs)",
-  hbs3t.includes('<!-- rpt-studio: condition "looseCond" is unbound (no conditions entry); rendering children once -->') &&
-    hbs3t.includes(">fallback</p>")
-);
-check(
   "conditional: helper requirement documented (hbs)",
   hbs3.find((f) => f.path === "README.md").content.includes("Handlebars.registerHelper('eq'")
+);
+
+// D018 / CE5: every helper the generated template calls is documented for the
+// host — the template never carries a helper call that cannot be resolved.
+const hbsReadme = hbs3.find((f) => f.path === "README.md").content;
+const helperCalls = new Set(
+  [...hbs3t.matchAll(/\(([a-z][a-z0-9-]*)\s/g)].map((match) => match[1])
+);
+check(
+  "conditional: every emitted helper is documented (hbs)",
+  [...helperCalls].every((helper) => hbsReadme.includes(helper)),
+  [...helperCalls].join(",")
 );
 
 const rz3 = exp("razor", condIr);
@@ -251,9 +269,22 @@ check(
     cshtml3.includes("@if (Model.Customer.Status == \"paid\")") &&
     cshtml3.includes("@if (item.Qty == 10m)")
 );
+
+// D018 / CE5: an unbound conditional is a structured error — no comment and
+// no children-once fallback.
+const strictCond = JSON.parse(JSON.stringify(condIr));
+strictCond.document.children.push({
+  id: "looseCond",
+  kind: "conditional",
+  children: [{ id: "looseNote", kind: "text", text: "fallback" }],
+});
+const strictCondResult = raw("handlebars", strictCond);
 check(
-  "conditional: unbound placeholder (razor)",
-  cshtml3.includes('rpt-studio: condition "looseCond" is unbound')
+  "unbound conditional fails the export",
+  strictCondResult.ok === false &&
+    strictCondResult.errors.some(
+      (error) => error.code === "condition.unbound" && error.nodeId === "looseCond"
+    )
 );
 
 const lq = exp("liquid", condIr);
@@ -277,10 +308,6 @@ check(
   lqt.includes("@page") && lqt.includes('content: "{{reportName}}"') && lqt.includes("counter(page)")
 );
 check("liquid: no razor syntax", !lqt.includes("@Model") && !lqt.includes("{%#"));
-check(
-  "liquid: unbound renders children once",
-  lqt.includes('<!-- rpt-studio: condition "looseCond" is unbound (no conditions entry); rendering children once -->')
-);
 const liquidSample = JSON.parse(lq.find((f) => f.path === "sample-data.json").content);
 check("liquid: sample-data reportName", liquidSample.reportName === "Blank report");
 
@@ -317,10 +344,6 @@ check("vue: text nodes are v-pre", vue.includes("<p v-pre class=\"rs-text\""));
 check(
   "vue: @page css with literal reportName header",
   vue.includes("@page") && vue.includes('content: "Blank report"') && vue.includes("counter(page)")
-);
-check(
-  "vue: unbound renders children once",
-  vue.includes('<!-- rpt-studio: condition "looseCond" is unbound (no conditions entry); rendering children once -->')
 );
 
 // --- Registry ----------------------------------------------------------------

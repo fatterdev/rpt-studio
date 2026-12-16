@@ -216,7 +216,7 @@ function App() {
     <div className="rs-losses">
       <header className="rs-losses-header">
         <div className="rs-losses-title">{ir.meta.name}</div>
-        <div className="rs-losses-meta">
+        <div className="rs-losses-meta" aria-live="polite" aria-atomic="true">
           {importer ? <span>{importer}</span> : <span>{t("handWritten")}</span>}
           <span>{t("needsAttention", { count: openCount })}</span>
           <span>{t("notPortable", { count: outCount })}</span>
@@ -263,7 +263,11 @@ function App() {
         </label>
       </div>
 
-      {notice ? <div className="rs-losses-notice">{notice}</div> : null}
+      {notice ? (
+        <div className="rs-losses-notice" role="status" aria-live="polite">
+          {notice}
+        </div>
+      ) : null}
 
       {entries.length === 0 ? (
         <div className="rs-losses-empty">{t("emptyLedger")}</div>
@@ -424,7 +428,11 @@ function App() {
                         onChange={(e) => setPatchText(e.target.value)}
                       />
                     )}
-                    {patchError ? <div className="rs-loss-error">{patchError}</div> : null}
+                    {patchError ? (
+                      <div className="rs-loss-error" role="alert">
+                        {patchError}
+                      </div>
+                    ) : null}
                     <div className="rs-loss-actions">
                       <button type="button" onClick={() => applyResolve(entry)}>
                         {mode === "form" ? t("applyFix") : t("applyJson")}

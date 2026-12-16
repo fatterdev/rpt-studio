@@ -53,7 +53,7 @@ fn probe_accepts_repx_and_rejects_other_xml() {
 #[test]
 fn probe_decodes_bom() {
     let bom =
-        format!("\u{feff}<XtraReportsLayoutSerializer><Bands/></XtraReportsLayoutSerializer>");
+        "\u{feff}<XtraReportsLayoutSerializer><Bands/></XtraReportsLayoutSerializer>".to_string();
     assert!(probe_repx(bom.as_bytes()).is_ok());
 }
 
@@ -138,7 +138,7 @@ fn imports_end_to_end() {
   <StylePriority Ref="36" Name="DetailData1" UseBackColor="False" />
 </XtraReportsLayoutSerializer>"##;
 
-    let out = import(&xml);
+    let out = import(xml);
     let ir = &out.ir;
     common::validate(ir);
 
@@ -154,14 +154,18 @@ fn imports_end_to_end() {
             .iter()
             .any(|f| f.path == "employees.Floor" && f.kind == FieldType::String)
     );
-    assert!(ir.fields.iter().any(|f| f.path == "employees.Office"));
+    assert!(
+        ir.fields
+            .iter()
+            .any(|f| f.path == "employees.Person.Office")
+    );
     assert!(ir.fields.iter().any(|f| f.path == "employees.PersonName"));
 
     let repeat = common::first_repeat(ir).unwrap();
     assert_eq!(repeat.collection_path, "Employees");
     assert_eq!(repeat.alias, "employees");
     assert!(common::data_paths(ir).contains(&"employees.Floor"));
-    assert!(common::data_paths(ir).contains(&"employees.Office"));
+    assert!(common::data_paths(ir).contains(&"employees.Person.Office"));
 
     // Page numbers: XRPageInfo in the bottom margin band; DateTime dropped;
     // the page kind became the WP6 {page} / {pages} template (bool dead).
@@ -197,7 +201,7 @@ fn imports_end_to_end() {
     assert_eq!(repeat_children.len(), 4);
     assert_eq!(children[3].kind, NodeKind::Section); // ReportFooterBand
 
-    // Loss ledger honesty.
+    // Loss ledger.
     let connections = losses_of(&out, "loss.data.connections");
     assert!(
         messages(&connections)
@@ -216,12 +220,36 @@ fn imports_end_to_end() {
     assert!(losses_of(&out, "loss.group.key").is_empty());
     assert!(losses_of(&out, "loss.group.bands").is_empty());
     let relations = losses_of(&out, "loss.data.relations");
-    assert!(
-        messages(&relations)
-            .iter()
-            .any(|m| m.contains("reference '[Person.Office]' approximated as field 'Office'")),
-        "{relations:?}"
+    assert!(relations.is_empty(), "{relations:?}");
+    // CE2: the relation path stays whole — the field binds
+    // `employees.Person.Office` and the source model nests the `Person`
+    // object with its `Office` leaf.
+    let office = ir
+        .fields
+        .iter()
+        .find(|f| f.path == "employees.Person.Office")
+        .expect("relation field");
+    assert_eq!(office.source_id.as_deref(), Some("Employees"));
+    assert_eq!(
+        office.model_path.as_deref(),
+        Some("Employees.Person.Office")
     );
+    let model = ir
+        .data_sources
+        .iter()
+        .find(|s| s.id == "Employees")
+        .and_then(|s| s.model.as_ref())
+        .expect("data member model");
+    let item = model.root.item.as_ref().expect("row item");
+    let person = item
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.name == "Person")
+        .expect("relation object");
+    assert_eq!(person.kind, rpt_core::v2::ModelKind::Object);
+    assert_eq!(person.children.as_ref().unwrap()[0].name, "Office");
     let compound = losses_of(&out, "loss.formula.compound");
     // WP5: compounds and mixed controls lower to script bindings — the
     // compound family keeps no row and no literal is lost.
@@ -250,40 +278,48 @@ fn imports_end_to_end() {
 
 #[test]
 fn page_setup_defaults_and_fallbacks() {
-    let missing = import("<XtraReportsLayoutSerializer><Bands/></XtraReportsLayoutSerializer>");
+    // The `Bands` element is required (a missing one is `import.no-body`);
+    // the page attributes are optional and the letter default is a warning.
+    let missing = import(
+        r#"<XtraReportsLayoutSerializer><Bands><Item1 ControlType="DetailBand" Name="Detail"><Controls><Item1 ControlType="XRLabel" Name="l1" Text="Hi" /></Controls></Item1></Bands></XtraReportsLayoutSerializer>"#,
+    );
     assert_eq!(
         missing.ir.page_setup.size,
         PageSize::Preset(PresetSize::Letter)
     );
-    let missing_fallback = losses_of(&missing, "loss.decode.fallback");
     assert!(
-        messages(&missing_fallback)
+        missing
+            .diagnostics
             .iter()
-            .any(|m| m.contains("PageWidth attribute missing; 8.5in (letter) assumed")),
-        "{missing_fallback:?}"
+            .any(|d| d.code == "decode.page-default"
+                && d.message
+                    .contains("PageWidth attribute missing; 8.5in (letter) assumed")),
+        "{:?}",
+        missing.diagnostics
     );
 
-    let bad = import(
-        r#"<XtraReportsLayoutSerializer PageWidth="wide" PageHeight="1100"><Bands/></XtraReportsLayoutSerializer>"#,
-    );
-    let bad_fallback = losses_of(&bad, "loss.decode.fallback");
-    assert!(
-        messages(&bad_fallback)
-            .iter()
-            .any(|m| m.contains("PageWidth 'wide' unparseable")),
-        "{bad_fallback:?}"
-    );
+    let bands = r#"<Bands><Item1 ControlType="DetailBand" Name="Detail"><Controls><Item1 ControlType="XRLabel" Name="l1" Text="Hi" /></Controls></Item1></Bands>"#;
+    let bad = import_repx(
+        format!(
+            r#"<XtraReportsLayoutSerializer PageWidth="wide" PageHeight="1100">{bands}</XtraReportsLayoutSerializer>"#
+        )
+        .as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unparseable width fails");
+    assert_eq!(bad.code, "decode.value-unparseable");
+    assert_eq!(bad.source_ref, "PageWidth");
 
-    let bad_margin = import(
-        r#"<XtraReportsLayoutSerializer PageWidth="850" PageHeight="1100" Margins="x,100,50,50"><Bands/></XtraReportsLayoutSerializer>"#,
-    );
-    let margin_fallback = losses_of(&bad_margin, "loss.decode.fallback");
-    assert!(
-        messages(&margin_fallback)
-            .iter()
-            .any(|m| m.contains("Margins 'x,100,50,50' unparseable")),
-        "{margin_fallback:?}"
-    );
+    let bad_margin = import_repx(
+        format!(
+            r#"<XtraReportsLayoutSerializer PageWidth="850" PageHeight="1100" Margins="x,100,50,50">{bands}</XtraReportsLayoutSerializer>"#
+        )
+        .as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unparseable margin fails");
+    assert_eq!(bad_margin.code, "decode.value-unparseable");
+    assert_eq!(bad_margin.source_ref, "Margins");
 }
 
 #[test]
@@ -303,19 +339,22 @@ fn mixed_margin_band_maps_to_role_section() {
     </Item2>
   </Bands>
 </XtraReportsLayoutSerializer>"##;
-    let out = import(&xml);
+    let out = import(xml);
     common::validate(&out.ir);
     let children = out.ir.document.children.as_ref().unwrap();
     // The margin band keeps the pageFooter role: the paginator stamps it on
     // every page (per-object losses replace the band flip).
     assert_eq!(children[0].role, Some(rpt_core::v2::Role::PageFooter));
     assert!(losses_of(&out, "loss.band.page-mixed").is_empty());
+    // The empty XRChart lowers to the explicit empty chart (D018 / CE6).
     let charts = losses_of(&out, "loss.kind.chart");
+    assert!(charts.is_empty(), "{charts:?}");
+    let chart = common::node_by_id(&out.ir, "chart1").expect("the empty chart lowers");
+    assert_eq!(chart.kind, rpt_core::NodeKind::Chart);
     assert!(
-        messages(&charts)
-            .iter()
-            .any(|m| m.contains("object 'chart1' (chart) dropped")),
-        "{charts:?}"
+        chart.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        chart.chart
     );
     assert!(out.ir.page_setup.running_footer.is_none());
 }
@@ -331,7 +370,7 @@ fn page_info_in_body_is_dropped() {
     </Item1>
   </Bands>
 </XtraReportsLayoutSerializer>"##;
-    let out = import(&xml);
+    let out = import(xml);
     common::validate(&out.ir);
     assert_eq!(out.ir.page_setup.show_page_numbers, None);
     // WP6: the body XRPageInfo became a {page} template text node — no row.
@@ -361,43 +400,70 @@ fn missing_style_and_unknown_controls() {
   <Bands>
     <Item1 ControlType="DetailBand" Name="Detail">
       <Controls>
+        <Item1 ControlType="XRLabel" Name="l1" Text="Hi" />
+      </Controls>
+    </Item1>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let out = import(xml);
+    common::validate(&out.ir);
+    assert!(
+        out.diagnostics
+            .iter()
+            .all(|d| d.code == "decode.page-default"),
+        "{:?}",
+        out.diagnostics
+    );
+
+    // D018 / CE4: a dangling style reference fails the import.
+    let dangling = r##"<XtraReportsLayoutSerializer>
+  <Bands>
+    <Item1 ControlType="DetailBand" Name="Detail">
+      <Controls>
         <Item1 ControlType="XRLabel" Name="l1" Text="Hi" StyleName="Ghost" />
-        <Item2 ControlType="XRSparkline" Name="spark" />
+      </Controls>
+    </Item1>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let error = import_repx(dangling.as_bytes(), &opts()).expect_err("a dangling style fails");
+    assert_eq!(error.code, "style.reference-unknown");
+    assert_eq!(error.source_ref, "Ghost");
+
+    // D018 / CE4: an unknown control type fails the import.
+    let unknown = r##"<XtraReportsLayoutSerializer>
+  <Bands>
+    <Item1 ControlType="DetailBand" Name="Detail">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="l1" Text="Hi" />
         <Item3 ControlType="XRWeird" Name="weird" />
       </Controls>
     </Item1>
   </Bands>
 </XtraReportsLayoutSerializer>"##;
-    let out = import(&xml);
-    common::validate(&out.ir);
-    let refs = losses_of(&out, "loss.style.refs");
-    assert!(
-        messages(&refs)
-            .iter()
-            .any(|m| m.contains("style 'Ghost' is not declared")),
-        "{refs:?}"
-    );
-    let exotic = losses_of(&out, "loss.meta.exotic-kind");
-    assert!(
-        messages(&exotic)
-            .iter()
-            .any(|m| m.contains("object 'spark' (sparkline) dropped")),
-        "{exotic:?}"
-    );
-    let fallback = losses_of(&out, "loss.decode.fallback");
-    assert!(
-        messages(&fallback)
-            .iter()
-            .any(|m| m.contains("object 'weird' (unsupported control 'XRWeird') dropped")),
-        "{fallback:?}"
-    );
+    let error = import_repx(unknown.as_bytes(), &opts()).expect_err("an unknown control fails");
+    assert_eq!(error.code, "decode.construct-unknown");
+
+    // D018 / CE3: an empty sparkline shell fails the import loudly.
+    let empty_spark = r##"<XtraReportsLayoutSerializer>
+  <Bands>
+    <Item1 ControlType="DetailBand" Name="Detail">
+      <Controls>
+        <Item1 ControlType="XRSparkline" Name="spark" />
+      </Controls>
+    </Item1>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let error = import_repx(empty_spark.as_bytes(), &opts()).unwrap_err();
+    assert!(error.to_string().contains("sparkline 'spark'"), "{error}");
 }
 
 #[test]
 fn invalid_xml_fails_with_reason() {
-    let err = import_repx(b"<XtraReportsLayoutSerializer>", &opts()).unwrap_err();
+    let err = import_repx(b"<XtraReportsLayoutSerializer>", &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("XML parse error"), "err: {err}");
-    let err = import_repx(b"<foo/>", &opts()).unwrap_err();
+    let err = import_repx(b"<foo/>", &opts()).unwrap_err().to_string();
     assert!(
         err.contains("expected 'XtraReportsLayoutSerializer'"),
         "err: {err}"
@@ -405,24 +471,20 @@ fn invalid_xml_fails_with_reason() {
 }
 
 #[test]
-fn empty_body_is_reported() {
-    let out = import("<XtraReportsLayoutSerializer><Bands/></XtraReportsLayoutSerializer>");
-    common::validate(&out.ir);
-    assert!(out.ir.document.children.is_none());
-    let empty = losses_of(&out, "loss.meta.empty-body");
-    assert!(
-        messages(&empty)
-            .iter()
-            .any(|m| m.contains("no body content was mapped")),
-        "{empty:?}"
-    );
+fn empty_body_fails_the_import() {
+    let error = import_repx(
+        "<XtraReportsLayoutSerializer><Bands/></XtraReportsLayoutSerializer>".as_bytes(),
+        &opts(),
+    )
+    .expect_err("an empty body fails");
+    assert_eq!(error.code, "import.empty-body");
 }
 
 #[test]
 fn xrcheckbox_lower_to_boolean_leaves() {
     // D014 / WP10 (docs/FORMAT.md §Checkbox): the CheckState binding (static
     // attribute or DataBindings entry) lowers to the boolean value source; a
-    // static Text value keeps the honest Open row (placement stays unchecked).
+    // static Text value keeps the Open row (placement stays unchecked).
     let xml = r##"<XtraReportsLayoutSerializer>
   <Bands>
     <Item1 ControlType="DetailBand" Name="Detail">
@@ -449,7 +511,7 @@ fn xrcheckbox_lower_to_boolean_leaves() {
     assert_eq!(boxes.len(), 3, "{band:#?}");
     assert_eq!(
         common::node_data_path(&out.ir, boxes[0].id.as_str()),
-        Some("data.Paid")
+        Some("detail_rows.Paid")
     );
     assert_eq!(
         common::node_data_expr(&out.ir, boxes[1].id.as_str())
@@ -530,4 +592,57 @@ fn group_band_content_binds_the_loop_alias() {
         vec!["employees.Joined"],
         "the footer binds the paired detail band's loop alias"
     );
+}
+
+#[test]
+fn ce3_visual_kinds_and_group_union_lower() {
+    let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+<XtraReportsLayoutSerializer SerializerVersion="20.2.3.0" Name="Kinds" PageWidth="850" PageHeight="1100" Margins="50,100,50,100">
+  <Bands>
+    <Item1 ControlType="GroupHeaderBand" Name="GroupHeader1" GroupUnion="OnEveryPage" KeepTogether="True" StartNewPage="True" HeightF="28">
+      <GroupFields>
+        <Item1 FieldName="Region" />
+      </GroupFields>
+    </Item1>
+    <Item2 ControlType="DetailBand" Name="Detail" HeightF="80" DataMember="Orders">
+      <Controls>
+        <Item1 ControlType="XRGauge" Name="gauge1" Expression="[Score]" MinValue="0" MaxValue="100" />
+        <Item2 ControlType="XRSparkline" Name="spark1" ArgumentDataMember="Region" ValueDataMember="Qty" />
+        <Item3 ControlType="XRPivotGrid" Name="pivot1">
+          <XRPivotGridFields>
+            <Item1 FieldName="Region" Area="RowArea" />
+            <Item2 FieldName="Quarter" Area="ColumnArea" />
+            <Item3 FieldName="Qty" Area="DataArea" SummaryType="Sum" />
+          </XRPivotGridFields>
+        </Item3>
+      </Controls>
+    </Item2>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let out = import(xml);
+    common::validate(&out.ir);
+    let mut kinds = Vec::new();
+    out.ir
+        .document
+        .for_each_node(&mut |node| kinds.push(node.kind));
+    assert!(kinds.contains(&NodeKind::Gauge), "{kinds:?}");
+    assert!(kinds.contains(&NodeKind::Sparkline), "{kinds:?}");
+    assert!(kinds.contains(&NodeKind::Crosstab), "{kinds:?}");
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.groups.len(), 1);
+    assert_eq!(
+        repeat.groups[0].union,
+        Some(rpt_core::v2::GroupUnion::OnEveryPage)
+    );
+    assert_eq!(repeat.groups[0].keep_together, Some(true));
+    assert_eq!(repeat.groups[0].start_new_page, Some(true));
+    let mut crosstab = None;
+    out.ir.document.for_each_node(&mut |node| {
+        if let Some(def) = &node.crosstab {
+            crosstab = Some(def.clone());
+        }
+    });
+    let def = crosstab.expect("pivot grid lowers to a crosstab");
+    assert_eq!(def.row_keys.len(), 1);
+    assert_eq!(def.col_keys.len(), 1);
 }

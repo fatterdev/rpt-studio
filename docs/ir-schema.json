@@ -126,7 +126,7 @@
             "properties": {
               "lang": {
                 "type": "string",
-                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (an unknown value is a typed diagnostic, never a silent fallback; D018)."
               },
               "source": { "type": "string", "description": "The lowered script source." }
             }
@@ -149,11 +149,11 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["lang", "source"],
-            "description": "Row filter (docs/FORMAT.md §Filters, D014 / WP11): the lowered Rhai script of the source record selection — a row stays in the repeat's row source where the script evaluates truthy. Producers write it only when the selection lowers; an unlowered selection keeps the honest ledger row and the repeat renders the full collection.",
+            "description": "Row filter (docs/FORMAT.md §Filters, D014 / WP11): the lowered Rhai script of the source record selection — a row stays in the repeat's row source where the script evaluates truthy. Producers write it only when the selection lowers; an unlowered selection keeps an `Open` ledger row (a D018 defect) and the repeat renders the full collection.",
             "properties": {
               "lang": {
                 "type": "string",
-                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+                "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (an unknown value is a typed diagnostic, never a silent fallback; D018)."
               },
               "source": { "type": "string", "description": "The lowered keep-row script (truthy keeps the row)." }
             }
@@ -231,7 +231,7 @@
                 "properties": {
                   "lang": {
                     "type": "string",
-                    "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (readers degrade honestly on unknown values)."
+                    "description": "Expression language. This producer writes \"rhai\"; the field stays open for additive engines (an unknown value is a typed diagnostic, never a silent fallback; D018)."
                   },
                   "source": { "type": "string", "description": "The lowered hide-when script (truthy → hidden)." }
                 }
@@ -316,7 +316,7 @@
               "runningValue",
               "rowNumber"
             ],
-            "description": "The fixed aggregate list (docs/FORMAT.md §Totals). Readers tolerate unknown values as additive enums (honest placeholder), importers never write them."
+            "description": "The fixed aggregate list (docs/FORMAT.md §Totals). Readers tolerate unknown values as additive enums (validation warning); the runtime fails with a structured error (D018), importers never write them."
           },
           "fieldPath": {
             "type": "string",
@@ -401,30 +401,76 @@
     "runStyle": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The closed per-run style struct (docs/FORMAT.md §Runs, WP9): the run-level subset of styleHints - no paragraph or box properties. Unknown keys fail the read.",
+      "description": "The closed per-run style struct (docs/FORMAT.md §Runs, WP9 + PR2): the run-level subset of styleHints - no paragraph or box properties. Unknown keys fail the read.",
       "properties": {
         "fontFamily": { "type": "string" },
         "fontSize": { "type": "number", "description": "pt" },
         "bold": { "type": "boolean" },
         "italic": { "type": "boolean" },
         "underline": { "type": "boolean" },
-        "color": { "type": "string" }
+        "strike": { "type": "boolean", "description": "Strikethrough (PR2)." },
+        "color": { "type": "string" },
+        "letterSpacing": { "type": "number", "description": "Extra tracking in mm (PR2; negative allowed)." }
+      }
+    },
+    "expr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lang", "source"],
+      "description": "Lowered expression script (D014 / WP5, docs/FORMAT.md §Expressions): evaluated on the sandboxed engine with the cursor. This producer writes \"rhai\"; an unknown lang is a typed diagnostic, never a silent fallback.",
+      "properties": {
+        "lang": { "type": "string" },
+        "source": { "type": "string" }
       }
     },
     "textRun": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["text"],
-      "description": "One rich run (docs/FORMAT.md §Runs, WP9). The text exactly \"\\n\" marks the line/paragraph break (<br> in HTML, a hard break in the PDF).",
+      "description": "One rich run (docs/FORMAT.md §Runs, WP9 + PR2). A run is literal xor dynamic: `text`, or exactly one of `fieldPath`/`expr` resolved inline at render time. The text exactly \"\\n\" marks the line/paragraph break (<br> in HTML, a hard break in the PDF). `paragraph` starts a paragraph at this run.",
       "properties": {
-        "text": { "type": "string", "minLength": 1 },
+        "text": { "type": "string", "description": "Literal content; absent on a dynamic run." },
         "style": {
           "oneOf": [
             { "$ref": "#/$defs/runStyle" },
             { "type": "null" }
           ],
           "description": "Per-run style overrides; null inherits the node's styleHints."
-        }
+        },
+        "fieldPath": { "type": "string", "minLength": 1, "description": "Inline field reference; resolved loop-alias-first like a field node." },
+        "expr": { "$ref": "#/$defs/expr", "description": "Inline lowered script; evaluated with the field binding rules." },
+        "paragraph": { "$ref": "#/$defs/paragraphStyle" }
+      }
+    },
+    "paragraphStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph attributes starting at a run (PR2, docs/FORMAT.md §Runs): line spacing and indents. Absent = the node's style / no indent.",
+      "properties": {
+        "lineSpacing": { "$ref": "#/$defs/lineSpacing" },
+        "indent": { "$ref": "#/$defs/paragraphIndent" }
+      }
+    },
+    "lineSpacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph line pitch: exactly one of `multiple` (ratio of the natural line height) or `exact` (fixed mm).",
+      "properties": {
+        "multiple": { "type": "number", "exclusiveMinimum": 0 },
+        "exact": { "$ref": "#/$defs/mm" }
+      },
+      "oneOf": [
+        { "required": ["multiple"], "not": { "required": ["exact"] } },
+        { "required": ["exact"], "not": { "required": ["multiple"] } }
+      ]
+    },
+    "paragraphIndent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph indents in mm; firstLine may be negative (hanging indent).",
+      "properties": {
+        "left": { "$ref": "#/$defs/mm" },
+        "right": { "$ref": "#/$defs/mm" },
+        "firstLine": { "$ref": "#/$defs/mmSigned" }
       }
     },
     "tableDef": {
@@ -476,7 +522,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["rowKeyPath", "colKeyPath", "agg"],
-      "description": "The crosstab definition of a crosstab node (docs/FORMAT.md §Crosstab, WP10): the closed pivot shape - one row key, one column key, one measure, one aggregation. The matrix aggregates at render time over the row source (the repeat the measure path names, else the primary repeat); a row x column combination never observed renders the honest empty cell.",
+      "description": "The crosstab definition of a crosstab node (docs/FORMAT.md §Crosstab, WP10): the closed pivot shape - one row key, one column key, one measure, one aggregation. The matrix aggregates at render time over the row source (the repeat the measure path names, else the primary repeat); a row x column combination never observed renders an empty cell.",
       "properties": {
         "rowKeyPath": { "type": "string", "minLength": 1, "description": "The row-dimension key path (resolved per source row, alias-head aware)." },
         "colKeyPath": { "type": "string", "minLength": 1, "description": "The column-dimension key path (resolved per source row)." },
@@ -512,7 +558,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "categoryPath", "series"],
-      "description": "The chart definition of a chart node (docs/FORMAT.md §Chart, WP10): the closed shape - one kind, one category path, the value series. The points aggregate at render time over the row source (the repeat the category path names, else the primary repeat); a category a series never observed renders the honest gap. A pie carries exactly one series (validate rejects a multi-series pie instead of dropping series).",
+      "description": "The chart definition of a chart node (docs/FORMAT.md §Chart, WP10): the closed shape - one kind, one category path, the value series. The points aggregate at render time over the row source (the repeat the category path names, else the primary repeat); a category a series never observed renders a gap. A pie carries exactly one series (validate rejects a multi-series pie instead of dropping series).",
       "properties": {
         "kind": { "$ref": "#/$defs/chartKind" },
         "categoryPath": { "type": "string", "minLength": 1, "description": "The category path (resolved per source row, alias-head aware)." },
@@ -595,7 +641,11 @@
         "lineHeight": { "type": "number", "description": "ratio of the font size" },
         "breakBefore": { "enum": ["page", "avoid"] },
         "breakAfter": { "enum": ["page", "avoid"] },
-        "keepWithNext": { "type": "boolean" }
+        "keepWithNext": { "type": "boolean" },
+        "canGrow": { "type": "boolean", "description": "PR3 grow-to-fit height (positioned): the runtime measures the text/field content, the image's intrinsic aspect height or the container children and grows the frame; the following body siblings/rows shift." },
+        "textRotation": { "enum": [0, 90, 180, 270], "description": "PR3 rotated text (positioned text/field leaves), degrees counter-clockwise." },
+        "dropShadow": { "type": "boolean", "description": "PR3 drop-shadow preset (positioned): 1.5 mm offset, no blur, 35% black." },
+        "cornerRadius": { "type": "number", "minimum": 0, "description": "PR3 corner radius in mm (positioned)." }
       }
     },
     "node": {
@@ -626,7 +676,7 @@
         },
         "assetId": {
           "$ref": "#/$defs/nodeId",
-          "description": "Image nodes only (docs/FORMAT.md §Images, WP9): the resolved assets[] entry. A placement without assetId is legal - the source does not carry the bytes (the runtime renders the honest empty box + missingAsset warning)."
+          "description": "Image nodes only (docs/FORMAT.md §Images, WP9): the resolved assets[] entry. A placement without assetId is legal - the source does not carry the bytes (the runtime renders an empty box + missingAsset warning; missing data is not an unsupported construct)."
         },
         "table": { "$ref": "#/$defs/tableDef" },
         "checkbox": {

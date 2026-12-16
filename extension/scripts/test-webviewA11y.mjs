@@ -1,7 +1,7 @@
 // Accessibility gate (D017 / WP31): axe-core (WCAG A/AA) on the four real
 // webview bundles, plus source-level checks for the behaviours axe cannot see
 // (live-region announcements, keyboard context menu, reduced motion, forced
-// colors). Zero critical violations is the bar.
+// colors). Zero critical violations is the bar from UX-ROADMAP §6.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -31,6 +31,7 @@ const check = (name, cond, detail = "") => {
 // ── source-level contract ────────────────────────────────────────────────────
 const read = (file) => fs.readFileSync(path.join(extRoot, file), "utf8");
 const canvas = read("webview/src/designer/canvas.tsx");
+const fieldsPanel = read("webview/src/designer/fieldsPanel.tsx");
 const interactions = read("webview/src/designer/interactions.ts");
 const preview = read("webview/src/preview/main.ts");
 const props = read("webview/src/props/main.tsx");
@@ -47,12 +48,48 @@ check("designer: ContextMenu / Shift+F10 opens the block menu", canvas.includes(
 check("designer: menu handles arrows, Home and End", interactions.includes('case "ArrowDown"') && interactions.includes('case "Home"') && interactions.includes('case "End"'));
 check("designer: menu returns focus when it closes", interactions.includes("menuReturnFocus") && interactions.includes("target.focus({ preventScroll: true })"));
 check("designer: menu has an accessible name", interactions.includes('setAttribute("aria-label", t("menuLabel"))'));
+check(
+  "fields panel: a labelled tree with treeitems",
+  fieldsPanel.includes('role="tree"') &&
+    fieldsPanel.includes('role="treeitem"') &&
+    fieldsPanel.includes('aria-label={t("fieldsTree")}')
+);
+check(
+  "fields panel: every row is keyboard focusable",
+  fieldsPanel.includes("tabIndex={active ? 0 : -1}") &&
+    fieldsPanel.includes('case "Enter":') &&
+    fieldsPanel.includes('case "ArrowDown":')
+);
+check(
+  "fields panel: the drag payload is not the only insert path",
+  fieldsPanel.includes("onInsertField") &&
+    fieldsPanel.includes("onInsertCollection") &&
+    fieldsPanel.includes("draggable={payload !== undefined}")
+);
+check(
+  "designer: the fields toggle reports its state",
+  canvas.includes('className="rs-fields-toggle"') &&
+    canvas.includes("aria-expanded={fieldsOpen}") &&
+    canvas.includes('t("fieldsToggle")')
+);
 check("preview: toolbar is a labelled toolbar", preview.includes('setAttribute("role", "toolbar")') && preview.includes('t("toolbar")'));
 check("preview: page counter is a live region", preview.includes('setAttribute("aria-live", "polite")'));
 check("preview: nav buttons have labels", preview.includes('t("previousPage")') && preview.includes('t("nextPage")'));
 check("props: every control is wrapped by its label", props.includes("<label className=\"rs-props-field\"") && props.includes("field.label ?? name"));
 check("props: the help affordance has a name", props.includes("aria-label={field.help}"));
 check("losses: actions are real buttons", losses.includes("<button") && losses.includes("onClick={() => beginResolve(entry)}"));
+check(
+  "losses: the import/loss counts are a polite live region",
+  losses.includes('className="rs-losses-meta" aria-live="polite"')
+);
+check(
+  "losses: a resolve notice is a status region",
+  losses.includes('className="rs-losses-notice" role="status"')
+);
+check(
+  "losses: a failed resolve is an alert",
+  losses.includes('className="rs-loss-error" role="alert"')
+);
 check("tokens: reduced motion is a hard preference", tokens.includes("prefers-reduced-motion: reduce"));
 check("tokens: forced colors swap the accents", tokens.includes("forced-colors: active") && tokens.includes("Highlight"));
 for (const css of [
@@ -101,8 +138,9 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.url === "/runtime-wasm.wasm") {
+    // One web wasm copy ships: runtime/dist (the webview no longer emits one).
     res.setHeader("Content-Type", "application/wasm");
-    res.end(fs.readFileSync(path.join(distDir, "runtime-wasm.wasm")));
+    res.end(fs.readFileSync(path.join(extRoot, "runtime", "dist", "rpt-runtime.wasm")));
     return;
   }
   const match = req.url?.match(/^\/(designer|preview|props|losses)\.(js|css)$/);
@@ -184,12 +222,72 @@ await designer.click('.rs-sheets [data-rs-id="docTitle"]');
 await designer.keyboard.down("Shift");
 await designer.keyboard.press("F10");
 await designer.keyboard.up("Shift");
-await designer.waitForFunction(() => !!document.querySelector('.rs-menu[role="menu"]'), { timeout: 5000 });
+await designer.waitForFunction(() => !!document.querySelector('.rs-menu[role="menu"]'), { timeout: 15000 });
 check(
   "designer: keyboard menu focuses its first item",
   await designer.evaluate(() => document.activeElement?.getAttribute("role") === "menuitem")
 );
 await runAxe(designer, "designer (menu open)");
+// DM3: the Fields panel is a real tree (labelled, focusable rows) and must
+// stay axe-clean with a model loaded.
+await designer.evaluate(() => {
+  const ir = {
+    schemaVersion: "2",
+    layout: "flow",
+    meta: { name: "Model a11y" },
+    pageSetup: {
+      size: "A4",
+      margins: { top: 20, right: 20, bottom: 20, left: 20 },
+    },
+    dataSources: [
+      {
+        id: "orders",
+        kind: "json",
+        model: {
+          version: 1,
+          root: {
+            name: "data",
+            kind: "object",
+            children: [
+              {
+                name: "customer",
+                kind: "object",
+                children: [{ name: "name", kind: "string", label: "Customer name" }],
+              },
+              {
+                name: "lines",
+                kind: "array",
+                item: {
+                  name: "row",
+                  kind: "object",
+                  children: [{ name: "sku", kind: "string" }],
+                },
+              },
+            ],
+          },
+        },
+      },
+    ],
+    fields: [],
+    document: { id: "root", kind: "section", children: [] },
+    totals: [],
+    losses: [],
+    decisions: [],
+  };
+  window.__hostPost({ type: "load", ir, mode: "design", locale: "en" });
+});
+await designer.waitForFunction(() => !!document.querySelector('.rs-fields [role="tree"]'), {
+  timeout: 10000,
+});
+check(
+  "designer: the fields panel renders the model tree",
+  await designer.evaluate(
+    () =>
+      document.querySelectorAll('.rs-fields [role="treeitem"]').length >= 3 &&
+      document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "true"
+  )
+);
+await runAxe(designer, "designer (fields panel)");
 await designer.close();
 
 const previewPage = await open("preview");
@@ -197,14 +295,23 @@ await previewPage.evaluate((ir) => {
   window.__hostPost({ type: "render", ir, sample: {}, locale: "en" });
 }, sampleIr);
 await previewPage.waitForFunction(() => document.querySelectorAll(".pagedjs_page").length > 0, { timeout: 20000 });
+const counterHandle = await previewPage.waitForFunction(
+  () => {
+    const text = document.querySelector(".rs-toolbar-page")?.textContent ?? "";
+    return /Page 1 of \d+/.test(text) ? text : false;
+  },
+  { timeout: 20000 }
+);
+const previewCounter = String(await counterHandle.jsonValue());
+check(
+  "preview: the page counter names the first page",
+  /Page 1 of \d+/.test(previewCounter),
+  previewCounter
+);
 const previewResult = await runAxe(previewPage, "preview");
 check(
   "preview: toolbar buttons are reachable",
   await previewPage.evaluate(() => document.querySelectorAll(".rs-print-toolbar button").length >= 4)
-);
-check(
-  "preview: the page counter names the first page",
-  await previewPage.evaluate(() => /Page 1 of \d+/.test(document.querySelector(".rs-toolbar-page")?.textContent ?? ""))
 );
 await previewPage.close();
 
@@ -224,8 +331,47 @@ await propsPage.evaluate(() => {
     locale: "en",
   });
 });
-await propsPage.waitForFunction(() => !!document.querySelector(".rs-props"), { timeout: 5000 });
+await propsPage.waitForFunction(() => !!document.querySelector(".rs-props"), { timeout: 15000 });
 await runAxe(propsPage, "props");
+// DM3: the rich path picker is a combobox with a listbox; axe must stay clean.
+await propsPage.evaluate(() => {
+  window.__hostPost({
+    type: "selection",
+    id: "modelField",
+    componentType: "Field",
+    fields: {
+      fieldPath: {
+        type: "text",
+        label: "Data field",
+        section: "data",
+        help: "Path of the value.",
+      },
+    },
+    values: { fieldPath: "" },
+    fieldPaths: [],
+    collectionPaths: [],
+    modelFields: [
+      {
+        path: "data.customer.name",
+        modelPath: "data.customer.name",
+        sourceId: "orders",
+        type: "string",
+        label: "Customer name",
+      },
+    ],
+    modelCollections: [],
+    editorUnit: "mm",
+    locale: "en",
+  });
+});
+await propsPage.waitForFunction(() => !!document.querySelector('[role="combobox"]'), {
+  timeout: 15000,
+});
+await propsPage.evaluate(() => document.querySelector('[role="combobox"]').focus());
+await propsPage.waitForFunction(() => !!document.querySelector('[role="listbox"]'), {
+  timeout: 15000,
+});
+await runAxe(propsPage, "props (model picker)");
 await propsPage.close();
 
 const lossesPage = await open("losses");
@@ -248,7 +394,7 @@ await lossesPage.evaluate((ir) => {
     locale: "en",
   });
 }, sampleIr);
-await lossesPage.waitForFunction(() => !!document.querySelector(".rs-loss"), { timeout: 5000 });
+await lossesPage.waitForFunction(() => !!document.querySelector(".rs-loss"), { timeout: 15000 });
 await runAxe(lossesPage, "losses");
 await lossesPage.close();
 

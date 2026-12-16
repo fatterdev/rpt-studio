@@ -1,0 +1,257 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "flow",
+  "meta": {
+    "name": "Invoice"
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": {
+      "top": 20,
+      "right": 20,
+      "bottom": 20,
+      "left": 20
+    }
+  },
+  "dataSources": [],
+  "fields": [
+    {
+      "path": "invoice.number",
+      "type": "string",
+      "label": "Invoice number"
+    },
+    {
+      "path": "invoice.date",
+      "type": "date",
+      "label": "Invoice date"
+    },
+    {
+      "path": "customer.name",
+      "type": "string",
+      "label": "Customer"
+    },
+    {
+      "path": "line.description",
+      "type": "string",
+      "label": "Description"
+    },
+    {
+      "path": "line.qty",
+      "type": "number",
+      "label": "Qty"
+    },
+    {
+      "path": "line.price",
+      "type": "number",
+      "label": "Price"
+    },
+    {
+      "path": "line.amount",
+      "type": "number",
+      "label": "Amount"
+    },
+    {
+      "path": "invoice.total",
+      "type": "number",
+      "label": "Total"
+    }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "children": [
+      {
+        "id": "section-1",
+        "kind": "section",
+        "children": [
+          {
+            "id": "title",
+            "kind": "text",
+            "text": "Invoice",
+            "styleHints": {
+              "bold": true
+            }
+          },
+          {
+            "id": "invoiceNumber",
+            "kind": "field",
+            "data": {
+              "fieldPath": "invoice.number"
+            }
+          },
+          {
+            "id": "invoiceDate",
+            "kind": "field",
+            "data": {
+              "fieldPath": "invoice.date"
+            }
+          },
+          {
+            "id": "customerName",
+            "kind": "field",
+            "data": {
+              "fieldPath": "customer.name"
+            }
+          },
+          {
+            "id": "linesHeading",
+            "kind": "text",
+            "text": "Lines",
+            "styleHints": {
+              "bold": true
+            }
+          },
+          {
+            "id": "linesHeader",
+            "kind": "table",
+            "table": {
+              "columns": [
+                70,
+                30,
+                40,
+                40
+              ],
+              "rows": [
+                {
+                  "cells": [
+                    {
+                      "children": [
+                        {
+                          "id": "linesHeaderDescription",
+                          "kind": "text",
+                          "text": "Description",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "linesHeaderQty",
+                          "kind": "text",
+                          "text": "Qty",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "linesHeaderPrice",
+                          "kind": "text",
+                          "text": "Price",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "children": [
+                        {
+                          "id": "linesHeaderAmount",
+                          "kind": "text",
+                          "text": "Amount",
+                          "styleHints": {
+                            "bold": true
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "id": "linesRepeat",
+            "kind": "repeat",
+            "children": [
+              {
+                "id": "linesRow",
+                "kind": "table",
+                "table": {
+                  "columns": [
+                    70,
+                    30,
+                    40,
+                    40
+                  ],
+                  "rows": [
+                    {
+                      "cells": [
+                        {
+                          "children": [
+                            {
+                              "id": "lineDescription",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "line.description"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "lineQty",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "line.qty"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "linePrice",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "line.price"
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "children": [
+                            {
+                              "id": "lineAmount",
+                              "kind": "field",
+                              "data": {
+                                "fieldPath": "line.amount"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ],
+            "repeat": {
+              "collectionPath": "lines",
+              "alias": "line"
+            }
+          },
+          {
+            "id": "invoiceTotal",
+            "kind": "field",
+            "data": {
+              "fieldPath": "invoice.total"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "totals": [],
+  "losses": [],
+  "decisions": []
+}

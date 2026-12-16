@@ -1,10 +1,10 @@
 // Chart runtime goldens (D014 / WP10, docs/FORMAT.md §Chart): the aggregation
-// walk over the row source (first-seen categories, honest gaps), the pinned
+// walk over the row source (first-seen categories, gaps), the pinned
 // geometry (HTML SVG + PDF vector ops — the same shapes) and the empty/failed
 // walk surfaces.
 use rpt_core::*;
 use rpt_runtime_core::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn base_ir(layout: Layout) -> ProjectIr {
     let mut ir = ProjectIr {
@@ -125,7 +125,6 @@ fn data() -> Value {
     })
 }
 
-
 #[test]
 fn flow_html_draws_the_pinned_bars() {
     let ir = base_ir(Layout::Flow);
@@ -147,7 +146,7 @@ fn flow_html_draws_the_pinned_bars() {
 }
 
 #[test]
-fn line_chart_breaks_the_polyline_at_honest_gaps() {
+fn line_chart_breaks_the_polyline_at_gaps() {
     let mut ir = base_ir(Layout::Flow);
     let mut node = ir.document.children.as_mut().expect("children")[0].clone();
     node.chart.as_mut().expect("def").kind = ChartKind::Line;
@@ -159,7 +158,7 @@ fn line_chart_breaks_the_polyline_at_honest_gaps() {
         .expect("array")
         .push(json!({ "region": "Gap" }));
     let result = html(&ir, gapped);
-    // The polyline renders (the valued categories connect); the honest gap
+    // The polyline renders (the valued categories connect); the gap
     // never invents a zero point.
     assert!(result.html.contains("<polyline"), "{}", result.html);
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
@@ -180,28 +179,18 @@ fn pie_draws_the_slices_and_the_category_legend() {
 }
 
 #[test]
-fn missing_row_source_warns_and_renders_empty() {
+fn missing_row_source_fails_the_render() {
     let ir = base_ir(Layout::Flow);
     let result = html(&ir, json!({}));
-    let warning = result
-        .warnings
+    assert!(!result.ok);
+    assert!(result.html.is_empty());
+    let error = result
+        .errors
         .iter()
-        .find(|w| w.code == WarningCode::ChartFailed)
-        .expect("the missing row source warns");
-    assert_eq!(warning.node_id, "revenue");
-    assert!(
-        warning.message.contains("not an array"),
-        "{}",
-        warning.message
-    );
-    // The honest empty chart still renders (the axes-only SVG).
-    assert!(
-        result
-            .html
-            .contains(r#"<svg class="rs-chart" data-node-id="revenue""#),
-        "{}",
-        result.html
-    );
+        .find(|w| w.code == rpt_runtime_core::codes::CHART_FAILED)
+        .expect("the missing row source fails");
+    assert_eq!(error.node_id, "revenue");
+    assert!(error.message.contains("not an array"), "{}", error.message);
 }
 
 #[test]

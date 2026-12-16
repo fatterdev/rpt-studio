@@ -89,6 +89,63 @@ check(
   choices.blocks.length === expectedOrder.length && choices.fields.length === 2
 );
 
+// ── DM3: model-backed choices ──────────────────────────────────────────────
+const modelIr = {
+  dataSources: [
+    {
+      id: "orders",
+      kind: "json",
+      model: {
+        version: 1,
+        root: {
+          name: "data",
+          kind: "object",
+          children: [
+            {
+              name: "customer",
+              kind: "object",
+              children: [{ name: "name", kind: "string", label: "Customer name" }],
+            },
+            {
+              name: "lines",
+              kind: "array",
+              item: {
+                name: "row",
+                kind: "object",
+                children: [{ name: "sku", kind: "string" }],
+              },
+            },
+          ],
+        },
+      },
+    },
+  ],
+  fields: [],
+  document: { id: "root", kind: "section", children: [] },
+};
+const withModel = insertChoices(modelIr);
+check(
+  "root model leaves join the Field choices",
+  withModel.fields.some((choice) => choice.fieldPath === "data.customer.name"),
+  JSON.stringify(withModel.fields)
+);
+check(
+  "leaves below an array stay out of the root Field choices",
+  !withModel.fields.some((choice) => choice.fieldPath === "data.lines.sku")
+);
+check(
+  "root model arrays are Repeat choices with the default alias",
+  withModel.collections.length === 1 &&
+    withModel.collections[0].collectionPath === "data.lines" &&
+    withModel.collections[0].alias === "line" &&
+    withModel.collections[0].block === "Repeat",
+  JSON.stringify(withModel.collections)
+);
+check(
+  "model-less documents have no collection choices",
+  insertChoices(ir).collections.length === 0
+);
+
 if (failed > 0) {
   console.error(`\n${failed} failure(s)`);
   process.exit(1);

@@ -1,4 +1,4 @@
-// Canvas chunk gate: the shared renderer + chunker pipeline exercised
+// d3 gate (REWRITE-PLAN §8): the shared renderer + chunker pipeline exercised
 // headlessly on the neutral sample reportset — the same code path the canvas
 // webview runs (renderIrToHtml → Paged.js → sheets with data-rs-* wrappers).
 //
@@ -116,8 +116,20 @@ const dataHtml = renderIrToHtml(ir, { mode: "data", sample });
 check("data: bindings evaluated", dataHtml.includes("Acme S.p.A.") && dataHtml.includes("SKU-2"));
 check("data: repeat iterates the collection", (dataHtml.match(/SKU-/g) ?? []).length === 2);
 
-const missingHtml = renderIrToHtml(ir, { mode: "data", sample: {} });
-check("data: missing values render — with warning class", missingHtml.includes("rs-field--missing") && missingHtml.includes(">—<"));
+const missingDiagnostics = [];
+const missingHtml = renderIrToHtml(ir, {
+  mode: "data",
+  sample: {},
+  onDiagnostic: (diagnostic) => missingDiagnostics.push(diagnostic),
+});
+check(
+  "data: missing optional values render empty (no neutral dash)",
+  !missingHtml.includes("rs-field--missing") && !missingHtml.includes(">—<")
+);
+check(
+  "data: missing optional values report value.missing",
+  missingDiagnostics.some((diagnostic) => diagnostic.code === "value.missing")
+);
 
 // ── positioned renderer: containers close with their own tag (F5 §1c) ───────
 // The old `<section>` open + `</div>` close nested a pageHeader section's

@@ -12,7 +12,7 @@ pub type Date = NaiveDate;
 pub type DateTime = NaiveDateTime;
 
 /// Parse an ISO date or date-time text (`2024-01-15`, `2024-01-15T10:30:00`,
-/// `2024-01-15 10:30:00`); a time-only text is rejected (honest error).
+/// `2024-01-15 10:30:00`); a time-only text is rejected (engine error).
 pub fn parse_datetime(text: &str) -> Result<(Option<NaiveDate>, Option<NaiveDateTime>), String> {
     let text = text.trim();
     if text.is_empty() {
@@ -62,16 +62,29 @@ fn as_date(value: &Dynamic) -> Result<NaiveDate, String> {
 pub(crate) fn register(engine: &mut rhai::Engine) {
     engine.register_type_with_name::<NaiveDate>("Date");
     engine.register_type_with_name::<NaiveDateTime>("DateTime");
+    engine.register_type_with_name::<NaiveTime>("Time");
     register_comparisons::<NaiveDate>(engine);
     register_comparisons::<NaiveDateTime>(engine);
     engine.register_fn("to_string", |d: NaiveDate| d.to_string());
     engine.register_fn("to_debug", |d: NaiveDate| d.to_string());
     engine.register_fn("to_string", |d: NaiveDateTime| d.to_string());
     engine.register_fn("to_debug", |d: NaiveDateTime| d.to_string());
+    engine.register_fn("to_string", |t: NaiveTime| t.to_string());
+    engine.register_fn("to_debug", |t: NaiveTime| t.to_string());
 
     engine.register_fn("date_serial", |y: i64, m: i64, d: i64| -> Dynamic {
         match NaiveDate::from_ymd_opt(y as i32, m as u32, d as u32) {
             Some(date) => Dynamic::from(date),
+            None => Dynamic::UNIT,
+        }
+    });
+    engine.register_fn("time_serial", |h: i64, m: i64, s: i64| -> Dynamic {
+        match NaiveTime::from_hms_opt(
+            h.rem_euclid(24) as u32,
+            m.rem_euclid(60) as u32,
+            s.rem_euclid(60) as u32,
+        ) {
+            Some(time) => Dynamic::from(time),
             None => Dynamic::UNIT,
         }
     });

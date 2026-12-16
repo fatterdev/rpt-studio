@@ -125,7 +125,25 @@ export function legacyPromotionError(
 }
 
 export function normalizePath(path: string): string {
-  let normalized = path.replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (path === "") {
+    return "";
+  }
+  // Windows paths are drive-letter (`C:\…` / `C:/…`) or UNC (`\\server\share`).
+  // A POSIX file name may legally contain a backslash, so only Windows-style
+  // paths convert separators: the host never rewrites a POSIX name.
+  const windows = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+  let normalized = windows ? path.replace(/\\/g, "/") : path;
+  if (normalized.startsWith("//")) {
+    // Keep the UNC prefix (`//server/share`), collapse runs in the rest.
+    normalized = `//${normalized.slice(2).replace(/\/{2,}/g, "/")}`;
+  } else {
+    normalized = normalized.replace(/\/{2,}/g, "/");
+  }
+  // A filesystem root keeps its spelling (`/`, `C:/`); other trailing
+  // separators are noise for the comparisons this module makes.
+  if (normalized === "/" || /^[A-Za-z]:\/$/.test(normalized)) {
+    return normalized;
+  }
   if (normalized.length > 1 && normalized.endsWith("/")) {
     normalized = normalized.slice(0, -1);
   }

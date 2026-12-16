@@ -97,15 +97,16 @@ fn imported(report: &Report) -> rpt_import_core::ImportedProject {
             decode_notes: Vec::new(),
         },
     )
+    .expect("the expr fixture imports")
 }
 
-fn binding_expr<'a>(out: &'a rpt_import_core::ImportedProject) -> Option<&'a rpt_core::Expr> {
+fn binding_expr(out: &rpt_import_core::ImportedProject) -> Option<&rpt_core::Expr> {
     common::data_exprs(&out.ir).into_iter().next()
 }
 
 #[test]
 fn first_commit_gate_while_and_trim_compiles() {
-    // The first-commit gate: a Crystal formula with
+    // The WP5 first-commit gate (EXECUTIVE-PLAN §5): a Crystal formula with
     // `While` and `Trim` compiles on the engine.
     let report = formula_report(
         AreaSectionKind::ReportHeader,
@@ -144,6 +145,120 @@ fn formula_compiles_and_closes_text_first_field() {
             .iter()
             .any(|l| l.catalog_id == "loss.formula.text-first-field"
                 && l.status == rpt_core::LossStatus::Open)
+    );
+}
+
+#[test]
+fn crystal_if_expression_and_time_constructs_lower() {
+    // Real-world Crystal formulas parenthesize an `If ... Then ... Else ...`
+    // expression and concatenate it: the parser must treat `If` as an
+    // expression, not as an unknown function. `Time(h, m, s)` lowers to the
+    // engine's time serial.
+    let report = formula_report(
+        AreaSectionKind::ReportHeader,
+        "(If (IsNull({Command.name})) Then \"none\" Else {Command.name}) & \" - \" & (If ({Command.name}=\"x\") Then \"x\") & CStr(Time(1 \\ 1, 2, 3))",
+    );
+    let out = imported(&report);
+    common::validate(&out.ir);
+    let script = match binding_expr(&out) {
+        Some(script) => script,
+        None => panic!("no script binding; losses: {:?}", out.ir.losses),
+    };
+    assert!(script.source.contains("if ("), "{}", script.source);
+    assert!(script.source.contains("time_serial("), "{}", script.source);
+    assert!(script.source.contains(" / "), "{}", script.source);
+    assert!(
+        !out.ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id == "loss.formula.text-first-field"
+                && l.status == rpt_core::LossStatus::Open),
+        "{:?}",
+        out.ir.losses
+    );
+}
+
+#[test]
+fn to_text_with_a_pattern_lowers_to_format_value() {
+    // PR4: `ToText`/`CStr` with a literal pattern executes the shared
+    // formatter through the engine's `format_value` call.
+    let report = formula_report(
+        AreaSectionKind::ReportHeader,
+        "ToText({Command.Amount}, \"#,##0.00\")",
+    );
+    let out = imported(&report);
+    common::validate(&out.ir);
+    let script = binding_expr(&out).expect("the pattern formula lowers");
+    assert!(script.source.contains("format_value("), "{}", script.source);
+    assert!(script.source.contains("\"#,##0.00\""), "{}", script.source);
+    assert!(
+        !out.ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id == "loss.formula.text-first-field"
+                && l.status == rpt_core::LossStatus::Open),
+        "{:?}",
+        out.ir.losses
+    );
+}
+
+#[test]
+fn to_text_numeric_decimals_and_lone_hash_forms_lower() {
+    // The numeric `ToText(value, decimals[, separator])` form composes the
+    // closed pattern; Crystal's lone `#` placeholder lowers to the integer
+    // form `0`.
+    let report = formula_report(
+        AreaSectionKind::ReportHeader,
+        "ToText({Command.Amount}, 0, \"\") & \"/\" & ToText({Command.Amount}, 2) & \"/\" & ToText({Command.Amount}, \"#\")",
+    );
+    let out = imported(&report);
+    common::validate(&out.ir);
+    let script = binding_expr(&out).expect("the numeric ToText forms lower");
+    assert!(
+        script
+            .source
+            .contains("format_value(field(\"command.Amount\"), \"0\")"),
+        "{}",
+        script.source
+    );
+    assert!(
+        script
+            .source
+            .contains("format_value(field(\"command.Amount\"), \"0.00\")"),
+        "{}",
+        script.source
+    );
+    assert!(
+        !out.ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id == "loss.formula.text-first-field"
+                && l.status == rpt_core::LossStatus::Open),
+        "{:?}",
+        out.ir.losses
+    );
+}
+
+#[test]
+fn date_one_argument_conversion_lowers() {
+    // Crystal `Date(value)` is the one-argument conversion the corpus uses
+    // inside `ToText(Date({field}))`.
+    let report = formula_report(
+        AreaSectionKind::ReportHeader,
+        "ToText(Date({Command.name}))",
+    );
+    let out = imported(&report);
+    common::validate(&out.ir);
+    let script = binding_expr(&out).expect("Date(value) lowers");
+    assert!(script.source.contains("c_date("), "{}", script.source);
+    assert!(
+        !out.ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id == "loss.formula.text-first-field"
+                && l.status == rpt_core::LossStatus::Open),
+        "{:?}",
+        out.ir.losses
     );
 }
 

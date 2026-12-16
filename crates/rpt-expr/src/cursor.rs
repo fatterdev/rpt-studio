@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use rhai::{Dynamic, NativeCallContext};
 
-use crate::{json_to_dynamic, JsonValue};
+use crate::{JsonValue, json_to_dynamic};
 
 /// One open repeat iteration: the loop alias bound to the current row
 /// (same shape as `rpt_runtime_core::eval::Scope`).
@@ -60,6 +60,11 @@ pub(crate) struct Core {
     pub totals: rhai::Map,
     pub globals: rhai::Map,
     pub shared: rhai::Map,
+    /// Resolved first-class variables (D018 / CE3, docs/FORMAT.md §Variables)
+    /// keyed by variable id — the current instance values of the placement.
+    pub variables: rhai::Map,
+    /// The variable ids the last evaluation asked for (dependency discovery).
+    pub variable_requests: Vec<String>,
 }
 
 /// A cloneable handle over the evaluation state (`Rc<RefCell<Core>>`): one
@@ -92,6 +97,18 @@ impl Cursor {
     pub fn with_totals(&self, totals: rhai::Map) -> &Self {
         self.0.borrow_mut().totals = totals;
         self
+    }
+
+    /// Fill the resolved first-class variables for the next evaluation
+    /// (D018 / CE3): `variable("id")` reads this map.
+    pub fn with_variables(&self, variables: rhai::Map) -> &Self {
+        self.0.borrow_mut().variables = variables;
+        self
+    }
+
+    /// The variable ids the last evaluation requested (dependency discovery).
+    pub fn take_variable_requests(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.borrow_mut().variable_requests)
     }
 
     /// The Global/Shared variable maps carried across evaluations of one
@@ -197,6 +214,18 @@ pub(crate) fn register(engine: &mut rhai::Engine) {
         };
         let core = state.borrow();
         core.totals.get(id).cloned().unwrap_or(Dynamic::UNIT)
+    });
+    // First-class variables (D018 / CE3, docs/FORMAT.md §Variables): a usage is
+    // an engine call by id — the definition stays the single evaluation point.
+    // A request for a value that is not resolved yet is recorded so the runtime
+    // can evaluate the dependency and re-run the script.
+    engine.register_fn("variable", |ctx: NativeCallContext, id: &str| -> Dynamic {
+        let Some(state) = core_of(&ctx) else {
+            return Dynamic::UNIT;
+        };
+        let mut core = state.borrow_mut();
+        core.variable_requests.push(id.to_string());
+        core.variables.get(id).cloned().unwrap_or(Dynamic::UNIT)
     });
 
     // Print state (docs/EXPRESSIONS.md §2.2).

@@ -154,7 +154,7 @@ is the compressor's version — hence the hashes.
 | Path traversal | Names failing the §3 grammar are rejected before any filesystem write; expansion never writes outside the destination folder |
 | No execution | Entries are data only: no code, no includes, no network. The manifest's expression scripts are sandboxed by the IR engine (D014) |
 | Known content | The v1 name set is closed (§3); unknown names and unknown codec values are loud read errors |
-| Size honesty | `storedLen`/`uncompressedLen` must be consistent with the actual bytes and the caps; truncated or oversized files are loud errors |
+| Size consistency | `storedLen`/`uncompressedLen` must be consistent with the actual bytes and the caps; truncated or oversized files are loud errors |
 
 ## 7. Probing and error handling
 
@@ -192,7 +192,7 @@ the entry set is exactly `report.rpts` (no companions), write the single file
 exists. A referenced `image.source` with no matching entry is impossible by
 construction in a valid container (packing fails instead, §3); a container
 hand-edited to drop an entry unpacks the manifest and the remaining files, and
-renders the missing image under the honest `missingAsset` rule.
+renders the missing image under the `missingAsset` rule.
 
 ## 9. Workspace integration
 
@@ -207,7 +207,7 @@ or a single self-contained file (`orders.rpts`) — three forms, one id
 | Convert | Explicit commands both ways: `rpt-studio.convertToRptz` (pack; the folder/file is removed after confirmation) and `rpt-studio.convertToRpts` (unpack; the `.rptz` is removed after confirmation) |
 | Normalize | `rpt-studio.normalizeToFiles` (embedded `data:` URIs → files under `assets/`, with the naming rule of rpts-v2 §5.6) and `rpt-studio.normalizeToEmbedded` (files → `data:` URIs; missing files are reported, never guessed). Both are explicit and reported |
 | Detection | The working-set scanner treats `orders.rptz` exactly like `orders.rpts` / `orders.rpts/` — Reportsets tree, designer, MCP all open it |
-| Git note (honest) | `.rptz` is binary: diffs are opaque and each save rewrites the file. Human-reviewed repos should keep `.rpts` (+ committed `assets/`); `.rptz` suits machine-first repos, archives and distribution. Git LFS-friendly |
+| Git note | `.rptz` is binary: diffs are opaque and each save rewrites the file. Human-reviewed repos should keep `.rpts` (+ committed `assets/`); `.rptz` suits machine-first repos, archives and distribution. Git LFS-friendly |
 
 **The AI boundary.** AI agents edit a sealed reportset through the MCP server:
 `unpack` (bytes → reportset in memory) → semantic operations (the same tools

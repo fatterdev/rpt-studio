@@ -69,6 +69,14 @@ const COPY = {
     en: 'Sample data is stored inside the packed "{id}.rptz". Unpack the reportset to edit it.',
     it: 'I dati di esempio sono dentro il file compattato "{id}.rptz". Estrai il reportset per modificarli.',
   },
+  promoteModel: {
+    en: 'The data model lives inside the report manifest. Move "{id}.rpts" into its own folder so the model can be edited as data-model.json?',
+    it: 'Il modello dati vive nel manifest del report. Spostare "{id}.rpts" in una cartella dedicata per modificare il modello come data-model.json?',
+  },
+  sealedModel: {
+    en: 'The data model is stored inside the packed "{id}.rptz". Unpack the reportset to edit it.',
+    it: 'Il modello dati è dentro il file compattato "{id}.rptz". Estrai il reportset per modificarlo.',
+  },
   noReportset: {
     en: "rpt-studio: no reportset is open.",
     it: "rpt-studio: nessun reportset è aperto.",
@@ -234,6 +242,14 @@ export function promoteForAssetsPrompt(id: string): string {
 
 export function sealedSampleText(id: string): string {
   return t("sealedSample", { id });
+}
+
+export function promoteModelPrompt(id: string): string {
+  return t("promoteModel", { id });
+}
+
+export function sealedModelText(id: string): string {
+  return t("sealedModel", { id });
 }
 
 export function noReportsetText(): string {

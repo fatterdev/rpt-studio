@@ -24,7 +24,7 @@ const value = JSON.parse(
   rt.eval_expr(JSON.stringify(ir), JSON.stringify(data), 'to_upper(field("name"))', "[]", "")
 );
 console.log(value === "ADA" ? "SMOKE OK" : `SMOKE FAIL: ${JSON.stringify(value)}`);
-// Decimal gate (first-commit gate): the wasm links
+// Decimal gate (first-commit gate, EXECUTIVE-PLAN §5 WP5): the wasm links
 // `decimal` — money arithmetic never rides binary64.
 const money = JSON.parse(
   rt.eval_expr(

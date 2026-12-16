@@ -4,9 +4,13 @@ use rpt_core::v2::FieldType;
 use rpt_core::{NodeKind, PageSize, PresetSize};
 use rpt_import_core::{CrystalImportOptions, import_crystal};
 use rpt_model::{
-    Area, AreaFormat, AreaSectionKind, DbField, FieldDef, FieldKindData, FieldObject, FieldRefKind,
-    FieldValueType, FontColor, ObjectFormat, Paragraph, Report, ReportObject, ReportObjectKind,
-    Section, SectionAreaFormatBase, SpecialField, TextObject, TextRun,
+    Area, AreaFormat, AreaSectionKind, BlobFieldObject, Database, DateFieldFormat, DateOrder,
+    DateSystemDefaultType, DayFormat, DayOfWeekEnclosure, DayOfWeekFormat, DayOfWeekPosition,
+    DbField, DbFieldDef, FieldDef, FieldKindData, FieldObject, FieldRefKind, FieldValueType,
+    FontColor, Group, GroupAreaFormat, GroupCondition, MonthFormat, NegativeFormat,
+    NumericFieldFormat, ObjectFormat, Paragraph, Report, ReportDefinition, ReportObject,
+    ReportObjectKind, Section, SectionAreaFormatBase, SpecialField, Table, TextObject, TextRun,
+    YearFormat,
 };
 
 // Ledger assertions (WP2): the import report's string lists are retired for
@@ -27,6 +31,11 @@ fn opts() -> CrystalImportOptions {
         source_name: "test.rpt".to_string(),
         decode_notes: Vec::new(),
     }
+}
+
+/// A valid fixture must import (D018 / CE4: malformed sources fail loudly).
+fn import(report: &Report) -> rpt_import_core::ImportedProject {
+    import_crystal(report, &opts()).expect("the fixture imports")
 }
 
 fn db_def(alias: &str, name: &str, vt: FieldValueType) -> FieldDef {
@@ -54,10 +63,7 @@ fn special_def(name: &str, st: rpt_model::SpecialFieldType) -> FieldDef {
     FieldDef {
         name: name.to_string(),
         value_type: FieldValueType::Unknown,
-        kind: FieldKindData::Special(SpecialField {
-            special_type: st,
-            ..SpecialField::default()
-        }),
+        kind: FieldKindData::Special(SpecialField { special_type: st }),
         ..FieldDef::default()
     }
 }
@@ -89,6 +95,25 @@ fn field_object(
     )
 }
 
+fn field_object_with_format(
+    name: &str,
+    data_source: &str,
+    vt: FieldValueType,
+    format: Option<rpt_model::FieldFormat>,
+) -> ReportObject {
+    object(
+        name,
+        ReportObjectKind::Field(Box::new(FieldObject {
+            data_source: data_source.to_string(),
+            ref_kind: FieldRefKind::DatabaseField,
+            value_type: vt,
+            font_color: FontColor::default(),
+            format,
+            ..FieldObject::default()
+        })),
+    )
+}
+
 fn text_object(name: &str, runs: Vec<TextRun>) -> ReportObject {
     object(
         name,
@@ -115,6 +140,18 @@ fn fref(raw: &str) -> TextRun {
         field_ref: Some(raw.to_string()),
         ..TextRun::default()
     }
+}
+
+/// Every rich run of the document (PR2: inline field/formula references ride
+/// `node.runs[]`, never separate field nodes).
+fn all_runs(ir: &rpt_core::v2::ProjectIr) -> Vec<&rpt_core::TextRun> {
+    let mut runs = Vec::new();
+    ir.document.for_each_node(&mut |node| {
+        if let Some(node_runs) = &node.runs {
+            runs.extend(node_runs.iter());
+        }
+    });
+    runs
 }
 
 fn area(kind: AreaSectionKind, name: &str, objects: Vec<ReportObject>) -> Area {
@@ -210,7 +247,7 @@ fn bands_map_to_ir_v0() {
         ..rpt_model::Group::default()
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
 
     assert_eq!(out.ir.meta.name, "test.rpt");
     let children = out.ir.document.children.as_ref().unwrap();
@@ -271,13 +308,80 @@ fn bands_map_to_ir_v0() {
     assert!(out.ir.page_setup.running_footer.is_none());
     let footer = &children[repeat_index - 1];
     assert_eq!(footer.role, Some(rpt_core::v2::Role::PageFooter));
+    // PR2: the page token stays inline in the rich text node (one paragraph
+    // flow), not a separate text node.
     assert!(
-        footer
-            .children
+        footer.children.as_ref().unwrap().iter().any(|n| n
+            .runs
             .as_ref()
-            .unwrap()
+            .is_some_and(|runs| runs.iter().any(|run| run.text == "{page} / {pages}"))),
+        "{:?}",
+        footer.children
+    );
+}
+
+#[test]
+fn database_tables_project_into_the_model() {
+    // D019 / DM4: the decoded table schema (columns and value types) is the
+    // report's declared data contract. Each table becomes a source whose model
+    // is an array of rows carrying those columns. The `.rpt` decoder does not
+    // expose an embedded XML/XSD payload, so no nested shape is invented.
+    let out = import(&report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![text_object("Label1", vec![lit("orders")])],
+    )]));
+    let ir = &out.ir;
+    common::validate(ir);
+    let source = ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Command")
+        .expect("table source");
+    let model = source.model.as_ref().expect("table model");
+    assert_eq!(model.root.name, "Command");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[0].name, "name");
+    assert_eq!(columns[0].kind, rpt_core::v2::ModelKind::String);
+    assert_eq!(columns[1].name, "qty");
+    assert_eq!(columns[1].kind, rpt_core::v2::ModelKind::Number);
+    let qty = ir
+        .fields
+        .iter()
+        .find(|field| field.path == "command.qty")
+        .expect("declared column");
+    assert_eq!(qty.kind, FieldType::Number);
+    assert_eq!(qty.source_id.as_deref(), Some("Command"));
+    assert_eq!(qty.model_path.as_deref(), Some("Command.qty"));
+}
+
+#[test]
+fn a_report_without_tables_has_no_model() {
+    // The decoder recovered no table schema: the declared fields (formulas,
+    // parameters) stay bindable, and no model is invented.
+    let mut r = report(vec![area(
+        AreaSectionKind::ReportHeader,
+        "Report Header",
+        vec![text_object("Label1", vec![lit("orders")])],
+    )]);
+    r.database = Database::default();
+    let out = import(&r);
+    common::validate(&out.ir);
+    assert!(out.ir.data_sources.is_empty());
+    assert!(
+        out.ir
+            .fields
             .iter()
-            .any(|n| n.text.as_deref() == Some("{page} / {pages}"))
+            .any(|field| field.path == "Command.name")
     );
 }
 
@@ -331,7 +435,7 @@ fn group_footer_summary_lowers_to_group_scope() {
         field.summary_code = Some(0);
     }
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let repeat = common::first_repeat(&out.ir).unwrap();
     assert_eq!(repeat.groups.len(), 1);
     let group = &repeat.groups[0];
@@ -404,7 +508,7 @@ fn subreport_inlines_nested_layout() {
         links: vec![],
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     assert_eq!(detail.kind, NodeKind::Repeat);
 
@@ -428,8 +532,107 @@ fn subreport_inlines_nested_layout() {
         node.id.as_str().starts_with(section.id.as_str()) && node.repeat.is_some()
     }));
     // The inlining itself is the final mapping (FORMAT.md subreport convention):
-    // no loss entry — the nested import's own losses are adopted with provenance.
+    // no loss entry — the nested import's own losses are adopted with provenance
+    // (D018 / CE4): the nested catalog id survives under a prefixed sourceRef.
     assert!(losses_of(&out, "loss.kind.subreport").is_empty());
+    let adopted = out
+        .ir
+        .losses
+        .iter()
+        .find(|l| {
+            l.catalog_id == "loss.data.connections" && l.source_ref.starts_with("subreport 'Sub': ")
+        })
+        .expect("the nested connection row is adopted with provenance");
+    assert_eq!(adopted.status, rpt_core::LossStatus::OutOfScope);
+}
+
+#[test]
+fn an_inlined_subreport_report_bands_lose_their_page_roles() {
+    // A subreport's report header/footer print once at its start/end; inlined
+    // inside a parent band they are plain sections. Keeping the role would tell
+    // the paginator to repeat them on every parent page (and a role inside a
+    // group band is invalid).
+    let nested = report(vec![
+        area(
+            AreaSectionKind::ReportHeader,
+            "Report Header",
+            vec![text_object("Title1", vec![lit("Nested")])],
+        ),
+        area(
+            AreaSectionKind::ReportFooter,
+            "Report Footer",
+            vec![text_object("End1", vec![lit("End")])],
+        ),
+    ]);
+    let mut r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![object(
+            "Sub1",
+            ReportObjectKind::Subreport(rpt_model::SubreportObject {
+                subreport_name: "Sub".to_string(),
+                ..rpt_model::SubreportObject::default()
+            }),
+        )],
+    )]);
+    r.subreports.push(rpt_model::Subreport {
+        name: "Sub".to_string(),
+        report: Box::new(nested),
+        links: vec![],
+    });
+
+    let out = import(&r);
+    assert!(common::nodes(&out.ir).iter().all(|node| {
+        !matches!(
+            node.role,
+            Some(rpt_core::v2::Role::ReportHeader | rpt_core::v2::Role::ReportFooter)
+        )
+    }));
+}
+
+#[test]
+fn an_inlined_subreport_page_band_drops_with_an_open_row() {
+    // Page-level bands cannot inline inside a band: dropping them is a real
+    // loss, never a silent flatten.
+    let nested = report(vec![
+        area(
+            AreaSectionKind::PageHeader,
+            "Page Header",
+            vec![text_object("Head1", vec![lit("Page")])],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            "Details",
+            vec![text_object("Body1", vec![lit("Body")])],
+        ),
+    ]);
+    let mut r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![object(
+            "Sub1",
+            ReportObjectKind::Subreport(rpt_model::SubreportObject {
+                subreport_name: "Sub".to_string(),
+                ..rpt_model::SubreportObject::default()
+            }),
+        )],
+    )]);
+    r.subreports.push(rpt_model::Subreport {
+        name: "Sub".to_string(),
+        report: Box::new(nested),
+        links: vec![],
+    });
+
+    let out = import(&r);
+    let dropped = losses_of(&out, "loss.kind.subreport");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(
+        dropped[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("page header/footer")
+    );
 }
 
 #[test]
@@ -475,7 +678,7 @@ fn subreport_links_feed_the_parent_field() {
         .push(rpt_model::FieldDef {
             name: "Pm-Command.id".to_string(),
             value_type: FieldValueType::Number,
-            kind: FieldKindData::Parameter(Box::new(rpt_model::ParameterField::default())),
+            kind: FieldKindData::Parameter(Box::default()),
             ..rpt_model::FieldDef::default()
         });
 
@@ -503,11 +706,12 @@ fn subreport_links_feed_the_parent_field() {
         }],
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
 
-    // Every `?Pm-…` reference site binds the parent field path.
-    let linked: Vec<&str> = common::nodes(&out.ir)
+    // Every `?Pm-…` reference site binds the parent field path: a field
+    // object stays a field node, a text reference rides an inline run (PR2).
+    let linked_nodes = common::nodes(&out.ir)
         .into_iter()
         .filter(|node| {
             node.data
@@ -515,9 +719,16 @@ fn subreport_links_feed_the_parent_field() {
                 .and_then(|data| data.field_path.as_deref())
                 == Some("command.id")
         })
-        .map(|node| node.id.as_str())
-        .collect();
-    assert_eq!(linked.len(), 2, "{linked:?}");
+        .count();
+    let linked_runs = all_runs(&out.ir)
+        .into_iter()
+        .filter(|run| run.field_path.as_deref() == Some("command.id"))
+        .count();
+    assert_eq!(
+        linked_nodes + linked_runs,
+        2,
+        "{linked_nodes} + {linked_runs}"
+    );
 
     // The linked parameter's definition is moot (the parent field feeds the
     // value): no `?Pm-…` path reaches the merged catalog, the parent field is
@@ -600,7 +811,7 @@ fn subreport_link_formula_refs_lower_to_field_call() {
         links: vec![],
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let script = common::data_exprs(&out.ir)
         .into_iter()
@@ -619,7 +830,7 @@ fn subreport_link_formula_refs_lower_to_field_call() {
 #[test]
 fn subreport_link_without_parameter_name_stays_open() {
     // A link the decode could not wire (no resolvable parameter name) keeps
-    // its honest Open row with the main field as the payload.
+    // its Open row with the main field as the payload.
     let nested = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
@@ -652,7 +863,7 @@ fn subreport_link_without_parameter_name_stays_open() {
         }],
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.subreport");
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].status, rpt_core::LossStatus::Open);
@@ -699,7 +910,7 @@ fn subreport_link_formula_main_inlines_the_parent_script() {
         .push(rpt_model::FieldDef {
             name: "Pm-Fx".to_string(),
             value_type: FieldValueType::Unknown,
-            kind: FieldKindData::Parameter(Box::new(rpt_model::ParameterField::default())),
+            kind: FieldKindData::Parameter(Box::default()),
             ..rpt_model::FieldDef::default()
         });
 
@@ -742,15 +953,22 @@ fn subreport_link_formula_main_inlines_the_parent_script() {
         links: vec![],
     });
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
 
     // Both nested `?Pm-Fx` sites (field object, text run) bind the parent
-    // formula's lowered script — no fieldPath next to it, no param call.
-    let scripts: Vec<&str> = common::data_exprs(&out.ir)
+    // formula's lowered script — no fieldPath next to it, no param call. The
+    // text reference rides an inline run (PR2), so the script lives there.
+    let mut scripts: Vec<&str> = common::data_exprs(&out.ir)
         .into_iter()
         .map(|expr| expr.source.as_str())
         .collect();
+    scripts.extend(
+        all_runs(&out.ir)
+            .into_iter()
+            .filter_map(|run| run.expr.as_ref())
+            .map(|expr| expr.source.as_str()),
+    );
     assert_eq!(scripts.len(), 2, "{scripts:?}");
     for script in &scripts {
         assert!(
@@ -835,7 +1053,7 @@ fn crosstab_lowers_the_closed_shape_with_grand_totals() {
         "Command.amount",
     ));
 
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let node = detail.children.as_ref().unwrap()[0].clone();
@@ -863,18 +1081,21 @@ fn crosstab_without_grand_total_levels_carries_no_totals() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![crosstab_object(
-            "Pivot1",
-            vec![dimension("Command.region")],
-            vec![dimension("Command.quarter")],
-        )],
+        vec![
+            crosstab_object(
+                "Pivot1",
+                vec![dimension("Command.region")],
+                vec![dimension("Command.quarter")],
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition.field_definitions.push(summary_def(
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let node = detail.children.as_ref().unwrap()[0].clone();
@@ -888,18 +1109,21 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![crosstab_object(
-            "Pivot1",
-            vec![dimension("Command.region"), dimension("Command.city")],
-            vec![dimension("Command.quarter")],
-        )],
+        vec![
+            crosstab_object(
+                "Pivot1",
+                vec![dimension("Command.region"), dimension("Command.city")],
+                vec![dimension("Command.quarter")],
+            ),
+            text_object("Label1", vec![lit("pivot")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition.field_definitions.push(summary_def(
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.crosstab");
     assert!(
         rows.iter().any(|e| e
@@ -915,11 +1139,14 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![crosstab_object(
-            "Pivot1",
-            vec![dimension("Command.region")],
-            vec![dimension("Command.quarter")],
-        )],
+        vec![
+            crosstab_object(
+                "Pivot1",
+                vec![dimension("Command.region")],
+                vec![dimension("Command.quarter")],
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition
@@ -929,7 +1156,7 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
         rpt_model::SummaryOperation::Count,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.crosstab");
     assert!(
         rows.iter().any(|e| e
@@ -944,22 +1171,25 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![crosstab_object(
-            "Pivot1",
-            vec![dimension("Command.region")],
-            vec![rpt_model::CrossTabDimension {
-                field_ref: "Command.quarter".to_string(),
-                period: Some(rpt_model::GroupCondition::Monthly),
-                ..rpt_model::CrossTabDimension::default()
-            }],
-        )],
+        vec![
+            crosstab_object(
+                "Pivot1",
+                vec![dimension("Command.region")],
+                vec![rpt_model::CrossTabDimension {
+                    field_ref: "Command.quarter".to_string(),
+                    period: Some(rpt_model::GroupCondition::Monthly),
+                    ..rpt_model::CrossTabDimension::default()
+                }],
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition.field_definitions.push(summary_def(
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.crosstab");
     assert!(
         rows.iter().any(|e| e
@@ -974,11 +1204,14 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![crosstab_object(
-            "Pivot1",
-            vec![dimension("Command.region")],
-            vec![dimension("Command.quarter")],
-        )],
+        vec![
+            crosstab_object(
+                "Pivot1",
+                vec![dimension("Command.region")],
+                vec![dimension("Command.quarter")],
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition
@@ -994,7 +1227,7 @@ fn crosstabs_outside_the_closed_shape_stay_open() {
     r.data_definition
         .field_definitions
         .push(summary_def(rpt_model::SummaryOperation::Sum, "Command.qty"));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.crosstab");
     assert!(
         rows.iter().any(|e| e
@@ -1034,7 +1267,7 @@ fn crosstab_grid_and_suppression_close_into_the_def() {
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let node = detail.children.as_ref().unwrap()[0].clone();
@@ -1048,7 +1281,7 @@ fn crosstab_grid_and_suppression_close_into_the_def() {
 #[test]
 fn crosstab_unexecuted_grid_options_consolidate_into_one_row() {
     // WP10 D-correctives: the options the closed shape does not execute keep
-    // ONE consolidated honest row — the payload lists every option the
+    // ONE consolidated row — the payload lists every option the
     // matrix renders without (cell margins, keep-columns, repeated labels,
     // suppressed dimension labels, region formats). The grand-total suppress
     // flags are honored (the totals flags stay off): they emit nothing.
@@ -1087,7 +1320,7 @@ fn crosstab_unexecuted_grid_options_consolidate_into_one_row() {
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let node = detail.children.as_ref().unwrap()[0].clone();
@@ -1125,14 +1358,17 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![object(
-            "Sales1",
-            ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
-                data_refs: vec!["Command.amount".to_string()],
-                category_refs: vec!["Command.region".to_string()],
-                ..rpt_model::ChartObject::default()
-            })),
-        )],
+        vec![
+            object(
+                "Sales1",
+                ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
+                    data_refs: vec!["Command.amount".to_string()],
+                    category_refs: vec!["Command.region".to_string()],
+                    ..rpt_model::ChartObject::default()
+                })),
+            ),
+            text_object("Label1", vec![lit("sales")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition
@@ -1145,7 +1381,7 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
         rpt_model::SummaryOperation::Sum,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     common::validate(&out.ir);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let node = detail.children.as_ref().unwrap()[0].clone();
@@ -1161,23 +1397,46 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
     }
     assert!(losses_of(&out, "loss.kind.chart").is_empty());
 
+    // An object with no category and no value reference lowers to the
+    // explicit empty chart (D018 / CE6): the placement renders the bare axes
+    // and warns `chart.empty`, and no coverage row is emitted.
+    let r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![
+            object("SalesShell", ReportObjectKind::Chart(Box::default())),
+            text_object("Label1", vec![lit("body")]),
+        ],
+    )]);
+    let out = import(&r);
+    assert!(losses_of(&out, "loss.kind.chart").is_empty());
+    let shell = common::node_by_id(&out.ir, "SalesShell").expect("the empty chart lowers");
+    assert_eq!(shell.kind, rpt_core::NodeKind::Chart);
+    assert!(
+        shell.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        shell.chart
+    );
     // The Area graph type is outside the closed set: Open with the shape as
     // the payload (the model never widens silently).
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![object(
-            "Sales2",
-            ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
-                definition: rpt_model::ChartDefinition {
-                    graph_type: rpt_model::ChartGraphType::Area,
-                    ..rpt_model::ChartDefinition::default()
-                },
-                ..rpt_model::ChartObject::default()
-            })),
-        )],
+        vec![
+            object(
+                "Sales2",
+                ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
+                    definition: rpt_model::ChartDefinition {
+                        graph_type: rpt_model::ChartGraphType::Area,
+                        ..rpt_model::ChartDefinition::default()
+                    },
+                    ..rpt_model::ChartObject::default()
+                })),
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.chart");
     // The Area graph type is outside the closed set: Open with the shape as
     // the payload (the model never widens silently), plus the dispatch's
@@ -1195,14 +1454,17 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
-        vec![object(
-            "Sales3",
-            ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
-                data_refs: vec!["Command.amount".to_string()],
-                category_refs: vec!["Command.region".to_string()],
-                ..rpt_model::ChartObject::default()
-            })),
-        )],
+        vec![
+            object(
+                "Sales3",
+                ReportObjectKind::Chart(Box::new(rpt_model::ChartObject {
+                    data_refs: vec!["Command.amount".to_string()],
+                    category_refs: vec!["Command.region".to_string()],
+                    ..rpt_model::ChartObject::default()
+                })),
+            ),
+            text_object("Label1", vec![lit("body")]),
+        ],
     )]);
     let mut r = r;
     r.data_definition.field_definitions.push(summary_def(
@@ -1213,7 +1475,7 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
         rpt_model::SummaryOperation::Average,
         "Command.amount",
     ));
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let rows = losses_of(&out, "loss.kind.chart");
     assert!(
         rows.iter().any(|e| e
@@ -1223,6 +1485,40 @@ fn chart_lowers_the_closed_shape_and_outliers_stay_open() {
             .contains("needs exactly one")),
         "{rows:?}"
     );
+}
+
+#[test]
+fn reader_notes_are_typed_diagnostics_not_coverage_rows() {
+    // D018 / CE4: the Crystal decode library's stage notes are typed warnings
+    // on the project, never `loss.decode.stage` coverage rows.
+    let r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![text_object("Label1", vec![lit("body")])],
+    )]);
+    let out = import_crystal(
+        &r,
+        &CrystalImportOptions {
+            source_name: "notes.rpt".to_string(),
+            decode_notes: vec!["unknown property skipped".to_string()],
+        },
+    )
+    .expect("the fixture imports");
+    assert!(
+        out.ir
+            .losses
+            .iter()
+            .all(|l| !l.catalog_id.starts_with("loss.decode")),
+        "{:?}",
+        out.ir.losses
+    );
+    let note = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "decode.stage")
+        .expect("the reader note is a typed diagnostic");
+    assert_eq!(note.source_ref, "decoder-note-1");
+    assert_eq!(note.severity, rpt_import_core::DiagnosticSeverity::Warning);
 }
 
 #[test]
@@ -1238,7 +1534,7 @@ fn dangling_subreport_becomes_placeholder() {
             }),
         )],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     let detail = out.ir.document.children.as_ref().unwrap()[0].clone();
     let child = detail.children.as_ref().unwrap()[0].clone();
     assert_eq!(child.kind, NodeKind::Text);
@@ -1256,8 +1552,12 @@ fn dangling_subreport_becomes_placeholder() {
 
 #[test]
 fn field_catalog_paths_and_types() {
-    let r = report(vec![]);
-    let out = import_crystal(&r, &opts());
+    let r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![text_object("Label1", vec![lit("orders")])],
+    )]);
+    let out = import(&r);
 
     let paths: Vec<(&str, FieldType)> = out
         .ir
@@ -1276,7 +1576,213 @@ fn field_catalog_paths_and_types() {
 }
 
 #[test]
-fn text_embedded_fields_split_into_nodes() {
+fn numeric_presentation_flags_and_bracketed_negative_lower() {
+    // PR4: `suppress_if_zero` and `display_reverse_sign` ride the format
+    // flags; `Bracketed` becomes the closed `;negative` section. The stored
+    // zero-value string is moot under zero suppression.
+    let numeric = NumericFieldFormat {
+        decimal_places: 0,
+        thousands_separator: true,
+        negative: NegativeFormat::Bracketed,
+        suppress_if_zero: true,
+        display_reverse_sign: true,
+        zero_value_string: "-".to_string(),
+        ..NumericFieldFormat::default()
+    };
+    let format = rpt_model::FieldFormat {
+        numeric,
+        ..rpt_model::FieldFormat::default()
+    };
+    let out = import(&report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![field_object_with_format(
+            "Amount",
+            "{Command.qty}",
+            FieldValueType::Number,
+            Some(format),
+        )],
+    )]));
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.format.patterns").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.format.patterns")
+    );
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "command.qty")
+        .expect("the formatted field");
+    let format = field.format.as_ref().expect("the format is attached");
+    assert_eq!(format.pattern, "#,##0;(#,##0)");
+    assert!(format.suppress_if_zero);
+    assert!(format.reverse_sign);
+}
+
+#[test]
+fn weekday_date_format_lowers_to_tokens() {
+    // PR4: the stored weekday element/position/enclosure/separator compose the
+    // `ddd`/`dddd` token with the same literals.
+    let date = DateFieldFormat {
+        system_default: DateSystemDefaultType::NotUsingWindowsDefaults,
+        date_order: DateOrder::DayMonthYear,
+        day: DayFormat::NumericDay,
+        month: MonthFormat::LongMonth,
+        year: YearFormat::LongYear,
+        day_of_week: DayOfWeekFormat::ShortDayOfWeek,
+        day_of_week_position: DayOfWeekPosition::LeadingPosition,
+        day_of_week_enclosure: DayOfWeekEnclosure::NotEnclosed,
+        prefix_separator: String::new(),
+        first_separator: " ".to_string(),
+        second_separator: " ".to_string(),
+        suffix_separator: String::new(),
+        day_of_week_separator: " ".to_string(),
+        ..DateFieldFormat::default()
+    };
+    let format = rpt_model::FieldFormat {
+        date,
+        ..rpt_model::FieldFormat::default()
+    };
+    let mut r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![field_object_with_format(
+            "When",
+            "{Command.when}",
+            FieldValueType::Date,
+            Some(format),
+        )],
+    )]);
+    r.database.tables[0]
+        .data_fields
+        .push(rpt_model::DbFieldDef {
+            name: "when".to_string(),
+            value_type: FieldValueType::Date,
+            ..rpt_model::DbFieldDef::default()
+        });
+    r.data_definition
+        .field_definitions
+        .push(db_def("Command", "when", FieldValueType::Date));
+    let out = import(&r);
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.format.patterns").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.format.patterns")
+    );
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "command.when")
+        .expect("the formatted field");
+    assert_eq!(
+        field
+            .format
+            .as_ref()
+            .expect("the format is attached")
+            .pattern,
+        "ddd d MMMM yyyy"
+    );
+}
+
+#[test]
+fn rich_text_paragraphs_carry_spacing_indents_and_inline_fields() {
+    // PR2 (docs/FORMAT.md §Runs): the paragraph line spacing and indents and
+    // the embedded field reference ride one rich text node; the Crystal run
+    // grammar's strikethrough/character spacing close through `RunStyle`.
+    let mut first = Paragraph::default();
+    first.indent.left_indent = rpt_model::Twips(720); // 12.7mm
+    first.indent.first_line_indent = rpt_model::Twips(-360); // -6.35mm
+    first.indent.line_spacing = rpt_model::LineSpacing {
+        spacing_type: rpt_model::LineSpacingType::Multiple,
+        raw: 0x0001_8000, // 1.5
+    };
+    let mut second = Paragraph::default();
+    second.indent.line_spacing = rpt_model::LineSpacing {
+        spacing_type: rpt_model::LineSpacingType::Exact,
+        raw: 240, // 4.233mm
+    };
+    let mut styled = lit("Hello ");
+    styled.font = Some(rpt_model::Font {
+        name: "Arial".to_string(),
+        size_pt: 10.0,
+        strikethrough: true,
+        ..rpt_model::Font::default()
+    });
+    styled.character_spacing = rpt_model::Twips(40); // 0.706mm
+
+    let object = object(
+        "Text1",
+        ReportObjectKind::Text(TextObject {
+            paragraphs: vec![
+                Paragraph {
+                    runs: vec![styled, fref("Command.name")],
+                    indent: first.indent,
+                },
+                Paragraph {
+                    runs: vec![lit("Exact")],
+                    indent: second.indent,
+                },
+            ],
+            ..TextObject::default()
+        }),
+    );
+    let out = import(&report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![object],
+    )]));
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.kind.rich-text").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.kind.rich-text")
+    );
+
+    let node = out.ir.document.children.as_ref().unwrap()[0]
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|node| node.runs.is_some())
+        .expect("one rich text node");
+    let runs = node.runs.as_ref().unwrap();
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    let paragraph = runs[0].paragraph.as_ref().expect("first paragraph");
+    assert_eq!(paragraph.line_spacing.as_ref().unwrap().multiple, Some(1.5));
+    let indent = paragraph.indent.as_ref().unwrap();
+    assert_eq!(indent.left.as_ref().unwrap().as_f64(), 12.7);
+    assert_eq!(indent.first_line.as_ref().unwrap().as_f64(), -6.4);
+    let style = runs[0].style.as_ref().expect("run style");
+    assert_eq!(style.font_family.as_deref(), Some("Arial"));
+    assert_eq!(style.strike, Some(true));
+    assert_eq!(style.letter_spacing, Some(0.7));
+    assert_eq!(runs[1].field_path.as_deref(), Some("command.name"));
+    // The break marker carries no paragraph; the second paragraph's exact
+    // pitch rides the first run after it.
+    assert_eq!(runs[2].text, "\n");
+    assert!(runs[2].paragraph.is_none());
+    assert_eq!(
+        runs[3]
+            .paragraph
+            .as_ref()
+            .unwrap()
+            .line_spacing
+            .as_ref()
+            .unwrap()
+            .exact
+            .as_ref()
+            .unwrap()
+            .as_f64(),
+        4.2
+    );
+}
+
+#[test]
+fn text_embedded_fields_stay_in_one_rich_node() {
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
@@ -1285,27 +1791,32 @@ fn text_embedded_fields_split_into_nodes() {
             vec![lit("Hello "), fref("Command.name"), lit("!")],
         )],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
 
     let detail = out.ir.document.children.as_ref().unwrap()[0]
         .children
         .as_ref()
         .unwrap();
-    assert_eq!(detail.len(), 3);
+    // PR2: the literal runs and the dynamic value keep the paragraph flow —
+    // one rich text node, never a field/text node sequence.
+    assert_eq!(detail.len(), 1);
     assert_eq!(detail[0].kind, NodeKind::Text);
-    assert_eq!(detail[0].text.as_deref(), Some("Hello "));
-    assert_eq!(detail[1].kind, NodeKind::Field);
-    assert_eq!(detail[2].kind, NodeKind::Text);
-    assert_eq!(detail[2].text.as_deref(), Some("!"));
+    let runs = detail[0].runs.as_ref().expect("one rich text node");
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].text, "Hello ");
+    assert_eq!(runs[1].field_path.as_deref(), Some("command.name"));
+    assert!(runs[1].text.is_empty());
+    assert_eq!(runs[2].text, "!");
+    // No `loss.kind.rich-text` row survives: the construct executes inline.
+    assert!(losses_of(&out, "loss.kind.rich-text").is_empty());
 
-    assert_eq!(common::data_nodes(&out.ir).len(), 1);
     assert!(out.ir.fields.iter().any(|f| f.path == "command.name"));
 }
 
 #[test]
 fn formula_object_binds_to_prefixed_path() {
-    // WP5: a formula definition with an empty body is a decode fallback (the
-    // node renders the honest placeholder; no `@Total` data field is invented).
+    // D018 / CE4: a formula definition with an empty body is a malformed
+    // source — the import fails with a precise code and produces nothing.
     let r = report(vec![area(
         AreaSectionKind::Detail,
         "Details",
@@ -1316,23 +1827,18 @@ fn formula_object_binds_to_prefixed_path() {
             FieldValueType::Unknown,
         )],
     )]);
-    let out = import_crystal(&r, &opts());
-
-    assert!(common::data_nodes(&out.ir).is_empty());
-    // The formula declaration stays in the field catalog (it is a source
-    // definition); only the usage binding is gone.
-    assert!(
-        out.ir
-            .losses
-            .iter()
-            .any(|l| l.catalog_id == "loss.decode.fallback"
-                && l.status == rpt_core::LossStatus::Open)
-    );
+    let error = import_crystal(&r, &opts()).expect_err("an empty formula body fails the import");
+    assert_eq!(error.code, "decode.construct-incomplete");
+    assert_eq!(error.source_ref, "Field1");
 }
 
 #[test]
 fn page_setup_snaps_to_preset() {
-    let mut r = report(vec![]);
+    let mut r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![text_object("Label1", vec![lit("orders")])],
+    )]);
     r.print_options.content_width = rpt_model::Twips(10205);
     r.print_options.content_height = rpt_model::Twips(14570);
     r.print_options.margins = rpt_model::PageMargins {
@@ -1341,11 +1847,110 @@ fn page_setup_snaps_to_preset() {
         top: rpt_model::Twips(1134),
         bottom: rpt_model::Twips(1134),
     };
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
 
     assert_eq!(out.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
     assert_eq!(out.ir.page_setup.margins.top.as_f64(), 20.0);
     assert_eq!(out.ir.page_setup.margins.left.as_f64(), 15.0);
+}
+
+#[test]
+fn layout_behavior_tokens_lower_into_the_closed_style_struct() {
+    // PR3 (docs/FORMAT.md §Layout behavior tokens): rotation, grow-to-fit,
+    // drop shadow and the rounded box lower into the closed style struct; no
+    // style-map or geometry row survives.
+    let mut rotated = text_object("Rotated1", vec![lit("sideways")]);
+    rotated.format.text_rotation = rpt_model::TextRotationAngle::Rotate90;
+    rotated.border.has_drop_shadow = true;
+    let mut grow = field_object(
+        "Grow1",
+        "{Command.name}",
+        FieldRefKind::DatabaseField,
+        FieldValueType::String,
+    );
+    grow.format.can_grow = true;
+    let boxed = object(
+        "Box1",
+        ReportObjectKind::Box(rpt_model::BoxShape {
+            corner_ellipse_width: rpt_model::Twips(375),
+            corner_ellipse_height: rpt_model::Twips(375),
+            ..rpt_model::BoxShape::default()
+        }),
+    );
+    let r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![rotated, grow, boxed],
+    )]);
+    let out = import(&r);
+
+    assert!(
+        losses_of(&out, "loss.style.map").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.style.map")
+    );
+    assert!(
+        losses_of(&out, "loss.geometry.shapes").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.geometry.shapes")
+    );
+
+    let nodes = common::nodes(&out.ir);
+    let rotated = nodes
+        .iter()
+        .find(|node| node.id.as_str() == "Rotated1")
+        .expect("the rotated text lowers");
+    let style = rotated.style_hints.as_ref().expect("the style struct");
+    assert_eq!(style.text_rotation, Some(90));
+    assert_eq!(style.drop_shadow, Some(true));
+
+    let grow = nodes
+        .iter()
+        .find(|node| node.id.as_str() == "Grow1")
+        .expect("the growable field lowers");
+    assert_eq!(
+        grow.style_hints.as_ref().and_then(|style| style.can_grow),
+        Some(true)
+    );
+
+    let boxed = nodes
+        .iter()
+        .find(|node| node.id.as_str() == "Box1")
+        .expect("the box lowers");
+    assert_eq!(
+        boxed
+            .style_hints
+            .as_ref()
+            .and_then(|style| style.corner_radius),
+        Some(6.6),
+        "375 twips is 6.6 mm at the IR precision"
+    );
+}
+
+#[test]
+fn page_setup_uses_the_declared_paper_when_the_content_box_is_empty() {
+    // Older typed-DataSet-era reports store paper A4 and margins but leave the
+    // content box at zero; the declared paper is authoritative (deriving the
+    // page from content + margins alone synthesized a page smaller than its
+    // own margins and failed validation).
+    let mut r = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![text_object("Label1", vec![lit("orders")])],
+    )]);
+    r.print_options.paper_size = rpt_model::PaperSize::PaperA4;
+    r.print_options.content_width = rpt_model::Twips(0);
+    r.print_options.content_height = rpt_model::Twips(0);
+    r.print_options.margins = rpt_model::PageMargins {
+        left: rpt_model::Twips(360),
+        right: rpt_model::Twips(360),
+        top: rpt_model::Twips(360),
+        bottom: rpt_model::Twips(360),
+    };
+    let out = import(&r);
+
+    assert_eq!(out.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
+    assert_eq!(out.ir.page_setup.margins.left.as_f64(), 6.4);
 }
 
 #[test]
@@ -1363,7 +1968,7 @@ fn unsupported_objects_are_reported() {
                 ReportObjectKind::Picture(rpt_model::PictureObject {
                     // A payload with no recognizable image magic: sniffed to
                     // `Unknown`, whose media type is not `image/*` — the
-                    // honest Open row (metafiles keep theirs as assets).
+                    // Open row (metafiles keep theirs as assets).
                     data: vec![0x12, 0x34, 0x56, 0x78],
                     ..rpt_model::PictureObject::default()
                 }),
@@ -1374,10 +1979,10 @@ fn unsupported_objects_are_reported() {
             ),
         ],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
 
     // WP9 (docs/FORMAT.md §Images): an empty picture payload is a placement
-    // without data — the image node lowers (honest empty box), no row.
+    // without data — the image node lowers (empty box), no row.
     let detail = out.ir.document.children.as_ref().unwrap();
     let images: Vec<_> = detail[0]
         .children
@@ -1439,8 +2044,10 @@ fn suppressed_areas_are_skipped() {
         ..AreaFormat::default()
     };
     let r = report(vec![suppressed]);
-    let out = import_crystal(&r, &opts());
-    assert!(out.ir.document.children.is_none());
+    // Every area is suppressed, so the report has no printable body: the
+    // import fails with the precise empty-body code (D018 / CE4).
+    let error = import_crystal(&r, &opts()).expect_err("a fully suppressed report has no body");
+    assert_eq!(error.code, "import.empty-body");
 }
 
 #[test]
@@ -1456,7 +2063,7 @@ fn page_header_keeps_role_with_per_object_losses() {
             ),
         ],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     assert!(out.ir.page_setup.running_header.is_none());
     let children = out.ir.document.children.as_ref().unwrap();
     assert_eq!(children.len(), 1);
@@ -1484,7 +2091,7 @@ fn page_number_field_object_sets_show_page_numbers() {
             FieldValueType::Unknown,
         )],
     )]);
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     // WP6 Pagina: the special becomes a {page} template text node; the
     // bool sink is dead (importers never write showPageNumbers).
     assert_eq!(out.ir.page_setup.show_page_numbers, None);
@@ -1537,7 +2144,7 @@ fn summary_object_lowers_to_a_total() {
         }],
         ..rpt_model::Table::default()
     });
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     // D014 / WP4: the whole-formula summary lowers into totals[] — the node
     // is a display node with **no** binding and no ledger row.
     assert!(losses_of(&out, "loss.total.summary").is_empty());
@@ -1581,7 +2188,7 @@ fn summary_in_detail_keeps_its_open_row() {
         }],
         ..rpt_model::Table::default()
     });
-    let out = import_crystal(&r, &opts());
+    let out = import(&r);
     // A summary inside the detail band prints the running value per record:
     // the evaluation-time semantics have no total yet, so the row stays Open
     // with the source payload (and the node keeps its field binding).
@@ -1592,4 +2199,354 @@ fn summary_in_detail_keeps_its_open_row() {
         "{summaries:?}"
     );
     assert!(out.ir.totals.is_empty());
+}
+
+#[test]
+fn ce3_blob_field_and_group_options_lower() {
+    let text = |name: &str, text: &str| ReportObject {
+        name: name.to_string(),
+        kind: ReportObjectKind::Text(TextObject {
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: text.to_string(),
+                    ..TextRun::default()
+                }],
+                ..Paragraph::default()
+            }],
+            ..TextObject::default()
+        }),
+        ..ReportObject::default()
+    };
+    let area = |kind: AreaSectionKind, name: &str, objects: Vec<ReportObject>| Area {
+        kind,
+        name: name.to_string(),
+        sections: vec![Section {
+            kind,
+            name: name.to_string(),
+            objects,
+            ..Section::default()
+        }],
+        ..Area::default()
+    };
+    let mut report = Report {
+        report_definition: ReportDefinition {
+            areas: vec![
+                area(
+                    AreaSectionKind::GroupHeader,
+                    "Group Header 1",
+                    vec![text("GroupTitle", "Group")],
+                ),
+                area(
+                    AreaSectionKind::Detail,
+                    "Details",
+                    vec![
+                        text("Name", "x"),
+                        ReportObject {
+                            name: "Photo".to_string(),
+                            kind: ReportObjectKind::BlobField(BlobFieldObject {
+                                data_source: "{Command.photo}".to_string(),
+                            }),
+                            ..ReportObject::default()
+                        },
+                    ],
+                ),
+            ],
+            ..ReportDefinition::default()
+        },
+        database: Database {
+            tables: vec![Table {
+                name: "ORDERS".to_string(),
+                alias: "Command".to_string(),
+                data_fields: vec![DbFieldDef {
+                    name: "photo".to_string(),
+                    value_type: FieldValueType::String,
+                    ..DbFieldDef::default()
+                }],
+                ..Table::default()
+            }],
+            ..Database::default()
+        },
+        data_definition: rpt_model::DataDefinition {
+            field_definitions: vec![db_def("Command", "photo", FieldValueType::String)],
+            ..rpt_model::DataDefinition::default()
+        },
+        ..Report::default()
+    };
+    report.data_definition.groups.push(Group {
+        condition_field: "Command.photo".to_string(),
+        area_format: GroupAreaFormat {
+            keep_group_together: true,
+            repeat_group_header: true,
+            visible_groups_per_page: 2,
+        },
+        ..Group::default()
+    });
+    let out = import(&report);
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.group.options").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.groups.len(), 1, "{:?}", common::repeats(&out.ir));
+    assert_eq!(repeat.groups[0].keep_together, Some(true));
+    assert_eq!(repeat.groups[0].visible_groups_per_page, Some(2));
+    let mut image_path = None;
+    out.ir.document.for_each_node(&mut |node| {
+        if node.id.as_str() == "Photo" {
+            image_path = node.image.as_ref().and_then(|image| image.path.clone());
+        }
+    });
+    assert_eq!(image_path.as_deref(), Some("Command.photo"));
+}
+
+// ── PR5: group periods and conditional styles ──────────────────────────────
+
+fn date_group_report(condition: GroupCondition) -> Report {
+    let mut report = report(vec![
+        area(
+            AreaSectionKind::GroupHeader,
+            "Group Header 1",
+            vec![text_object("GroupLbl", vec![lit("Group")])],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            "Details",
+            vec![field_object(
+                "Day",
+                "{Command.date}",
+                FieldRefKind::DatabaseField,
+                FieldValueType::DateTime,
+            )],
+        ),
+    ]);
+    report.database.tables[0].data_fields.push(DbFieldDef {
+        name: "date".to_string(),
+        value_type: FieldValueType::DateTime,
+        ..DbFieldDef::default()
+    });
+    report.data_definition.field_definitions.push(db_def(
+        "Command",
+        "date",
+        FieldValueType::DateTime,
+    ));
+    report.data_definition.groups.push(Group {
+        condition_field: "Command.date".to_string(),
+        date_condition: Some(condition),
+        ..Group::default()
+    });
+    report
+}
+
+#[test]
+fn crystal_period_groups_lower_to_the_closed_week_month_quarter_year_set() {
+    use rpt_core::v2::GroupPeriod;
+    for (condition, period) in [
+        (GroupCondition::Weekly, GroupPeriod::Week),
+        (GroupCondition::Monthly, GroupPeriod::Month),
+        (GroupCondition::Quarterly, GroupPeriod::Quarter),
+        (GroupCondition::Annually, GroupPeriod::Year),
+        (GroupCondition::Daily, GroupPeriod::Day),
+    ] {
+        let out = import(&date_group_report(condition));
+        common::validate(&out.ir);
+        assert!(
+            losses_of(&out, "loss.group.key").is_empty(),
+            "{condition:?}: {:?}",
+            out.ir.losses
+        );
+        let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+        assert_eq!(repeat.groups.len(), 1);
+        assert_eq!(repeat.groups[0].period, Some(period), "{condition:?}");
+    }
+}
+
+#[test]
+fn a_period_group_without_a_detail_band_lowers_to_a_group_only_repeat() {
+    let mut report = report(vec![
+        area(
+            AreaSectionKind::GroupHeader,
+            "Group Header 1",
+            vec![text_object("GroupLbl", vec![lit("Group")])],
+        ),
+        area(
+            AreaSectionKind::GroupFooter,
+            "Group Footer 1",
+            vec![text_object("GroupFoot", vec![lit("End")])],
+        ),
+    ]);
+    report.data_definition.groups.push(Group {
+        condition_field: "Command.name".to_string(),
+        ..Group::default()
+    });
+    let out = import(&report);
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.group.key").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let repeat_node = common::nodes(&out.ir)
+        .into_iter()
+        .find(|node| node.kind == NodeKind::Repeat)
+        .expect("the group-only repeat lowers");
+    assert!(
+        repeat_node.children.as_ref().is_none_or(Vec::is_empty),
+        "the group-only repeat has no row children"
+    );
+    let repeat = repeat_node.repeat.as_ref().expect("repeat spec");
+    assert_eq!(repeat.groups.len(), 1);
+    assert!(repeat.groups[0].header.is_some());
+    assert!(repeat.groups[0].footer.is_some());
+}
+
+#[test]
+fn a_period_group_on_a_non_date_field_fails_the_import() {
+    let mut report = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![field_object(
+            "Name",
+            "{Command.name}",
+            FieldRefKind::DatabaseField,
+            FieldValueType::String,
+        )],
+    )]);
+    report.data_definition.groups.push(Group {
+        condition_field: "Command.name".to_string(),
+        date_condition: Some(GroupCondition::Monthly),
+        ..Group::default()
+    });
+    let error = import_crystal(&report, &opts()).expect_err("a non-date period key fails");
+    assert_eq!(error.code, "import.group-period");
+    assert!(error.message.contains("Command.name"), "{error:?}");
+}
+
+#[test]
+fn a_conditional_back_color_lowers_to_a_style_when_rule() {
+    let mut boxed = object(
+        "Box3",
+        ReportObjectKind::Box(rpt_model::BoxShape::default()),
+    );
+    boxed.border.condition_formulas = vec![(
+        "Back_Color".to_string(),
+        "IF (RecordNumber Mod 2 = 0) THEN\r\nColor (240, 240, 240)\r\nELSE\r\ncrNoColor"
+            .to_string(),
+    )];
+    let report = report(vec![area(AreaSectionKind::Detail, "Details", vec![boxed])]);
+    let out = import(&report);
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.style.conditional").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let node = common::node_by_id(&out.ir, "Box3").expect("the box lowers");
+    assert_eq!(node.style_when.len(), 1, "{:?}", node.style_when);
+    assert_eq!(
+        node.style_when[0].style.background.as_deref(),
+        Some("#f0f0f0")
+    );
+    assert!(
+        node.style_when[0]
+            .condition
+            .source
+            .contains("record_number"),
+        "{}",
+        node.style_when[0].condition.source
+    );
+}
+
+#[test]
+fn a_display_string_formula_lowers_to_the_field_value_expression() {
+    let mut field = field_object(
+        "Displayed",
+        "{Command.qty}",
+        FieldRefKind::DatabaseField,
+        FieldValueType::Number,
+    );
+    field.format.condition_formulas = vec![(
+        "Display_String".to_string(),
+        "if CStr({Command.qty}) = \"0\" then \"zero\" else CStr({Command.qty})".to_string(),
+    )];
+    let report = report(vec![area(AreaSectionKind::Detail, "Details", vec![field])]);
+    let out = import(&report);
+    common::validate(&out.ir);
+    assert!(
+        losses_of(&out, "loss.style.conditional").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let node = common::node_by_id(&out.ir, "Displayed").expect("the field lowers");
+    let expr = node
+        .data
+        .as_ref()
+        .and_then(|data| data.expr.as_ref())
+        .expect("the display formula replaces the binding");
+    assert!(expr.source.contains("if"), "{}", expr.source);
+    assert!(expr.source.contains("zero"), "{}", expr.source);
+}
+
+#[test]
+fn an_unmapped_conditional_formula_keeps_its_row() {
+    let mut text = text_object("Styled", vec![lit("text")]);
+    text.format.condition_formulas = vec![("Font_Style".to_string(), "1".to_string())];
+    let report = report(vec![area(AreaSectionKind::Detail, "Details", vec![text])]);
+    let out = import(&report);
+    common::validate(&out.ir);
+    let rows = losses_of(&out, "loss.style.conditional");
+    assert_eq!(rows.len(), 1, "{:?}", out.ir.losses);
+    assert_eq!(rows[0].payload.as_deref(), Some("Font_Style=1"));
+}
+
+// ── PR5: graphic-location pictures are data-less placements, no row ────────
+
+fn tiny_png() -> Vec<u8> {
+    rpt_core::b64::decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    )
+    .expect("the PNG fixture decodes")
+}
+
+#[test]
+fn graphic_location_pictures_are_data_less_placements_without_a_row() {
+    // Carrier 1: the decoded `location_formula`.
+    let swapped = rpt_model::PictureObject {
+        location_formula: Some(rpt_model::Formula("{Command.name}".to_string())),
+        ..rpt_model::PictureObject::default()
+    };
+    // Carrier 2: the conditional-format slot only, with static bytes that the
+    // runtime formula overrides.
+    let condition_only = rpt_model::PictureObject {
+        data: tiny_png(),
+        ..rpt_model::PictureObject::default()
+    };
+    let mut condition_object = object("Picture2", ReportObjectKind::Picture(condition_only));
+    condition_object.format.condition_formulas =
+        vec![("Graphic_Location".to_string(), "{Command.name}".to_string())];
+    let report = report(vec![area(
+        AreaSectionKind::Detail,
+        "Details",
+        vec![
+            object("Picture1", ReportObjectKind::Picture(swapped)),
+            condition_object,
+        ],
+    )]);
+    let out = import(&report);
+    common::validate(&out.ir);
+    // The documented closure (docs/LOSS-MAP.md §19): no ledger row for the
+    // placement itself.
+    assert!(
+        losses_of(&out, "loss.kind.image").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    // The placements stay in the document and carry no static asset.
+    let images: Vec<_> = common::nodes(&out.ir)
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Image)
+        .collect();
+    assert_eq!(images.len(), 2, "{:?}", images);
+    assert!(images.iter().all(|node| node.image.is_none()));
 }

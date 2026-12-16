@@ -91,6 +91,11 @@ body {
   margin-bottom: 12px;
 }
 
+.rs-preview-status--error {
+  color: var(--vscode-errorForeground, #d13438);
+  font-weight: 600;
+}
+
 .rs-pages {
   display: flex;
   flex-direction: column;
@@ -167,6 +172,129 @@ body {
 .rs-conditional--unset > .rs-conditional-tag,
 .rs-conditional--unknown > .rs-conditional-tag {
   color: #92400e;
+}
+
+/* D020 / WP39: the render log panel. A native-themed, compact table of stages,
+   timings and diagnostics; no animation, so reduced motion needs no override. */
+.rs-preview-log {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: var(--vscode-editorWidget-background, #252526);
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: var(--rs-radius-sm);
+}
+
+.rs-log-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rs-log-title {
+  flex: 1;
+  margin: 0;
+  font-size: var(--rs-text-md);
+  font-weight: 600;
+}
+
+.rs-log-action,
+.rs-log-goto {
+  min-height: 24px;
+  padding: 1px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: var(--rs-radius-sm);
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground, #cccccc));
+  font-family: inherit;
+  font-size: var(--rs-text-sm);
+  cursor: pointer;
+}
+
+.rs-log-action:hover,
+.rs-log-goto:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+
+.rs-log-action:focus-visible,
+.rs-log-goto:focus-visible {
+  outline: var(--rs-focus-ring);
+  outline-offset: 1px;
+}
+
+.rs-log-summary {
+  margin: 6px 0;
+  font-size: var(--rs-text-sm);
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+}
+
+.rs-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rs-log-entry {
+  display: grid;
+  grid-template-columns: 76px 58px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-left: 3px solid transparent;
+  font-size: var(--rs-text-sm);
+}
+
+.rs-log-entry--warning {
+  border-left-color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.rs-log-entry--error {
+  border-left-color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.rs-log-stage,
+.rs-log-ms,
+.rs-log-meta {
+  font-family: var(--vscode-editor-font-family, monospace);
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rs-log-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rs-log-empty {
+  color: var(--vscode-descriptionForeground, #a0a0a0);
+  font-size: var(--rs-text-sm);
+  font-style: italic;
+}
+
+@media print {
+  .rs-preview-log {
+    display: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .rs-preview-log {
+    border: 1px solid CanvasText;
+  }
+
+  .rs-log-action,
+  .rs-log-goto {
+    border: 1px solid ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+    forced-color-adjust: none;
+  }
 }
 
 /* The print surface is the pages, not the webview chrome. Paged.js already

@@ -1,5 +1,5 @@
 // WP22 MCP stdio test: spawns the bundled server and speaks newline-delimited
-// JSON-RPC 2.0. Covers the six tools, the resources, the semantic view, the
+// JSON-RPC 2.0. Covers the seven tools, the resources, the semantic view, the
 // grid precedence, the three reportset forms, ambiguity errors and the
 // one-canonical-form / ledger-never-packed rules.
 //
@@ -194,11 +194,12 @@ async function main() {
     const tools = await client.request("tools/list");
     const toolNames = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
     check(
-      "tools/list has the six tools",
+      "tools/list has the seven tools",
       JSON.stringify(toolNames) ===
         JSON.stringify([
           "create_report",
           "declare_data_source",
+          "import_data_model",
           "modify_report_layout",
           "package_report",
           "render_preview",
@@ -442,6 +443,184 @@ async function main() {
           ?.sourceId === "crm" &&
         secondDeclare.value?.fields?.find((field) => field.path === "order.customer")
           ?.label === "Customer name"
+    );
+
+    // PR8: a credential in a declared data source never reaches the response,
+    // the written `.rpts` or the definition resource.
+    const secretReport = await client.tool("create_report", {
+      id: "secret-report",
+      name: "Secret report",
+    });
+    check("the secret fixture report is created", !secretReport.isError, secretReport.text);
+    const secretDeclare = await client.tool("declare_data_source", {
+      id: "secret-report",
+      sourceId: "crm",
+      kind: "sql",
+      query: "Server=db.internal;Password=hunter2;",
+      description: "Authorization: Bearer abc.def-123_456",
+    });
+    check(
+      "declare_data_source response redacts the query",
+      !secretDeclare.isError &&
+        !secretDeclare.text.includes("hunter2") &&
+        secretDeclare.text.includes("[REDACTED]"),
+      secretDeclare.text
+    );
+    const secretFile = fs.readFileSync(
+      path.join(workspace, "secret-report", "secret-report.rpts"),
+      "utf8"
+    );
+    check(
+      "the .rpts written by MCP carries no secret",
+      !secretFile.includes("hunter2") &&
+        !secretFile.includes("db.internal") &&
+        !secretFile.includes("abc.def-123_456"),
+      secretFile.slice(0, 400)
+    );
+    const secretDefinition = await client.read("reports://secret-report/definition");
+    check(
+      "the definition resource redacts the secret",
+      !JSON.stringify(secretDefinition).includes("hunter2")
+    );
+
+    // D019 / DM4: the model tree upserts with the source and the semantic view
+    // exposes it; an invalid model is a structured failure and nothing writes.
+    const crmModel = {
+      version: 1,
+      root: {
+        name: "crm",
+        kind: "array",
+        item: {
+          name: "row",
+          kind: "object",
+          children: [
+            { name: "customer", kind: "string" },
+            { name: "total", kind: "number" },
+          ],
+        },
+      },
+    };
+    const modeled = await client.tool("declare_data_source", {
+      id: "orders",
+      sourceId: "crm",
+      kind: "sql",
+      model: crmModel,
+      fields: [
+        {
+          path: "crm.customer",
+          type: "string",
+          sourceId: "crm",
+          modelPath: "crm.customer",
+        },
+        {
+          path: "crm.total",
+          type: "number",
+          sourceId: "crm",
+          modelPath: "crm.total",
+        },
+      ],
+    });
+    check("declare_data_source carries the model", !modeled.isError, modeled.text);
+    check(
+      "the model upserts with the source",
+      modeled.value?.dataSources?.find((source) => source.id === "crm")?.model
+        ?.root?.name === "crm"
+    );
+    check(
+      "the semantic view exposes the model",
+      modeled.value?.semanticView?.dataSources?.find((source) => source.id === "crm")
+        ?.model?.root?.name === "crm"
+    );
+    const badModel = await client.tool("declare_data_source", {
+      id: "orders",
+      sourceId: "crm",
+      kind: "sql",
+      model: { version: 1, root: { name: "crm", kind: "array" } },
+    });
+    check(
+      "an invalid model is rejected with structured findings",
+      badModel.isError &&
+        Array.isArray(badModel.value?.errors) &&
+        badModel.value.errors.length > 0,
+      badModel.text
+    );
+
+    // import_data_model: CSV text → model + projected fields + sample.
+    const importedModel = await client.tool("import_data_model", {
+      id: "orders",
+      sourceId: "csvOrders",
+      format: "csv",
+      content: "name,qty\nA,1\nB,2\n",
+    });
+    check("import_data_model succeeds", !importedModel.isError, importedModel.text);
+    const csvSource = importedModel.value?.dataSources?.find(
+      (source) => source.id === "csvOrders"
+    );
+    check(
+      "the CSV model root is the array data",
+      csvSource?.model?.root?.name === "data" &&
+        csvSource.model.root.kind === "array"
+    );
+    check(
+      "the CSV model carries the typed columns",
+      csvSource?.model?.root?.item?.children?.length === 2 &&
+        csvSource.model.root.item.children[1].name === "qty" &&
+        csvSource.model.root.item.children[1].kind === "number"
+    );
+    check(
+      "import_data_model projects the model leaves into fields",
+      importedModel.value?.fields?.some(
+        (field) =>
+          field.path === "data.qty" &&
+          field.type === "number" &&
+          field.sourceId === "csvOrders" &&
+          field.modelPath === "data.qty"
+      ),
+      JSON.stringify(importedModel.value?.fields)
+    );
+    check(
+      "import_data_model returns the deterministic sample",
+      Array.isArray(importedModel.value?.sample?.data) &&
+        importedModel.value.sample.data.length === 2 &&
+        importedModel.value.sample.data[0].qty === 1
+    );
+    check(
+      "the semantic view exposes the imported model",
+      importedModel.value?.semanticView?.dataSources?.find(
+        (source) => source.id === "csvOrders"
+      )?.model?.root?.name === "data"
+    );
+    const base64Model = await client.tool("import_data_model", {
+      id: "orders",
+      sourceId: "base64Orders",
+      format: "tsv",
+      contentBase64: Buffer.from("id\tamount\n1\t2\n").toString("base64"),
+      declareFields: false,
+    });
+    check("base64 content imports", !base64Model.isError, base64Model.text);
+    check(
+      "declareFields:false leaves fields[] untouched",
+      !base64Model.value?.fields?.some(
+        (field) => field.sourceId === "base64Orders"
+      )
+    );
+    const bothContent = await client.tool("import_data_model", {
+      id: "orders",
+      sourceId: "both",
+      format: "csv",
+      content: "a\n1\n",
+      contentBase64: "YQoxCg==",
+    });
+    check("exactly one content field is required", bothContent.isError);
+    const badFormat = await client.tool("import_data_model", {
+      id: "orders",
+      sourceId: "yaml",
+      format: "yaml",
+      content: "a: 1",
+    });
+    check(
+      "an unknown model format is rejected",
+      badFormat.isError && badFormat.value?.errors?.[0]?.code === "params.invalid"
     );
 
     const valid = await client.tool("validate_report", { id: "orders" });

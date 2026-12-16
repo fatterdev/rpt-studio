@@ -15,7 +15,7 @@ use rpt_import_core::{
     import_frx, import_jrxml, import_mrt, import_rdl, import_repx,
 };
 use rpt_runtime_core::{
-    RenderOptions, RuntimeTemplate, WarningCode, render_template_to_html, render_template_to_pdf,
+    RenderOptions, RuntimeTemplate, render_template_to_html, render_template_to_pdf,
 };
 
 fn template(ir: &rpt_core::v2::ProjectIr) -> RuntimeTemplate {
@@ -63,6 +63,7 @@ fn imported_jrxml_renders_through_the_positioned_paginator() {
 
     let result = render_template_to_html(&template(&ir), &data(), &RenderOptions::default())
         .expect("runtime renders the imported v2 document");
+    assert!(result.ok, "render errors: {:?}", result.errors);
     let html = result.html;
     // One page sheet (body fits), Paged.js markers absent.
     assert_eq!(html.matches("class=\"rs-page\"").count(), 1);
@@ -80,7 +81,7 @@ fn imported_jrxml_renders_through_the_positioned_paginator() {
         result
             .warnings
             .iter()
-            .all(|w| w.code != WarningCode::UnboundField),
+            .all(|w| w.code != rpt_runtime_core::codes::FIELD_UNBOUND),
         "unbound row fields: {:?}",
         result.warnings
     );
@@ -100,7 +101,7 @@ fn imported_jrxml_renders_through_the_positioned_paginator() {
     assert!(
         pdf.warnings
             .iter()
-            .all(|w| w.code != WarningCode::PositionedOverflow),
+            .all(|w| w.code != rpt_runtime_core::codes::LAYOUT_OVERFLOW),
         "unexpected overflow: {:?}",
         pdf.warnings
     );
@@ -235,7 +236,12 @@ fn imported_rdl_body_positions_stack_exactly() {
     let result = render_template_to_html(&template(&ir), &data(), &RenderOptions::default())
         .expect("renders");
     let html = result.html;
-    assert_eq!(html.matches("class=\"rs-page\"").count(), 1);
+    assert_eq!(
+        html.matches("class=\"rs-page\"").count(),
+        1,
+        "{:?}",
+        result.errors
+    );
     // The tablix row stride is the 0.25in row height; the repeat renders rows.
     assert!(html.contains("data-node-id=\"LineTable\""));
     // WP4 follow-up: the tablix bindings resolve per row (`lines.{column}` —
@@ -244,7 +250,7 @@ fn imported_rdl_body_positions_stack_exactly() {
         result
             .warnings
             .iter()
-            .all(|w| w.code != WarningCode::UnboundField),
+            .all(|w| w.code != rpt_runtime_core::codes::FIELD_UNBOUND),
         "unbound row fields: {:?}",
         result.warnings
     );
@@ -425,7 +431,7 @@ fn imported_group_band_content_renders_row_values() {
             result
                 .warnings
                 .iter()
-                .all(|w| w.code != WarningCode::UnboundField),
+                .all(|w| w.code != rpt_runtime_core::codes::FIELD_UNBOUND),
             "{label} unbound row fields: {:?}",
             result.warnings
         );

@@ -102,6 +102,11 @@
       "description": "Named aggregate registry (same accumulation semantics as v1, docs/FORMAT.md §Totals). v2 change: no nodeIds here - display nodes point back via their own totalId (one direction of reference, one display per node). Totals with no display node stay valid (scripts consume them via total(\"id\")).",
       "items": { "$ref": "#/$defs/total" }
     },
+    "variables": {
+      "type": "array",
+      "description": "First-class report/group/row variables (D018 / CE3, docs/FORMAT.md §Variables). Every declaration is executable, used or not: a usage lowers to variable(\"id\") and the runtime evaluates each definition per its instance scope. Additive: old readers ignore the key.",
+      "items": { "$ref": "#/$defs/variable" }
+    },
     "losses": {
       "type": "array",
       "description": "Loss ledger (docs/LOSS-MAP.md), unchanged from v1: only open/outOfScope entries; occurrenceId = first 16 hex of sha256(catalogId + NUL + sourceRef), unique; nodeIds is a jump hint that may dangle; deleting nodes never touches the ledger.",
@@ -148,7 +153,7 @@
     "behavior": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Explicit per-node placement behavior (positioned-only). Defaults equal the v1 semantics, so absence means v1 behavior. Unknown values degrade honestly: defaults + warning, never a hard failure.",
+      "description": "Explicit per-node placement behavior (positioned-only). Defaults equal the v1 semantics, so absence means v1 behavior. Unknown values are preserved and reported as validation warnings; behavior metadata is inert (the documented default applies; D018).",
       "properties": {
         "overflow": { "enum": ["wrap", "truncate"], "default": "wrap", "description": "wrap: content wraps within frame.width and pushes the stack (v1). truncate: clips at frame.height, no push, declared - no positionedOverflow warning." },
         "anchor": { "enum": ["float", "fixed"], "default": "float", "description": "float: participates in the sibling stack, y shifts with preceding growth (v1). fixed: y absolute in the parent content box, exempt from stack pushes." }
@@ -189,7 +194,11 @@
         "lineHeight": { "type": "number", "description": "Line-height ratio (multiple of the font size)." },
         "breakBefore": { "enum": ["page", "avoid"] },
         "breakAfter": { "enum": ["page", "avoid"] },
-        "keepWithNext": { "type": "boolean" }
+        "keepWithNext": { "type": "boolean" },
+        "canGrow": { "type": "boolean", "description": "PR3 grow-to-fit height (positioned): text/field content, the image's intrinsic aspect height or the container children's extent; the following body siblings/rows shift." },
+        "textRotation": { "enum": [0, 90, 180, 270], "description": "PR3 rotated text (positioned text/field leaves), degrees counter-clockwise." },
+        "dropShadow": { "type": "boolean", "description": "PR3 drop-shadow preset (positioned): 1.5 mm offset, no blur, 35% black." },
+        "cornerRadius": { "$ref": "#/$defs/mm", "description": "PR3 corner radius in mm (positioned)." }
       }
     },
     "borderSide": {
@@ -205,24 +214,60 @@
     "runStyle": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Closed per-run style subset (fontFamily, fontSize pt, bold, italic, underline, color). Unknown keys are a hard read error; source attributes outside the grammar keep Open ledger rows at import.",
+      "description": "Closed per-run style subset (fontFamily, fontSize pt, bold, italic, underline, strike, color, letterSpacing mm). Unknown keys are a hard read error; source attributes outside the grammar keep Open ledger rows at import.",
       "properties": {
         "fontFamily": { "type": "string" },
         "fontSize": { "$ref": "#/$defs/pt" },
         "bold": { "type": "boolean" },
         "italic": { "type": "boolean" },
         "underline": { "type": "boolean" },
-        "color": { "type": "string" }
+        "strike": { "type": "boolean", "description": "Strikethrough (PR2)." },
+        "color": { "type": "string" },
+        "letterSpacing": { "type": "number", "description": "Extra tracking in mm (PR2; negative allowed)." }
       }
     },
     "run": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["text"],
-      "description": "One rich-text run. The text \"\\n\" is the line-break marker (HTML <br>, PDF hard break).",
+      "description": "One rich-text run (PR2): literal text xor an inline fieldPath/expr binding. The text \"\\n\" is the line-break marker (HTML <br>, PDF hard break). `paragraph` starts a paragraph at this run (line spacing and indents).",
       "properties": {
-        "text": { "type": "string" },
-        "style": { "$ref": "#/$defs/runStyle" }
+        "text": { "type": "string", "description": "Literal content; absent on a dynamic run." },
+        "style": { "$ref": "#/$defs/runStyle" },
+        "fieldPath": { "type": "string", "minLength": 1, "description": "Inline field reference; resolved loop-alias-first like a field node." },
+        "expr": { "$ref": "#/$defs/expr" },
+        "paragraph": { "$ref": "#/$defs/paragraphStyle" }
+      }
+    },
+    "paragraphStyle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph attributes starting at a run (PR2, docs/FORMAT.md §Runs): line spacing and indents.",
+      "properties": {
+        "lineSpacing": { "$ref": "#/$defs/lineSpacing" },
+        "indent": { "$ref": "#/$defs/paragraphIndent" }
+      }
+    },
+    "lineSpacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph line pitch: exactly one of `multiple` (ratio) or `exact` (fixed mm).",
+      "properties": {
+        "multiple": { "type": "number", "exclusiveMinimum": 0 },
+        "exact": { "$ref": "#/$defs/mm" }
+      },
+      "oneOf": [
+        { "required": ["multiple"], "not": { "required": ["exact"] } },
+        { "required": ["exact"], "not": { "required": ["multiple"] } }
+      ]
+    },
+    "paragraphIndent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Paragraph indents in mm; firstLine may be negative (hanging indent).",
+      "properties": {
+        "left": { "$ref": "#/$defs/mm" },
+        "right": { "$ref": "#/$defs/mm" },
+        "firstLine": { "$ref": "#/$defs/mmSigned" }
       }
     },
     "expr": {
@@ -231,7 +276,7 @@
       "required": ["lang", "source"],
       "description": "Lowered expression script (D014/WP5, docs/EXPRESSIONS.md alias catalog): evaluated on the sandboxed engine (cursor: field/param/total/print state).",
       "properties": {
-        "lang": { "type": "string", "minLength": 1, "description": "Expression language. This producer writes \"rhai\"; open for additive engines (readers degrade honestly)." },
+        "lang": { "type": "string", "minLength": 1, "description": "Expression language. This producer writes \"rhai\"; open for additive engines (an unknown value is a typed diagnostic, never a silent fallback; D018)." },
         "source": { "type": "string", "minLength": 1, "description": "The lowered script source." }
       }
     },
@@ -256,8 +301,15 @@
       "properties": {
         "id": { "$ref": "#/$defs/nameId", "description": "Unique within the repeat." },
         "keyPath": { "type": "string", "minLength": 1, "description": "Row-relative group key path (same head rules as totals.fieldPath)." },
+        "period": { "enum": ["day", "week", "month", "quarter", "year"], "description": "Calendar-period bucketing of the key (PR5): the value must be an ISO date string; a non-date value is an import error. Week starts Sunday, quarter starts Jan/Apr/Jul/Oct 1, dates are timezone-free." },
         "sortDir": { "enum": ["asc", "desc", "none"], "default": "asc", "description": "Row ordering per level (none = original data order); unknown values degrade like none." },
         "repeatHeader": { "type": "boolean", "description": "Re-print the header on continuation pages (default true)." },
+        "keepTogether": { "type": "boolean", "description": "The whole group instance stays on one page where it fits (a taller group still splits)." },
+        "visibleGroupsPerPage": { "type": "integer", "minimum": 1, "description": "At most this many instances of the group per page (absent = unlimited)." },
+        "startNewPage": { "type": "boolean", "description": "Every instance starts on a new page." },
+        "union": { "enum": ["none", "withFirstDetail", "onEveryPage"], "description": "The group union rule: the header keeps with the first row (withFirstDetail) or reprints on every page the group spans (onEveryPage)." },
+        "minHeightToStartNewPage": { "$ref": "#/$defs/mm", "description": "Minimum remaining page body (mm) required to open the instance here; less space starts a new page." },
+        "resetPageNumber": { "type": "boolean", "description": "Restart the displayed page number at each instance." },
         "header": { "$ref": "#/$defs/node", "description": "Optional band printed when the group opens (section node, repeat-box-relative frame, no role)." },
         "footer": { "$ref": "#/$defs/node", "description": "Optional band printed when the group closes." }
       }
@@ -288,7 +340,7 @@
       "description": "The conditional node's declarative guard: children render when it holds against the data (loop-alias-first).",
       "properties": {
         "fieldPath": { "type": "string", "minLength": 1 },
-        "operator": { "type": "string", "minLength": 1, "description": "Known: truthy | falsy | equals | notEquals (equals/notEquals require the scalar value; truthy/falsy must not carry one). Open set: unknown values are preserved, reported as validation warnings and degrade honestly (children once + placeholder + warning)." },
+        "operator": { "type": "string", "minLength": 1, "description": "Known: truthy | falsy | equals | notEquals (equals/notEquals require the scalar value; truthy/falsy must not carry one). Open set: unknown values are preserved and reported as validation warnings; the runtime fails with a structured `condition.operator` error (D018)." },
         "value": { "type": ["string", "number", "boolean"], "description": "Scalar literal compared by equals/notEquals." }
       }
     },
@@ -299,11 +351,20 @@
       ],
       "description": "Visibility guard with SUPPRESS semantics: the node (and subtree) is hidden where the script evaluates truthy. null = the guard exists but could not be lowered: the node stays hidden and the ledger keeps the Open row with the source payload. Absent = always visible."
     },
+    "styleWhenRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["condition", "style"],
+      "description": "One conditional-style rule (PR5): where condition evaluates truthy, style overlays the node's styleHints. Rules are ordered; the first match wins. A failed condition warns styleWhen.failed and the next rule is tried.",
+      "properties": {
+        "condition": { "$ref": "#/$defs/expr" },
+        "style": { "$ref": "#/$defs/styleHints" }
+      }
+    },
     "imageSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source"],
-      "description": "The image node's source - hybrid: a relative path from the .rpts file (external asset, recommended under assets/) or a data: URI (embedded, base64). The engine handles both forms in every consumer.",
+      "description": "The image node's source - hybrid: a relative path from the .rpts file (external asset, recommended under assets/), a data: URI (embedded, base64), or a data path whose per-row value is a data: URI/base64 payload (a blob field, D018 / CE3). Exactly one of source/path.",
       "properties": {
         "source": {
           "oneOf": [
@@ -319,8 +380,13 @@
             }
           ]
         },
+        "path": { "type": "string", "minLength": 1, "description": "Data-bound source: the data path resolving to the image value per row (a blob field). The value is a data: URI, base64 text or raw image bytes (the runtime sniffs the media type)." },
         "fit": { "enum": ["contain", "cover", "fill"], "default": "contain", "description": "CSS object-fit mapping (fill distorts to the box)." }
-      }
+      },
+      "oneOf": [
+        { "required": ["source"], "not": { "required": ["path"] } },
+        { "required": ["path"], "not": { "required": ["source"] } }
+      ]
     },
     "tableCell": {
       "type": "object",
@@ -385,20 +451,32 @@
         },
         "grid": { "type": "boolean", "description": "Import-only: pinned cell border between cells." },
         "suppressEmptyRows": { "type": "boolean" },
-        "suppressEmptyColumns": { "type": "boolean" }
+        "suppressEmptyColumns": { "type": "boolean" },
+        "rowKeys": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Multi-level row keys (D018 / CE3): the complete level list; rowKeyPath must equal its first entry. Absent = the single rowKeyPath level."
+        },
+        "colKeys": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Multi-level column keys, same rule as rowKeys."
+        }
       }
     },
     "chartDef": {
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "categoryPath", "series"],
-      "description": "The closed chart shape; points are aggregated at render time from the row source and never stored.",
+      "description": "The closed chart shape; points are aggregated at render time from the row source and never stored. `empty: true` is the explicit empty chart (D018 / CE6): the source declared a placement with no definition, so `categoryPath` and `series` are empty and the runtime draws the bare axes with a `chart.empty` warning.",
       "properties": {
-        "kind": { "enum": ["bar", "line", "pie"] },
-        "categoryPath": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["bar", "line", "pie"], "description": "The closed chart kind. On an empty chart the value is the renderer's default frame and carries no data meaning." },
+        "categoryPath": { "type": "string", "description": "The category path; non-empty unless `empty` is true." },
         "series": {
           "type": "array",
-          "minItems": 1,
+          "description": "The value series; at least one unless `empty` is true.",
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -408,7 +486,79 @@
               "agg": { "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"] }
             }
           }
+        },
+        "empty": { "type": "boolean", "description": "Explicit empty chart (D018 / CE6): no definition in the source; the placement renders the bare axes and warns `chart.empty`." }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "empty": { "const": true } }, "required": ["empty"] },
+          "then": {
+            "properties": {
+              "categoryPath": { "const": "" },
+              "series": { "maxItems": 0 }
+            }
+          },
+          "else": {
+            "properties": {
+              "categoryPath": { "minLength": 1 },
+              "series": { "minItems": 1 }
+            }
+          }
         }
+      ]
+    },
+    "gaugeDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "valuePath", "min", "max"],
+      "description": "The closed gauge shape (D018 / CE3, docs/FORMAT.md §Gauge): one value path on a declared scale. The value resolves per placement; the scale and bands are authoring constants.",
+      "properties": {
+        "kind": { "enum": ["arc", "linear"] },
+        "valuePath": { "type": "string", "minLength": 1, "description": "Row-relative value path (same head rules as totals)." },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "bands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to", "color"],
+            "properties": {
+              "from": { "type": "number" },
+              "to": { "type": "number" },
+              "color": { "type": "string", "minLength": 1 }
+            }
+          },
+          "description": "Optional colored scale bands (from < to inside [min, max])."
+        },
+        "label": { "type": "string", "description": "Optional caption under the dial." }
+      }
+    },
+    "sparklineDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "categoryPath", "valuePath", "agg"],
+      "description": "The closed sparkline shape (D018 / CE3, docs/FORMAT.md §Sparkline): one compact series over the row source — no axes, no labels.",
+      "properties": {
+        "kind": { "enum": ["line", "bar"] },
+        "categoryPath": { "type": "string", "minLength": 1 },
+        "valuePath": { "type": "string", "minLength": 1 },
+        "agg": { "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP"] },
+        "markers": { "type": "boolean", "description": "Draw a dot at each observed value (default false)." }
+      }
+    },
+    "mapDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["regionsPath", "namePath", "valuePath", "geometryPath"],
+      "description": "The closed map shape (D018 / CE3, docs/FORMAT.md §Map): a choropleth over a host-supplied feature collection. The geometry is host data (GeoJSON Polygon/MultiPolygon objects), never embedded in the IR.",
+      "properties": {
+        "regionsPath": { "type": "string", "minLength": 1, "description": "The feature collection path (alias-head aware, same rules as chart)." },
+        "namePath": { "type": "string", "minLength": 1, "description": "Per-feature region name path." },
+        "valuePath": { "type": "string", "minLength": 1, "description": "Per-feature value path (the choropleth scale)." },
+        "geometryPath": { "type": "string", "minLength": 1, "description": "Per-feature GeoJSON geometry path." },
+        "palette": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Optional color ramp (low to high)." },
+        "legend": { "type": "boolean", "description": "Draw the region legend (default true)." }
       }
     },
     "fieldFormat": {
@@ -418,7 +568,15 @@
       "description": "Display format over the closed token grammar (rpt_core::check_format_pattern; validate rejects anything else).",
       "properties": {
         "kind": { "enum": ["number", "date", "boolean"] },
-        "pattern": { "type": "string", "minLength": 1 }
+        "pattern": { "type": "string", "minLength": 1 },
+        "suppressIfZero": {
+          "type": "boolean",
+          "description": "A zero magnitude (after rounding) renders the empty string (PR4)."
+        },
+        "reverseSign": {
+          "type": "boolean",
+          "description": "Flip the displayed sign: a positive value renders negative and vice versa; zero stays zero (PR4)."
+        }
       }
     },
     "field": {
@@ -431,6 +589,11 @@
         "label": { "type": "string", "description": "Display label." },
         "description": { "type": "string", "description": "Human/AI-facing meaning of the field." },
         "sourceId": { "$ref": "#/$defs/nameId", "description": "References dataSources[].id (validated)." },
+        "modelPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute path of the bound leaf inside the model of sourceId (D019, spec §9.1): dot-separated segments, `@attr` and `#text` included. The target must be a leaf compatible with `type`; requires sourceId and is validated only when present."
+        },
         "format": { "$ref": "#/$defs/fieldFormat" },
         "prompt": { "type": "string", "minLength": 1, "description": "Parameter prompt text (hosts show it when asking for a value)." },
         "default": { "type": ["string", "number", "boolean"], "description": "Parameter default value (scalar)." },
@@ -445,7 +608,39 @@
         "id": { "$ref": "#/$defs/nameId", "description": "Unique data source id; referenced by fields[].sourceId." },
         "kind": { "type": "string", "minLength": 1, "description": "Open set: sql | nosql | rest | file | host-defined. Documentation only." },
         "description": { "type": "string", "description": "What this source provides, for humans and AI agents." },
-        "query": { "type": "string", "description": "Source query/endpoint text as DOCUMENTATION. rpt-studio never executes it." }
+        "query": { "type": "string", "description": "Source query/endpoint text as DOCUMENTATION. rpt-studio never executes it." },
+        "model": { "$ref": "#/$defs/dataModel" }
+      }
+    },
+    "dataModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root"],
+      "description": "Neutral, inert data model (D019, spec §9.1): the declared shape of the source's data, never values. Opens no connection and executes no query (D006/D010). Optional: a source without a model leaves fields[] exactly as before.",
+      "properties": {
+        "version": { "const": 1, "default": 1, "description": "Model contract version; this schema describes version 1. An unknown version is a validation error (never a silent fallback)." },
+        "root": { "$ref": "#/$defs/modelNode" }
+      }
+    },
+    "modelNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind"],
+      "description": "One model segment. `object` carries non-empty `children`, `array` carries `item`, leaf kinds carry neither; sibling names are unique; depth <= 32. The structural kind rules are enforced by rpt-core::v2::validate (JSON Schema cannot express them without conditionals).",
+      "properties": {
+        "name": { "type": "string", "pattern": "^(#text|[A-Za-z_@][A-Za-z0-9_@-]*)$", "description": "Segment name; never contains a dot. `@attr` and `#text` are the XML attribute/text segments." },
+        "kind": { "enum": ["object", "array", "string", "number", "date", "boolean", "mixed"], "description": "Closed kind set (model version 1); an unknown value is a hard read error." },
+        "label": { "type": "string", "description": "Human/AI-facing label (designer trees, field suggestions)." },
+        "description": { "type": "string", "description": "Human/AI-facing meaning of the node." },
+        "nullable": { "type": "boolean", "description": "The leaf value may be null/absent. Leaves only; containers carry no nullable flag." },
+        "sourcePath": { "type": "string", "minLength": 1, "description": "Free-form provenance of the source construct (JSON Pointer or XPath); never empty when present." },
+        "children": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/modelNode" },
+          "description": "object only: the named members."
+        },
+        "item": { "$ref": "#/$defs/modelNode", "description": "array only: the element shape." }
       }
     },
     "total": {
@@ -456,11 +651,25 @@
         "id": { "$ref": "#/$defs/nameId", "description": "Total id referenced by display nodes' totalId, script total(\"id\") and exporter engine calls (rs-total / Totals[\"id\"] / totals.id)." },
         "kind": {
           "enum": ["sum", "count", "countDistinct", "avg", "min", "max", "stDev", "stDevP", "var", "varP", "runningValue", "rowNumber"],
-          "description": "The fixed aggregate list (WP4). Readers tolerate unknown values as additive enums (honest placeholder + validation warning), importers never write them."
+          "description": "The fixed aggregate list (WP4). Readers tolerate unknown values as additive enums (validation warning); the runtime fails with a structured error (D018), importers never write them."
         },
         "fieldPath": { "type": "string", "description": "Aggregated field, resolved row-relative against the row source. Empty only for count/rowNumber." },
         "scope": { "enum": ["report", "group", "page"], "description": "Bucket: report (never resets), page (positioned runtime resets at page boundaries), group (resets when resetOn changes - needs repeat group evaluation, WP8)." },
         "resetOn": { "type": "string", "minLength": 1, "description": "Group scope only: the key path whose change between consecutive rows resets the bucket. Must name a groups[] key of the row source." }
+      }
+    },
+    "variable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "expr", "scope"],
+      "description": "One first-class variable (D018 / CE3, docs/FORMAT.md §Variables): a named, executable value with an explicit instance scope. The definition executes even when no usage displays it; usages lower to variable(\"id\") engine calls.",
+      "properties": {
+        "id": { "$ref": "#/$defs/nameId", "description": "Unique across variables[]." },
+        "name": { "type": "string", "minLength": 1, "description": "The source declaration name (informational)." },
+        "expr": { "$ref": "#/$defs/expr", "description": "The lowered value script." },
+        "scope": { "enum": ["report", "group", "row"], "description": "report: one instance per render; group: one per group instance; row: one per placed row." },
+        "initial": { "description": "Declared fallback when the script fails (never invented)." },
+        "resetOn": { "type": "string", "minLength": 1, "description": "group: a groups[].keyPath; row: a repeat alias or collection head. Required by those scopes." }
       }
     },
     "lossEntry": {
@@ -496,8 +705,8 @@
       "properties": {
         "id": { "$ref": "#/$defs/nodeId" },
         "kind": {
-          "enum": ["section", "text", "field", "repeat", "conditional", "image", "table", "checkbox", "barcode", "crosstab", "chart"],
-          "description": "section: container. text: literal text or rich runs (never evaluated as template syntax). field: data placeholder (data/totalId). repeat: container iterated per its repeat spec. conditional: container guarded by its condition. image: asset reference or embedded data URI. table: grid of leaf cells. checkbox/barcode/crosstab/chart: the closed leaf kinds of D014."
+          "enum": ["section", "text", "field", "repeat", "conditional", "image", "table", "checkbox", "barcode", "crosstab", "chart", "gauge", "sparkline", "map"],
+          "description": "section: container. text: literal text or rich runs (never evaluated as template syntax). field: data placeholder (data/totalId). repeat: container iterated per its repeat spec. conditional: container guarded by its condition. image: asset reference, embedded data URI or data-bound source. table: grid of leaf cells. checkbox/barcode/crosstab/chart/gauge/sparkline/map: the closed leaf kinds of D014 / CE3."
         },
         "label": { "type": "string", "description": "Human/AI-facing display name (outlines, semantic views, props panel). Not rendered." },
         "notes": { "type": "string", "description": "Free annotation - typically AI-to-AI editing guidance. Not rendered." },
@@ -514,6 +723,12 @@
         "role": { "$ref": "#/$defs/role" },
         "behavior": { "$ref": "#/$defs/behavior" },
         "hideWhen": { "$ref": "#/$defs/hideWhen" },
+        "styleWhen": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/styleWhenRule" },
+          "description": "Conditional styles (PR5): ordered rules; the first truthy condition overlays styleHints at render time."
+        },
         "data": { "$ref": "#/$defs/nodeData", "description": "Value-bearing leaves only (field/checkbox/barcode); at most one data source per node." },
         "totalId": { "$ref": "#/$defs/nameId", "description": "Field nodes only: the node displays this total (carries no data; at most one total per node)." },
         "repeat": { "$ref": "#/$defs/repeatSpec" },
@@ -523,7 +738,10 @@
         "checkbox": { "$ref": "#/$defs/checkboxDef" },
         "barcode": { "$ref": "#/$defs/barcodeDef" },
         "crosstab": { "$ref": "#/$defs/crosstabDef" },
-        "chart": { "$ref": "#/$defs/chartDef" }
+        "chart": { "$ref": "#/$defs/chartDef" },
+        "gauge": { "$ref": "#/$defs/gaugeDef" },
+        "sparkline": { "$ref": "#/$defs/sparklineDef" },
+        "map": { "$ref": "#/$defs/mapDef" }
       },
       "allOf": [
         { "if": { "properties": { "kind": { "const": "text" } } }, "then": { "oneOf": [{ "required": ["text"] }, { "required": ["runs"] }] } },
@@ -532,6 +750,9 @@
         { "if": { "properties": { "kind": { "const": "barcode" } } }, "then": { "required": ["barcode"] } },
         { "if": { "properties": { "kind": { "const": "crosstab" } } }, "then": { "required": ["crosstab"] } },
         { "if": { "properties": { "kind": { "const": "chart" } } }, "then": { "required": ["chart"] } },
+        { "if": { "properties": { "kind": { "const": "gauge" } } }, "then": { "required": ["gauge"] } },
+        { "if": { "properties": { "kind": { "const": "sparkline" } } }, "then": { "required": ["sparkline"] } },
+        { "if": { "properties": { "kind": { "const": "map" } } }, "then": { "required": ["map"] } },
         {
           "if": { "not": { "properties": { "kind": { "const": "field" } } } },
           "then": { "properties": { "totalId": false } }
@@ -577,7 +798,19 @@
           "then": { "properties": { "chart": false } }
         },
         {
-          "if": { "properties": { "kind": { "enum": ["text", "field", "image", "checkbox", "barcode", "crosstab", "chart"] } } },
+          "if": { "not": { "properties": { "kind": { "const": "gauge" } } } },
+          "then": { "properties": { "gauge": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "sparkline" } } } },
+          "then": { "properties": { "sparkline": false } }
+        },
+        {
+          "if": { "not": { "properties": { "kind": { "const": "map" } } } },
+          "then": { "properties": { "map": false } }
+        },
+        {
+          "if": { "properties": { "kind": { "enum": ["text", "field", "image", "checkbox", "barcode", "crosstab", "chart", "gauge", "sparkline", "map"] } } },
           "then": { "properties": { "children": false } }
         },
         {

@@ -51,7 +51,7 @@ pub fn node_data_path<'a>(ir: &'a v2::ProjectIr, id: &str) -> Option<&'a str> {
 
 /// The field paths inside one subtree (WP23 group-band assertions): the node
 /// itself and every descendant, including nested band subtrees.
-pub fn node_data_paths<'a>(node: &'a v2::Node) -> Vec<&'a str> {
+pub fn node_data_paths(node: &v2::Node) -> Vec<&str> {
     let mut out = Vec::new();
     node.for_each_node(&mut |n| {
         if let Some(path) = n.data.as_ref().and_then(|d| d.field_path.as_deref()) {
@@ -103,10 +103,13 @@ pub fn image_nodes(ir: &v2::ProjectIr) -> Vec<&v2::Node> {
 pub fn image_sources(ir: &v2::ProjectIr) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for node in nodes(ir) {
-        if let Some(source) = node.image.as_ref().map(|image| image.source.as_str()) {
-            if !out.contains(&source) {
-                out.push(source);
-            }
+        if let Some(source) = node
+            .image
+            .as_ref()
+            .and_then(|image| image.source.as_deref())
+            && !out.contains(&source)
+        {
+            out.push(source);
         }
     }
     out
@@ -116,7 +119,7 @@ pub fn image_source<'a>(ir: &'a v2::ProjectIr, id: &str) -> Option<&'a str> {
     node_by_id(ir, id)?
         .image
         .as_ref()
-        .map(|image| image.source.as_str())
+        .and_then(|image| image.source.as_deref())
 }
 
 /// The media type of a `data:` URI source (`image/png` for

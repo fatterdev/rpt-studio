@@ -41,6 +41,67 @@ fn wrap(inner: &str) -> String {
 }
 
 #[test]
+fn column_alias_names_the_model_column() {
+    // D019 / DM4: Stimulsoft's `<Column Alias>` is the row property the report
+    // binds, so it names the model segment and keeps the declared type.
+    let xml = wrap(
+        r#"<Dictionary>
+          <DataSources isList="true" count="1">
+            <Orders Ref="3" type="DataTableSource" isKey="true">
+              <Alias>Orders</Alias>
+              <Columns isList="true" count="2">
+                <Column Name="CUSTOMER" Alias="Customer" Type="System.String"/>
+                <Column Name="TOTAL" Alias="Amount" Type="System.Decimal"/>
+              </Columns>
+              <Name>Orders</Name>
+            </Orders>
+          </DataSources>
+        </Dictionary>
+        <Pages isList="true" count="1">
+          <Page1 Ref="4" type="Page" isKey="true">
+            <Components isList="true" count="1">
+              <DataBand1 Ref="5" type="DataBand" isKey="true">
+                <Name>DataBand1</Name>
+                <DataSourceName>Orders</DataSourceName>
+                <Components isList="true" count="1">
+                  <Text1 type="Text" isKey="true">
+                    <Name>T</Name>
+                    <Text>{Orders.Customer}</Text>
+                  </Text1>
+                </Components>
+              </DataBand1>
+            </Components>
+          </Page1>
+        </Pages>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dictionary model");
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns[0].name, "Customer");
+    assert_eq!(columns[0].kind, rpt_core::v2::ModelKind::String);
+    assert_eq!(columns[1].name, "Amount");
+    assert_eq!(columns[1].kind, rpt_core::v2::ModelKind::Number);
+    let customer = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "orders.Customer")
+        .expect("aliased column");
+    assert_eq!(customer.model_path.as_deref(), Some("Orders.Customer"));
+}
+
+#[test]
 fn probe_accepts_mrt_and_rejects_other_xml() {
     assert!(probe_mrt(wrap("<Pages/>").as_bytes()).is_ok());
     assert!(!probe_mrt("<html><body/></html>".as_bytes()).is_ok());
@@ -191,17 +252,17 @@ fn imports_end_to_end() {
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Units" && f.kind == FieldType::Number)
+            .any(|f| f.path == "customers.Units" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Joined" && f.kind == FieldType::Date)
+            .any(|f| f.path == "customers.Joined" && f.kind == FieldType::Date)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Active" && f.kind == FieldType::Boolean)
+            .any(|f| f.path == "customers.Active" && f.kind == FieldType::Boolean)
     );
     assert!(ir.fields.iter().any(|f| f.path == "customers.CompanyName"));
 
@@ -217,7 +278,14 @@ fn imports_end_to_end() {
     // The `{Sum(Customers.Units)}` aggregate is a `totals[]` display node
     // without data (WP4).
     assert!(!common::data_paths(ir).contains(&"customers.Units"));
-    assert!(common::data_paths(ir).contains(&"customers.ContactName"));
+    // D018 / CE3: the `Var2` usage is the `variable("Var2")` engine call; the
+    // definition itself carries the field reference.
+    let var2 = ir
+        .variables
+        .iter()
+        .find(|variable| variable.name == "Var2")
+        .expect("Var2 is a first-class definition");
+    assert!(var2.expr.source.contains("ContactName"), "{var2:?}");
 
     // Body order follows the page components: title section, page header role,
     // HeaderBand section, DataBand repeat, GroupHeader section, page footer role.
@@ -235,15 +303,12 @@ fn imports_end_to_end() {
     assert_eq!(hints.bold, Some(true));
     assert_eq!(hints.color.as_deref(), Some("rgb(158, 158, 158)"));
     assert_eq!(
-        hints
-            .h_align
-            .map(|a| match a {
-                rpt_core::HAlign::Left => "left",
-                rpt_core::HAlign::Center => "center",
-                rpt_core::HAlign::Right => "right",
-                rpt_core::HAlign::Justify => "justify",
-            })
-            .as_deref(),
+        hints.h_align.map(|a| match a {
+            rpt_core::HAlign::Left => "left",
+            rpt_core::HAlign::Center => "center",
+            rpt_core::HAlign::Right => "right",
+            rpt_core::HAlign::Justify => "justify",
+        }),
         Some("right")
     );
     assert_eq!(children[1].role, Some(rpt_core::v2::Role::PageHeader));
@@ -275,9 +340,9 @@ fn imports_end_to_end() {
             .iter()
             .any(|n| n.text.as_deref() == Some("{page} / {pages}"))
     );
-    // Outside a data band the binding is not alias-prefixed (the token
-    // de-qualifies to the column).
-    assert!(common::data_paths(ir).contains(&"CompanyName"));
+    // Outside a data band the binding keeps the declared source path
+    // (`Customers.CompanyName`): the source head is part of the absolute path.
+    assert!(common::data_paths(ir).contains(&"Customers.CompanyName"));
 
     let connections = losses_of(&out, "loss.data.connections");
     assert!(
@@ -313,7 +378,7 @@ fn imports_end_to_end() {
     assert!(variables.is_empty(), "{variables:?}");
     let compound = losses_of(&out, "loss.formula.compound");
     // WP5: the compound text lowers to a script; only the description token
-    // (print-state, no alias) keeps an honest Open row.
+    // (print-state, no alias) keeps an Open row.
     assert!(compound.is_empty(), "{compound:?}");
     assert!(
         losses_of(&out, "loss.formula.print-state").iter().any(|m| m
@@ -324,8 +389,16 @@ fn imports_end_to_end() {
         "{:?}",
         losses_of(&out, "loss.formula.print-state")
     );
-    // The Var2 variable usage binds its field exactly (no approximation note).
-    assert!(common::data_paths(ir).contains(&"customers.ContactName"));
+    // D018 / CE3: the Var2 usage is the engine call; the definition carries
+    // the field reference.
+    assert!(
+        ir.variables
+            .iter()
+            .any(|variable| variable.name == "Var2"
+                && variable.expr.source.contains("ContactName")),
+        "{:?}",
+        ir.variables
+    );
     let scripts: Vec<&rpt_core::Expr> = common::data_exprs(ir);
     assert!(
         scripts
@@ -336,11 +409,13 @@ fn imports_end_to_end() {
     // Geometry closes into frames (WP3): the flattening note no longer exists.
     assert!(losses_of(&out, "loss.geometry.positions").is_empty());
     assert!(losses_of(&out, "loss.band.page-joined").is_empty());
-    // ReportUnit present → no decode note.
+    // ReportUnit present → no unit diagnostic.
     assert!(
-        !messages(&losses_of(&out, "loss.decode.fallback"))
+        !out.diagnostics
             .iter()
-            .any(|m| m.contains("ReportUnit missing"))
+            .any(|d| d.code == "decode.unit-default"),
+        "{:?}",
+        out.diagnostics
     );
 }
 
@@ -351,7 +426,9 @@ fn page_setup_units_and_fallbacks() {
         r#"<ReportUnit>Centimeters</ReportUnit>
         <Pages><Page1 type="Page" isKey="true">
           <PageWidth>21.01</PageWidth><PageHeight>29.69</PageHeight>
-          <Components isList="true" count="0" />
+          <Components isList="true" count="1">
+            <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Body</Text></Text1>
+          </Components>
         </Page1></Pages>"#,
     ));
     assert_eq!(cm.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
@@ -361,36 +438,62 @@ fn page_setup_units_and_fallbacks() {
             .any(|m| m.contains("extra page(s)"))
     );
 
-    // Missing ReportUnit → hundredths of inch assumed (decode note).
+    // Missing ReportUnit → the format default (hundredths of inch) is a typed
+    // warning, never a coverage row.
     let no_unit = import(&wrap(
         r#"<Pages><Page1 type="Page" isKey="true">
           <PageWidth>850</PageWidth><PageHeight>1100</PageHeight>
-          <Components isList="true" count="0" />
+          <Components isList="true" count="1">
+            <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Body</Text></Text1>
+          </Components>
         </Page1></Pages>"#,
     ));
-    let no_unit_fallback = losses_of(&no_unit, "loss.decode.fallback");
     assert!(
-        messages(&no_unit_fallback)
+        no_unit
+            .diagnostics
             .iter()
-            .any(|m| m.contains("ReportUnit missing; hundredths of inch assumed")),
-        "{no_unit_fallback:?}"
+            .any(|d| d.code == "decode.unit-default"
+                && d.message
+                    .contains("ReportUnit missing; hundredths of inch assumed")),
+        "{:?}",
+        no_unit.diagnostics
     );
 
-    // PaperSize fallback when no width/height.
+    // PaperSize when no width/height.
     let paper = import(&wrap(
         r#"<Pages><Page1 type="Page" isKey="true"><PaperSize>Letter</PaperSize>
-          <Components isList="true" count="0" /></Page1></Pages>"#,
+          <Components isList="true" count="1">
+            <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Body</Text></Text1>
+          </Components></Page1></Pages>"#,
     ));
     assert_eq!(
         paper.ir.page_setup.size,
         PageSize::Preset(PresetSize::Letter)
     );
 
+    // An unknown paper size is malformed: the import fails loudly.
+    let bad_paper = import_mrt(
+        wrap(
+            r#"<Pages><Page1 type="Page" isKey="true"><PaperSize>Roll</PaperSize>
+          <Components isList="true" count="1">
+            <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Body</Text></Text1>
+          </Components></Page1></Pages>"#,
+        )
+        .as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unknown paper size fails");
+    assert_eq!(bad_paper.code, "decode.value-unsupported");
+
     // Extra pages flow into the same document (reported).
     let extras = import(&wrap(
         r#"<Pages>
-          <Page1 type="Page" isKey="true"><Components isList="true" count="0" /></Page1>
-          <Page2 type="Page" isKey="true"><Components isList="true" count="0" /></Page2>
+          <Page1 type="Page" isKey="true"><Components isList="true" count="1">
+            <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Body</Text></Text1>
+          </Components></Page1>
+          <Page2 type="Page" isKey="true"><Components isList="true" count="1">
+            <Text2 type="Text" isKey="true"><Name>T2</Name><Text>More</Text></Text2>
+          </Components></Page2>
         </Pages>"#,
     ));
     let extras_pages = losses_of(&extras, "loss.geometry.extra-pages");
@@ -406,7 +509,7 @@ fn page_setup_units_and_fallbacks() {
 fn loose_components_and_unknown_types() {
     let xml = wrap(
         r#"<Pages><Page1 type="Page" isKey="true">
-        <Components isList="true" count="4">
+        <Components isList="true" count="3">
           <Text1 type="Text" isKey="true"><Name>T1</Name><Text>Loose text</Text></Text1>
           <Chart1 type="Chart" isKey="true"><Name>Chart1</Name></Chart1>
           <Panel1 type="Panel" isKey="true"><Name>Panel1</Name>
@@ -414,7 +517,6 @@ fn loose_components_and_unknown_types() {
               <Text2 type="Text" isKey="true"><Name>T2</Name><Text>Panel text</Text></Text2>
             </Components>
           </Panel1>
-          <Mystery type="Gauge" isKey="true"><Name>G1</Name></Mystery>
         </Components>
       </Page1></Pages>"#,
     );
@@ -424,26 +526,48 @@ fn loose_components_and_unknown_types() {
     // Loose components collect into one page-content section (panel nests inside).
     assert_eq!(children[0].kind, NodeKind::Section);
     let loose = children[0].children.as_ref().unwrap();
-    assert_eq!(loose.len(), 2); // text + panel section (chart/gauge dropped)
+    assert_eq!(loose.len(), 3); // text + empty chart + panel section
     assert_eq!(loose[0].kind, NodeKind::Text);
-    assert_eq!(loose[1].kind, NodeKind::Section);
+    assert_eq!(loose[1].kind, NodeKind::Chart); // empty shell lowers (CE6)
+    assert_eq!(loose[2].kind, NodeKind::Section);
     // Loose components → body section is the final flow mapping (LOSS-MAP
     // loss.band.static, closure flow): no ledger entry.
     assert!(losses_of(&out, "loss.band.static").is_empty());
     let charts = losses_of(&out, "loss.kind.chart");
+    assert!(charts.is_empty(), "{charts:?}");
     assert!(
-        messages(&charts)
+        out.diagnostics
             .iter()
-            .any(|m| m.contains("chart 'Chart1' carries no series")),
-        "{charts:?}"
+            .all(|d| d.code == "decode.unit-default"
+                || d.code == "decode.page-default"
+                || d.code == "decode.chart-empty"),
+        "{:?}",
+        out.diagnostics
     );
-    let exotic = losses_of(&out, "loss.meta.exotic-kind");
-    assert!(
-        messages(&exotic)
-            .iter()
-            .any(|m| m.contains("component 'G1' (gauge) dropped")),
-        "{exotic:?}"
+
+    // D018 / CE4: an unknown component type is malformed — the import fails
+    // with a precise code, never a silent drop.
+    let unknown = wrap(
+        r#"<Pages><Page1 type="Page" isKey="true">
+        <Components isList="true" count="1">
+          <Mystery type="UnknownThing" isKey="true"><Name>G1</Name></Mystery>
+        </Components>
+      </Page1></Pages>"#,
     );
+    let error = import_mrt(unknown.as_bytes(), &opts()).expect_err("an unknown component fails");
+    assert_eq!(error.code, "decode.construct-unknown");
+
+    // D018 / CE3: a gauge with no value fails the import loudly.
+    let empty_gauge = wrap(
+        r#"<Pages isList="true" count="1"><Page1 type="Page" isKey="true">
+          <PageWidth>850</PageWidth><PageHeight>1100</PageHeight>
+          <Components isList="true" count="1">
+            <Mystery type="Gauge" isKey="true"><Name>G1</Name></Mystery>
+          </Components>
+        </Page1></Pages>"#,
+    );
+    let error = import_mrt(empty_gauge.as_bytes(), &opts()).unwrap_err();
+    assert!(error.to_string().contains("gauge 'G1'"), "{error}");
 }
 
 #[test]
@@ -497,7 +621,7 @@ fn conditional_styles_and_expressions_are_reported() {
 }
 
 #[test]
-fn undeclared_sources_bind_with_notes() {
+fn undeclared_sources_declare_their_columns() {
     let xml = wrap(
         r#"<Pages><Page1 type="Page" isKey="true">
         <Components isList="true" count="1">
@@ -514,20 +638,28 @@ fn undeclared_sources_bind_with_notes() {
     );
     let out = import(&xml);
     common::validate(&out.ir);
+    // CE2: an undeclared source and its columns are declared from usage; the
+    // relation path stays whole (`orders.Lines.Ghost`) and nests in the model.
     assert!(out.ir.fields.iter().any(|f| f.path == "orders.Ghost"));
-    let relations = losses_of(&out, "loss.data.relations");
-    assert!(
-        messages(&relations)
-            .iter()
-            .any(|m| m.contains("source 'Orders' is not declared")),
-        "{relations:?}"
-    );
-    assert!(
-        messages(&relations)
-            .iter()
-            .any(|m| m.contains("reference 'Orders.Lines.Ghost' approximated as field 'Ghost'")),
-        "{relations:?}"
-    );
+    let nested = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "orders.Lines.Ghost")
+        .expect("relation field");
+    assert_eq!(nested.model_path.as_deref(), Some("Orders.Lines.Ghost"));
+    assert!(losses_of(&out, "loss.data.relations").is_empty());
+    assert!(losses_of(&out, "loss.param.inference").is_empty());
+    let model = out.ir.data_sources[0].model.as_ref().expect("usage model");
+    let item = model.root.item.as_ref().expect("row item");
+    let lines = item
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.name == "Lines")
+        .expect("relation object");
+    assert_eq!(lines.kind, rpt_core::v2::ModelKind::Object);
 }
 
 #[test]
@@ -618,7 +750,7 @@ fn imports_json_serialization() {
       }
     }"#;
 
-    let out = import(&json);
+    let out = import(json);
     let ir = &out.ir;
     common::validate(ir);
 
@@ -630,12 +762,12 @@ fn imports_json_serialization() {
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Units" && f.kind == FieldType::Number)
+            .any(|f| f.path == "customers.Units" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Joined" && f.kind == FieldType::Date)
+            .any(|f| f.path == "customers.Joined" && f.kind == FieldType::Date)
     );
     assert!(ir.fields.iter().any(|f| f.path == "customers.CompanyName"));
     let repeat = common::first_repeat(ir).unwrap();
@@ -664,12 +796,23 @@ fn imports_json_serialization() {
     // WP8: the group band lowered into the repeat's groups — not a body
     // section anymore (the JSON form lowers the same way).
 
-    let stage = losses_of(&out, "loss.decode.stage");
+    // The JSON serialization form is a supported decode path: the source's
+    // own ReportUnit is carried through, so no stage diagnostic and no
+    // coverage row exist (D018 / CE4).
     assert!(
-        messages(&stage)
+        !out.diagnostics
             .iter()
-            .any(|m| m.contains("JSON serialization form converted to the XML model")),
-        "{stage:?}"
+            .any(|d| d.code == "decode.stage" || d.code == "decode.unit-default"),
+        "{:?}",
+        out.diagnostics
+    );
+    assert!(
+        !out.ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id.starts_with("loss.decode")),
+        "{:?}",
+        out.ir.losses
     );
     // WP8: the JSON-form fixture lowers the same group as the XML form.
     let grouped = common::first_repeat(&out.ir).expect("the data band repeat lowers");
@@ -695,28 +838,38 @@ fn imports_json_serialization() {
 fn probe_accepts_json_form() {
     let json = r#"{
       "ReportGuid": "x",
-      "Pages": { "0": { "Ident": "StiPage", "Components": {} } }
+      "ReportUnit": "Millimeters",
+      "Pages": { "0": { "Ident": "StiPage", "Components": {
+        "0": { "Ident": "StiText", "Name": "T1", "Text": "Body" }
+      } } }
     }"#;
     assert!(probe_mrt(json.as_bytes()).is_ok());
     let out = import(json);
     common::validate(&out.ir);
-    let stage = losses_of(&out, "loss.decode.stage");
+    // The JSON stage is implemented, not a diagnostic: the declared unit is
+    // carried through and no stage/unit diagnostic fires.
     assert!(
-        messages(&stage)
+        !out.diagnostics
             .iter()
-            .any(|m| m.contains("JSON serialization form converted")),
-        "{stage:?}"
+            .any(|d| d.code == "decode.stage" || d.code == "decode.unit-default"),
+        "{:?}",
+        out.diagnostics
     );
+    assert!(out.ir.document.children.is_some());
 }
 
 #[test]
 fn invalid_xml_fails_with_reason() {
-    let err = import_mrt(b"<StiSerializer>", &opts()).unwrap_err();
+    let err = import_mrt(b"<StiSerializer>", &opts())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("neither XML StiSerializer nor JSON report"),
         "err: {err}"
     );
-    let err = import_mrt("<foo/>".as_bytes(), &opts()).unwrap_err();
+    let err = import_mrt("<foo/>".as_bytes(), &opts())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("neither XML StiSerializer nor JSON report"),
         "err: {err}"
@@ -724,24 +877,16 @@ fn invalid_xml_fails_with_reason() {
 }
 
 #[test]
-fn empty_body_is_reported() {
-    let out = import(&wrap("<Dictionary/>"));
-    common::validate(&out.ir);
-    assert!(out.ir.document.children.is_none());
-    let empty = losses_of(&out, "loss.meta.empty-body");
-    assert!(
-        messages(&empty)
-            .iter()
-            .any(|m| m.contains("no body content was mapped")),
-        "{empty:?}"
-    );
+fn empty_body_fails_the_import() {
+    let error = import_mrt(wrap("<Dictionary/>").as_bytes(), &opts()).expect_err("no Pages fails");
+    assert_eq!(error.code, "import.no-body");
 }
 
 #[test]
 fn checkbox_components_lower_to_boolean_leaves() {
     // D014 / WP10 (docs/FORMAT.md §Checkbox): a plain data token keeps the
     // fieldPath binding, a `Checked` literal lowers to a constant script, and
-    // a static text value keeps the honest Open row (placement stays unchecked).
+    // a static text value keeps the Open row (placement stays unchecked).
     let xml = wrap(
         r#"<Dictionary Ref="1" type="Dictionary" isKey="true">
         <DataSources isList="true" count="1">
@@ -774,7 +919,7 @@ fn checkbox_components_lower_to_boolean_leaves() {
     assert_eq!(boxes.len(), 3, "{loose:#?}");
     assert_eq!(
         common::node_data_path(&out.ir, boxes[0].id.as_str()),
-        Some("Paid")
+        Some("Customers.Paid")
     );
     assert_eq!(
         common::node_data_expr(&out.ir, boxes[1].id.as_str())
@@ -805,7 +950,7 @@ fn checkbox_components_lower_to_boolean_leaves() {
 fn barcode_components_lower_to_symbol_leaves() {
     // D014 / WP10 (docs/FORMAT.md §Barcode): a plain data token keeps the
     // fieldPath binding, a literal value lowers to the constant script, an
-    // out-of-set symbology keeps the honest Open row, and a component without
+    // out-of-set symbology keeps the Open row, and a component without
     // a value source is an unbound placement (no row).
     let xml = wrap(
         r#"<Dictionary Ref="1" type="Dictionary" isKey="true">
@@ -845,7 +990,7 @@ fn barcode_components_lower_to_symbol_leaves() {
     assert!(matches!(def1.symbology, BarcodeSymbology::Code128));
     assert_eq!(
         common::node_data_path(&out.ir, bars[0].id.as_str()),
-        Some("Code")
+        Some("Items.Code")
     );
     assert!(matches!(
         bars[1].barcode.as_ref().unwrap().symbology,
@@ -970,12 +1115,8 @@ fn chart_lowers_the_closed_shape_and_shells_stay_open() {
     assert_eq!(def.series[0].agg, TotalKind::Sum);
     assert_eq!(def.series[1].agg, TotalKind::Avg);
     let rows = losses_of(&out, "loss.kind.chart");
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     let msgs = messages(&rows);
-    assert!(
-        msgs.iter().any(|m| m.contains("carries no series")),
-        "{msgs:?}"
-    );
     assert!(
         msgs.iter().any(|m| m.contains("outside the closed set")),
         "{msgs:?}"
@@ -983,6 +1124,14 @@ fn chart_lowers_the_closed_shape_and_shells_stay_open() {
     assert!(
         msgs.iter().any(|m| m.contains("pie with 2 series")),
         "{msgs:?}"
+    );
+    // The empty shell lowers to the explicit empty chart (D018 / CE6).
+    let shell = common::node_by_id(&out.ir, "Shell").expect("the empty shell lowers");
+    assert_eq!(shell.kind, NodeKind::Chart);
+    assert!(
+        shell.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        shell.chart
     );
 }
 
@@ -1024,8 +1173,8 @@ fn chart_json_serialization_lowers_through_the_converted_model() {
     let def = chart.chart.as_ref().expect("the def rides the node");
     assert_eq!(def.kind, ChartKind::Pie);
     assert_eq!(def.series.len(), 1);
-    assert_eq!(def.category_path, "Year");
-    assert_eq!(def.series[0].path, "Units");
+    assert_eq!(def.category_path, "Data.Year");
+    assert_eq!(def.series[0].path, "Data.Units");
     assert!(losses_of(&out, "loss.kind.chart").is_empty());
 }
 
@@ -1191,4 +1340,95 @@ fn group_band_content_binds_the_loop_alias() {
         vec!["customers.Joined"],
         "the footer binds the paired data band's loop alias"
     );
+}
+
+#[test]
+fn ce3_variables_and_visual_kinds_lower() {
+    let xml = wrap(
+        r#"<ReportUnit>HundredthsOfInch</ReportUnit>
+      <Dictionary Ref="1" type="Dictionary" isKey="true">
+        <DataSources isList="true" count="1">
+          <Customers type="DataTableSource" isKey="true">
+            <Name>Customers</Name>
+            <Columns isList="true" count="3">
+              <value>Region,System.String</value>
+              <value>Units,System.Int32</value>
+              <value>Score,System.Int32</value>
+            </Columns>
+          </Customers>
+        </DataSources>
+        <Variables isList="true" count="2">
+          <Var1 type="StiVariable" isKey="true">
+            <Name>Title</Name>
+            <Value>{Customers.Region}</Value>
+          </Var1>
+          <Var2 type="StiVariable" isKey="true">
+            <Name>Unused</Name>
+            <Value>42</Value>
+          </Var2>
+        </Variables>
+      </Dictionary>
+      <Pages isList="true" count="1">
+        <Page1 type="Page" isKey="true">
+          <PageWidth>850</PageWidth>
+          <PageHeight>1100</PageHeight>
+          <Margins>40,40,40,40</Margins>
+          <Components isList="true" count="1">
+            <DataBand1 type="DataBand" isKey="true">
+              <Name>DataBand1</Name>
+              <DataSourceName>Customers</DataSourceName>
+              <Components isList="true" count="4">
+                <Text1 type="Text" isKey="true"><Name>Text1</Name><Text>{Title}</Text></Text1>
+                <Gauge1 type="Gauge" isKey="true">
+                  <Name>Gauge1</Name>
+                  <Value>{Customers.Score}</Value>
+                  <Minimum>0</Minimum>
+                  <Maximum>100</Maximum>
+                </Gauge1>
+                <Spark1 type="Sparkline" isKey="true">
+                  <Name>Spark1</Name>
+                  <Argument>{Customers.Region}</Argument>
+                  <Value>{Customers.Units}</Value>
+                </Spark1>
+                <Map1 type="Map" isKey="true">
+                  <Name>Map1</Name>
+                  <KeyDataColumn>{Customers.Region}</KeyDataColumn>
+                  <ValueDataColumn>{Customers.Units}</ValueDataColumn>
+                </Map1>
+              </Components>
+            </DataBand1>
+          </Components>
+        </Page1>
+      </Pages>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(out.ir.variables.len(), 2, "{:?}", out.ir.variables);
+    let title = out
+        .ir
+        .variables
+        .iter()
+        .find(|variable| variable.name == "Title")
+        .expect("the used definition is preserved");
+    assert_eq!(title.scope, rpt_core::v2::VariableScope::Report);
+    let unused = out
+        .ir
+        .variables
+        .iter()
+        .find(|variable| variable.name == "Unused")
+        .expect("the unused definition is preserved and executable");
+    assert!(!unused.expr.source.is_empty());
+    assert!(
+        losses_of(&out, "loss.formula.variables").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+
+    let mut kinds = Vec::new();
+    out.ir
+        .document
+        .for_each_node(&mut |node| kinds.push(node.kind));
+    assert!(kinds.contains(&NodeKind::Gauge), "{kinds:?}");
+    assert!(kinds.contains(&NodeKind::Sparkline), "{kinds:?}");
+    assert!(kinds.contains(&NodeKind::Map), "{kinds:?}");
 }

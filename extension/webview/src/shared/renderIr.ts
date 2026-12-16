@@ -1,4 +1,4 @@
-// Shared IR → HTML renderer: one renderer powers the designer
+// Shared IR → HTML renderer (REWRITE-PLAN §4): one renderer powers the designer
 // canvas and the Paged.js preview tab. Design view renders speaking placeholders;
 // data view evaluates bindings/repeats/conditionals against sample data per
 // docs/FORMAT.md ("Evaluation semantics") — mirroring rpt-runtime-core's eval
@@ -12,8 +12,11 @@ import {
   IrFieldFormat,
   IrFrame,
   IrGroupDef,
+  IrGroupPeriod,
+  IrModelNode,
   IrNode,
   IrNodeStyle,
+  IrParagraphStyle,
   IrRepeatSpec,
   IrRunStyle,
   IrTableDef,
@@ -29,9 +32,27 @@ export interface RenderOptions {
   sample?: unknown;
   /** External image assets for v2 `image.source` paths (rpts-v2 §5.6): a
    * reportset-relative path -> bytes or an already base64-encoded string.
-   * Embedded `data:` sources need no entry; a missing path degrades to the
-   * honest empty box + comment. */
+   * A declared source that does not resolve is a structured error. */
   assets?: Record<string, string | Uint8Array>;
+  /** Receives every structured diagnostic (D018 / CE5). */
+  onDiagnostic?: (diagnostic: RenderDiagnostic) => void;
+}
+
+/** One structured designer/preview diagnostic (D018 / CE5). */
+export interface RenderDiagnostic {
+  code: string;
+  severity: "error" | "warning";
+  nodeId?: string;
+  path?: string;
+  fieldPath?: string;
+  message: string;
+}
+
+/** The error marker of an unsupported construct (never a neutral placeholder). */
+function errorMarker(code: string, message: string): string {
+  return `<span class="rs-error" role="alert" data-rpt-error="${escapeHtml(
+    code
+  )}" title="${escapeHtml(message)}">&#9888; ${escapeHtml(code)}</span>`;
 }
 
 type Scope = { alias: string; row: unknown };
@@ -62,7 +83,7 @@ export function exprEvaluatorReady(): boolean {
 // ── barcode SVG (D014 / WP10, docs/FORMAT.md §Barcode) ──────────────────────
 // The preview calls the vendored runtime wasm's encoder — one source of truth,
 // no second symbology implementation in TS. Before the engine is ready, or
-// when the value cannot be encoded, the node renders the honest empty box.
+// when the value cannot be encoded, the node renders the empty box.
 export type BarcodeSvgRenderer = (
   value: string,
   symbology: "code128" | "code39" | "ean13" | "qr",
@@ -77,27 +98,34 @@ export function setBarcodeSvgRenderer(renderer: BarcodeSvgRenderer | undefined):
 
 /// The barcode SVG through the runtime encoder hook: strings as-is, numbers
 /// through the same String() conversion the fields render with; every other
-/// value — a missing renderer, or an encoder rejection — stays the honest
+/// value - a missing renderer, or an encoder rejection - stays the
 /// empty box (the comment carries the reason, never a guessed symbol).
 function barcodeSvg(
-  _state: RenderState,
+  state: RenderState,
   value: unknown,
   symbology: "code128" | "code39" | "ean13" | "qr",
   frame?: { width: number; height: number }
 ): string {
   if (!barcodeSvgRenderer) {
+    report(state, "error", "barcode.failed", "", "the barcode encoder is not available");
     return "";
   }
   if (typeof value !== "string" && typeof value !== "number") {
+    report(state, "error", "barcode.failed", "", "the barcode value is not text");
     return "";
   }
   const text = typeof value === "string" ? value : jsNum(value);
   try {
     return barcodeSvgRenderer(text, symbology, frame);
   } catch (err) {
-    return `<!-- rpt-studio: barcode could not be encoded (${escapeHtml(
+    report(
+      state,
+      "error",
+      "barcode.failed",
+      "",
       err instanceof Error ? err.message : String(err)
-    )}) -->`;
+    );
+    return "";
   }
 }
 
@@ -108,7 +136,7 @@ function evalExprBinding(state: RenderState, source: string): { ok: true; value:
 // ── crosstab table (D014 / WP10, docs/FORMAT.md §Crosstab) ───────────────────
 // The preview calls the vendored runtime wasm's aggregation walk — one source
 // of truth, no second matrix implementation in TS. Before the engine is ready,
-// or when the walk fails, the node renders the honest empty box.
+// or when the walk fails, the node renders the empty box.
 export type CrosstabHtmlRenderer = (
   ir: ProjectIR,
   data: unknown,
@@ -122,25 +150,31 @@ export function setCrosstabHtmlRenderer(renderer: CrosstabHtmlRenderer | undefin
 }
 
 /// The crosstab table through the runtime walk hook: a missing renderer or a
-/// failed walk stays the honest empty box (the comment carries the reason,
+/// failed walk stays the empty box (the comment carries the reason,
 /// never a guessed matrix).
 function crosstabHtml(state: RenderState, nodeId: string): string {
   if (!crosstabHtmlRenderer) {
+    report(state, "error", "crosstab.failed", nodeId, "the crosstab engine is not available");
     return "";
   }
   try {
     return crosstabHtmlRenderer(state.ir, state.root, nodeId);
   } catch (err) {
-    return `<!-- rpt-studio: crosstab could not be aggregated (${escapeHtml(
+    report(
+      state,
+      "error",
+      "crosstab.failed",
+      nodeId,
       err instanceof Error ? err.message : String(err)
-    )}) -->`;
+    );
+    return "";
   }
 }
 
 // ── chart svg (D014 / WP10, docs/FORMAT.md §Chart) ───────────────────────────
 // The preview calls the vendored runtime wasm's aggregation walk — one source
 // of truth, no second geometry implementation in TS. Before the engine is
-// ready, or when the walk fails, the node renders the honest empty box.
+// ready, or when the walk fails, the node renders the empty box.
 export type ChartSvgRenderer = (
   ir: ProjectIR,
   data: unknown,
@@ -154,18 +188,74 @@ export function setChartSvgRenderer(renderer: ChartSvgRenderer | undefined): voi
 }
 
 /// The chart SVG through the runtime walk hook: a missing renderer or a
-/// failed walk stays the honest empty box (the comment carries the reason,
+/// failed walk stays the empty box (the comment carries the reason,
 /// never a guessed geometry).
 function chartSvg(state: RenderState, nodeId: string): string {
   if (!chartSvgRenderer) {
+    report(state, "error", "chart.failed", nodeId, "the chart engine is not available");
     return "";
   }
   try {
     return chartSvgRenderer(state.ir, state.root, nodeId);
   } catch (err) {
-    return `<!-- rpt-studio: chart could not be aggregated (${escapeHtml(
+    report(
+      state,
+      "error",
+      "chart.failed",
+      nodeId,
       err instanceof Error ? err.message : String(err)
-    )}) -->`;
+    );
+    return "";
+  }
+}
+
+// ── CE3 visual kinds (D018, docs/FORMAT.md §Gauge/§Sparkline/§Map) ──────────
+// The preview calls the vendored runtime wasm's geometry — one source of
+// truth, no second SVG implementation in TS. A missing renderer or a failed
+// walk stays the empty box (the comment carries the reason).
+export type VisualSvgRenderer = (
+  ir: ProjectIR,
+  data: unknown,
+  nodeId: string
+) => string;
+
+let gaugeSvgRenderer: VisualSvgRenderer | undefined;
+let sparklineSvgRenderer: VisualSvgRenderer | undefined;
+let mapSvgRenderer: VisualSvgRenderer | undefined;
+
+export function setGaugeSvgRenderer(renderer: VisualSvgRenderer | undefined): void {
+  gaugeSvgRenderer = renderer;
+}
+
+export function setSparklineSvgRenderer(renderer: VisualSvgRenderer | undefined): void {
+  sparklineSvgRenderer = renderer;
+}
+
+export function setMapSvgRenderer(renderer: VisualSvgRenderer | undefined): void {
+  mapSvgRenderer = renderer;
+}
+
+function visualSvg(
+  renderer: VisualSvgRenderer | undefined,
+  kind: string,
+  state: RenderState,
+  nodeId: string
+): string {
+  if (!renderer) {
+    report(state, "error", `${kind}.failed`, nodeId, `the ${kind} engine is not available`);
+    return "";
+  }
+  try {
+    return renderer(state.ir, state.root, nodeId);
+  } catch (err) {
+    report(
+      state,
+      "error",
+      `${kind}.failed`,
+      nodeId,
+      err instanceof Error ? err.message : String(err)
+    );
+    return "";
   }
 }
 
@@ -223,15 +313,124 @@ function hintClasses(node: IrNode): string {
   return classes.length ? ` ${classes.join(" ")}` : "";
 }
 
-// ── styleHints → inline CSS ──────────────────────────────────────────────────
+// ── styleHints → inline CSS (WP6, EXECUTIVE-PLAN §3.5) ───────────────────────
 // Exact TS mirror of `rpt_export_core::css::style_hints_to_css`: same
 // declaration set, same order. `keepWithNext` stays structural (the `.rs-keep`
-// wrapper) — the one styleHints field without a CSS mapping.
+// wrapper) and `canGrow`/`textRotation` ride the positioned box emitters —
+// structural intents, not declarations in this list.
 
 // JS String(number) semantics: integral floats print without a decimal part
 // (mirror of rpt_export_core::css::js_f64).
 function jsNum(v: number): string {
   return String(v);
+}
+
+// ── conditional styles (PR5, docs/FORMAT.md §Conditional styles) ─────────────
+// The first `styleWhen` rule whose condition is truthy overlays its style on
+// the node's `styleHints`; a failed rule warns and the next one is tried. The
+// TS mirror of `NodeStyle::overlay` (border sides merge field by field).
+
+function overlayBorderSide(
+  base: IrBorderSide | undefined,
+  patch: IrBorderSide | undefined
+): IrBorderSide | undefined {
+  if (!patch) {
+    return base;
+  }
+  if (!base) {
+    return { ...patch };
+  }
+  return {
+    style: patch.style ?? base.style,
+    color: patch.color ?? base.color,
+    width: patch.width ?? base.width,
+  };
+}
+
+function overlayNodeStyle(
+  base: IrNodeStyle | undefined,
+  patch: IrNodeStyle
+): IrNodeStyle {
+  const out: IrNodeStyle = { ...(base ?? {}) };
+  for (const key of [
+    "fontFamily",
+    "fontSize",
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "textTransform",
+    "color",
+    "background",
+    "hAlign",
+    "vAlign",
+    "letterSpacing",
+    "lineHeight",
+    "breakBefore",
+    "breakAfter",
+    "keepWithNext",
+    "canGrow",
+    "textRotation",
+    "dropShadow",
+    "cornerRadius",
+  ] as const) {
+    if (patch[key] !== undefined) {
+      (out as Record<string, unknown>)[key] = patch[key];
+    }
+  }
+  if (patch.padding) {
+    out.padding = { ...(out.padding ?? {}), ...patch.padding };
+  }
+  for (const key of ["borderTop", "borderRight", "borderBottom", "borderLeft"] as const) {
+    const merged = overlayBorderSide(out[key], patch[key]);
+    if (merged) {
+      out[key] = merged;
+    }
+  }
+  return out;
+}
+
+/** The effective style of one placement: the static `styleHints` overlaid by
+ * the first truthy `styleWhen` rule. Design view shows the authored style; the
+ * data view evaluates on the shared engine (never a TS re-implementation). */
+function effectiveStyleHints(
+  node: IrNode,
+  state?: RenderState,
+  scopes?: Scope[]
+): IrNodeStyle | undefined {
+  const base = node.styleHints;
+  const rules = node.styleWhen;
+  if (!state || state.mode === "design" || !rules || rules.length === 0) {
+    return base;
+  }
+  const active = scopes ?? state.scopes;
+  for (const rule of rules) {
+    if (rule.condition.lang !== "rhai") {
+      report(
+        state,
+        "warning",
+        "styleWhen.failed",
+        node.id,
+        `styleWhen rule of "${node.id}" uses engine "${rule.condition.lang}"; the rule is skipped`
+      );
+      continue;
+    }
+    const resolved = evalExprInScopes(state, rule.condition.source, active);
+    if (!resolved.ok) {
+      report(
+        state,
+        "warning",
+        "styleWhen.failed",
+        node.id,
+        `styleWhen rule of "${node.id}" failed: ${resolved.reason}`
+      );
+      continue;
+    }
+    if (jsTruthy(resolved.value)) {
+      return overlayNodeStyle(base, rule.style);
+    }
+  }
+  return base;
 }
 
 function borderCss(prop: string, side: IrBorderSide): string {
@@ -321,7 +520,34 @@ export function nodeStyleToCss(style: IrNodeStyle | undefined): string {
   if (style.breakAfter !== undefined) {
     decls.push(`break-after: ${style.breakAfter}`);
   }
+  // PR3 layout behavior tokens (docs/FORMAT.md §Layout behavior tokens).
+  if (style.dropShadow === true) {
+    decls.push("box-shadow: 1.5mm 1.5mm 0 rgba(0,0,0,0.35)");
+  }
+  if (style.cornerRadius !== undefined) {
+    decls.push(`border-radius: ${jsNum(style.cornerRadius)}mm`);
+  }
   return decls.join("; ");
+}
+
+// PR3 rotation declarations (mirror of rpt_export_core::css::rotation_css):
+// 90/270 lay the words out in the swapped box and the transform maps it back
+// onto the frame; 180 rotates in place.
+function rotationCss(rotation: number | undefined, width: number, height: number): string {
+  switch (rotation) {
+    case 90:
+      return `width:${jsNum(height)}mm;height:${jsNum(width)}mm;transform-origin:0 0;transform:translateY(${jsNum(
+        height
+      )}mm) rotate(-90deg);`;
+    case 180:
+      return "transform-origin:center;transform:rotate(180deg);";
+    case 270:
+      return `width:${jsNum(height)}mm;height:${jsNum(width)}mm;transform-origin:0 0;transform:translateX(${jsNum(
+        width
+      )}mm) rotate(90deg);`;
+    default:
+      return "";
+  }
 }
 
 // Attribute-value escape for style="…": style text with quotes (font-family
@@ -330,10 +556,13 @@ function escapeStyle(css: string): string {
   return escapeHtml(css).replace(/"/g, "&quot;");
 }
 
-// ── rich runs (D014, docs/FORMAT.md §Runs) ───────────────────────────────────
+// ── rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs) ──────────────────────
 // Exact TS mirror of `rpt_export_core::css::runs_to_html`: a `"\n"` run is
 // the line break (`<br>`), styled runs carry a `<span>` with the run's own
-// declarations (the node's styleHints stay on the block).
+// declarations (the node's styleHints stay on the block). Inline dynamic runs
+// resolve with the same field/expr binding rules a field node uses; paragraph
+// attributes split the flow into block spans (`display: block`, `line-height`,
+// margins, `text-indent`).
 
 function runStyleToCss(style: IrRunStyle | undefined): string {
   if (!style) {
@@ -352,42 +581,188 @@ function runStyleToCss(style: IrRunStyle | undefined): string {
   if (style.italic === true) {
     decls.push("font-style: italic");
   }
+  const decorations: string[] = [];
   if (style.underline === true) {
-    decls.push("text-decoration: underline");
+    decorations.push("underline");
+  }
+  if (style.strike === true) {
+    decorations.push("line-through");
+  }
+  if (decorations.length) {
+    decls.push(`text-decoration: ${decorations.join(" ")}`);
   }
   if (style.color !== undefined) {
     decls.push(`color: ${style.color}`);
   }
+  if (style.letterSpacing !== undefined) {
+    decls.push(`letter-spacing: ${jsNum(style.letterSpacing)}mm`);
+  }
   return decls.join("; ");
 }
 
-export function runsToHtml(runs: IrTextRun[] | undefined): string {
+function paragraphCss(paragraph: IrParagraphStyle | undefined): string {
+  const decls: string[] = ["display: block"];
+  if (paragraph) {
+    const spacing = paragraph.lineSpacing;
+    if (spacing) {
+      if (spacing.multiple !== undefined) {
+        decls.push(`line-height: ${jsNum(spacing.multiple)}`);
+      } else if (spacing.exact !== undefined) {
+        decls.push(`line-height: ${jsNum(spacing.exact)}mm`);
+      }
+    }
+    const indent = paragraph.indent;
+    if (indent) {
+      if (indent.left !== undefined) {
+        decls.push(`margin-left: ${jsNum(indent.left)}mm`);
+      }
+      if (indent.right !== undefined) {
+        decls.push(`margin-right: ${jsNum(indent.right)}mm`);
+      }
+      if (indent.firstLine !== undefined) {
+        decls.push(`text-indent: ${jsNum(indent.firstLine)}mm`);
+      }
+    }
+  }
+  return decls.join("; ");
+}
+
+/** One dynamic run's display text (mirror of `rpt_runtime_core::render::run_value`):
+ * design mode shows the binding intent, data mode resolves it; a missing value
+ * renders empty with the field node's diagnostics, a failed script the error
+ * marker. */
+function dynamicRunHtml(
+  state: RenderState,
+  nodeId: string,
+  index: number,
+  run: IrTextRun,
+  scopes: Scope[]
+): string {
+  if (state.mode === "design") {
+    if (run.fieldPath !== undefined) {
+      return escapeHtml(`{{ ${run.fieldPath} }}`);
+    }
+    return escapeHtml(`{{ expr: ${nodeId}#${index} }}`);
+  }
+  if (run.fieldPath !== undefined) {
+    const path = run.fieldPath;
+    const value = resolvePath(path, scopes, state.root);
+    if (value === undefined || value === null) {
+      if (state.required.has(path)) {
+        report(
+          state,
+          "error",
+          "value.required",
+          nodeId,
+          `run of "${nodeId}" is bound to required path "${path}" but the data has no value there`,
+          path
+        );
+        return errorMarker("value.required", `required value "${path}" is absent`);
+      }
+      report(
+        state,
+        "warning",
+        "value.missing",
+        nodeId,
+        `run of "${nodeId}" is bound to optional path "${path}"; the empty value renders`,
+        path
+      );
+      return "";
+    }
+    return escapeHtml(applyFormat(state.ir.fields, path, value));
+  }
+  if (run.expr) {
+    const resolved = evalExprInScopes(state, run.expr.source, scopes);
+    if (!resolved.ok) {
+      report(state, "error", "expr.failed", nodeId, resolved.reason);
+      return errorMarker("expr.failed", resolved.reason);
+    }
+    if (resolved.value === null || resolved.value === undefined) {
+      report(
+        state,
+        "warning",
+        "value.missing",
+        nodeId,
+        `expression of run in "${nodeId}" evaluated to no value; the empty value renders`
+      );
+      return "";
+    }
+    return escapeHtml(valueToString(resolved.value));
+  }
+  return "";
+}
+
+function pushRunHtml(
+  state: RenderState,
+  nodeId: string,
+  out: { value: string },
+  run: IrTextRun,
+  index: number,
+  scopes: Scope[]
+): void {
+  if (run.text === "\n") {
+    out.value += "<br>";
+    return;
+  }
+  const dynamic = run.fieldPath !== undefined || run.expr !== undefined;
+  const body = dynamic
+    ? dynamicRunHtml(state, nodeId, index, run, scopes)
+    : escapeHtml(run.text ?? "");
+  const css = runStyleToCss(run.style);
+  out.value += css ? `<span style="${escapeStyle(css)}">${body}</span>` : body;
+}
+
+export function runsToHtml(
+  state: RenderState,
+  nodeId: string,
+  runs: IrTextRun[] | undefined,
+  scopes: Scope[] = state.scopes
+): string {
   if (!runs) {
     return "";
   }
-  let out = "";
-  for (const run of runs) {
-    if (run.text === "\n") {
-      out += "<br>";
-      continue;
-    }
-    const body = escapeHtml(run.text);
-    const css = runStyleToCss(run.style);
-    out += css ? `<span style="${escapeStyle(css)}">${body}</span>` : body;
+  const hasParagraphs = runs.some((run) => run.paragraph !== undefined);
+  const out = { value: "" };
+  if (!hasParagraphs) {
+    runs.forEach((run, index) => pushRunHtml(state, nodeId, out, run, index, scopes));
+    return out.value;
   }
-  return out;
+  let body = { value: "" };
+  let paragraph: IrParagraphStyle | undefined;
+  runs.forEach((run, index) => {
+    if (run.text === "\n") {
+      if (body.value) {
+        out.value += `<span class="rs-paragraph" style="${escapeStyle(
+          paragraphCss(paragraph)
+        )}">${body.value}</span>`;
+        body = { value: "" };
+      }
+      paragraph = undefined;
+      return;
+    }
+    if (paragraph === undefined) {
+      paragraph = run.paragraph;
+    }
+    pushRunHtml(state, nodeId, body, run, index, scopes);
+  });
+  if (body.value) {
+    out.value += `<span class="rs-paragraph" style="${escapeStyle(
+      paragraphCss(paragraph)
+    )}">${body.value}</span>`;
+  }
+  return out.value;
 }
 
 // The inline style attribute of a node: empty when no declaration is set.
-function inlineStyle(node: IrNode): string {
-  const css = nodeStyleToCss(node.styleHints);
+function inlineStyle(node: IrNode, state?: RenderState): string {
+  const css = nodeStyleToCss(effectiveStyleHints(node, state));
   return css ? ` style="${escapeStyle(css)}"` : "";
 }
 
 // ── images (v2 §5.6) ─────────────────────────────────────────────────────────
 // `image.source` is either a `data:` URI (inline, self-contained) or a
 // reportset-relative path resolved from `RenderOptions.assets`. Missing bytes
-// stay the honest empty box + comment (never a broken render).
+// stay the empty box + comment (never a broken render).
 
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -428,7 +803,7 @@ function mediaTypeForPath(path: string): string | undefined {
   }
 }
 
-/** The renderable `src` of an image node, or `undefined` for an honest empty box. */
+/** The renderable `src` of an image node, or `undefined` for an empty box. */
 function imageSrc(state: RenderState, node: IrNode): string | undefined {
   const source = node.image?.source;
   if (!source) {
@@ -454,8 +829,10 @@ function imageFitCss(node: IrNode): string {
   return `object-fit:${fit === "cover" || fit === "fill" ? fit : "contain"}`;
 }
 
-function imageStyle(node: IrNode): string {
-  const css = [nodeStyleToCss(node.styleHints), imageFitCss(node)].filter(Boolean).join("; ");
+function imageStyle(node: IrNode, state?: RenderState): string {
+  const css = [nodeStyleToCss(effectiveStyleHints(node, state)), imageFitCss(node)]
+    .filter(Boolean)
+    .join("; ");
   return css ? ` style="${escapeStyle(css)}"` : "";
 }
 
@@ -479,7 +856,7 @@ function conditionLabel(condition: IrConditionSpec): string {
   if (condition.operator === "truthy") {
     return `if ${path}`;
   }
-  // Unknown operator from a newer producer: show it verbatim, degrade honestly.
+  // Unknown operator from a newer producer: show it verbatim (documented fallback).
   return `if ${path} ${condition.operator}${formatted}`;
 }
 
@@ -558,7 +935,7 @@ function evaluateCondition(condition: IrConditionSpec | undefined, scopes: Scope
     case "notEquals":
       return !compare(value, condition.value);
     default:
-      // Unknown operator from a newer producer: degrade honestly (children once).
+      // Unknown operator from a newer producer: documented fallback (children once).
       return true;
   }
 }
@@ -588,7 +965,7 @@ interface TotalsState {
   /** Inline repeat specs in document order (v2: `node.repeat`). */
   repeats: RepeatEntry[];
   rowSources: Map<string, TotalRowSource | undefined>;
-  /** Report-scope final values (undefined = no value → honest placeholder). */
+  /** Report-scope final values (undefined = no value → empty value). */
   reportBuckets: Map<string, unknown | undefined>;
   /** Running kinds: the per-row series (row identity by reference equality). */
   running: Map<string, RunningSeries>;
@@ -833,7 +1210,9 @@ function rowRelativeTs(path: string, source: TotalRowSource): string {
 }
 
 /** The row value of a group key path (head stripped; missing → null —
- * two rows without the key belong to the same group). */
+ * two rows without the key belong to the same group). A `period` group buckets
+ * the value to its period-start ISO date (PR5, docs/FORMAT.md §Groups); a
+ * non-date value keeps the raw key (the runtime warns `group.period`). */
 function groupKeyValueTs(group: IrGroupDef, source: TotalRowSource, root: unknown, row: unknown): unknown {
   const parts = group.keyPath.split(".").filter(Boolean);
   if (!parts.length) {
@@ -847,7 +1226,78 @@ function groupKeyValueTs(group: IrGroupDef, source: TotalRowSource, root: unknow
   if (!keyParts.length) {
     return null;
   }
-  return walk(row, keyParts) ?? walk(root, parts) ?? null;
+  const raw = walk(row, keyParts) ?? walk(root, parts) ?? null;
+  return group.period ? (bucketPeriodTs(raw, group.period) ?? raw) : raw;
+}
+
+/** Mirrors `rpt_core::v2::GroupPeriod::bucket` (timezone-free ISO dates, week
+ * starts Sunday, quarter starts Jan/Apr/Jul/Oct 1). */
+function bucketPeriodTs(value: unknown, period: IrGroupPeriod): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(value);
+  if (!match) {
+    return undefined;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonthTs(year, month)) {
+    return undefined;
+  }
+  let y = year;
+  let m = month;
+  let d = day;
+  if (period === "week") {
+    const days = daysFromCivilTs(year, month, day);
+    const start = days - modTs(days + 4, 7);
+    [y, m, d] = civilFromDaysTs(start);
+  } else if (period === "month") {
+    d = 1;
+  } else if (period === "quarter") {
+    m = Math.floor((month - 1) / 3) * 3 + 1;
+    d = 1;
+  } else if (period === "year") {
+    m = 1;
+    d = 1;
+  }
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function daysInMonthTs(year: number, month: number): number {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return leap ? 29 : 28;
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+function modTs(value: number, divisor: number): number {
+  return ((value % divisor) + divisor) % divisor;
+}
+
+function daysFromCivilTs(year: number, month: number, day: number): number {
+  const y = month <= 2 ? year - 1 : year;
+  const era = Math.floor((y >= 0 ? y : y - 399) / 400);
+  const yoe = y - era * 400;
+  const mp = (month + 9) % 12;
+  const doy = Math.floor((153 * mp + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+
+function civilFromDaysTs(days: number): [number, number, number] {
+  const z = days + 719468;
+  const era = Math.floor((z >= 0 ? z : z - 146096) / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return [m <= 2 ? y + 1 : y, m, d];
 }
 
 /** Deterministic key comparison: numbers numerically, strings/booleans
@@ -960,7 +1410,7 @@ function sealPageBuckets(state: TotalsState, ir: ProjectIR): void {
 }
 
 /**
- * The displayed value of a total node (`ok: false` → the honest placeholder;
+ * The displayed value of a total node (`ok: false`  the empty value;
  * the message mirrors the runtime's `UnresolvedTotal` warnings).
  */
 function totalValueAt(
@@ -1099,7 +1549,7 @@ function totalValueAt(
   return { ok: true, value };
 }
 
-// Non-scalar data is serialized verbatim (deterministic JSON) — honest about the
+// Non-scalar data is serialized verbatim (deterministic JSON) - explicit about the
 // shape received, never "[object Object]".
 function valueToString(value: unknown): string {
   if (value === undefined || value === null) {
@@ -1148,7 +1598,7 @@ export function applyFormat(fields: IrField[], path: string, value: unknown): st
     return valueToString(value);
   }
   if (format.kind === "number") {
-    return formatNumber(format.pattern, value);
+    return formatNumber(format.pattern, value, format);
   }
   if (format.kind === "date") {
     return formatDate(format.pattern, value);
@@ -1211,45 +1661,81 @@ function incrementDigits(digits: string[]): void {
 }
 
 // Thousands separators every three digits of the integer part.
-function groupThousands(intDigits: string): string {
+function groupThousands(intDigits: string, separator: string): string {
   let out = "";
   for (let i = 0; i < intDigits.length; i++) {
     if (i > 0 && (intDigits.length - i) % 3 === 0) {
-      out += ",";
+      out += separator;
     }
     out += intDigits[i];
   }
   return out;
 }
 
-// Number pattern: optional 'literal' prefix/suffix, grouping via `,`,
-// decimals = the count of `0` after `.`, optional `%`. The value formats from
-// the number's literal text (String(number) round-trips JSON-authored
-// decimals — no extra precision hop), rounded half-up on the digit string.
-// Non-number values render raw.
-function formatNumber(pattern: string, value: unknown): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return valueToString(value);
+// The self-describing separator split of a number core (mirror of
+// `rpt_core::split_number_core`): the later of `.`/`,` is decimal when both
+// appear; a lone separator followed only by `0`s is decimal.
+function splitNumberCore(
+  core: string,
+): { intPart: string; decimals: string; decimalSep: string; groupingSep?: string } | undefined {
+  const dot = core.lastIndexOf(".");
+  const comma = core.lastIndexOf(",");
+  if (dot >= 0 && comma >= 0) {
+    return dot > comma
+      ? { intPart: core.slice(0, dot), decimals: core.slice(dot + 1), decimalSep: ".", groupingSep: "," }
+      : { intPart: core.slice(0, comma), decimals: core.slice(comma + 1), decimalSep: ",", groupingSep: "." };
   }
-  const literal = String(value);
-  if (/e/i.test(literal)) {
-    // Scientific literals are outside the simple decimal grammar: raw.
-    return valueToString(value);
+  if (dot >= 0) {
+    const tail = core.slice(dot + 1);
+    if (tail.length > 0 && /^0+$/.test(tail)) {
+      return { intPart: core.slice(0, dot), decimals: tail, decimalSep: "." };
+    }
+    return { intPart: core, decimals: "", decimalSep: ".", groupingSep: "." };
   }
-  const { prefix, core, suffix } = numberPatternParts(pattern);
+  if (comma >= 0) {
+    const tail = core.slice(comma + 1);
+    if (tail.length > 0 && /^0+$/.test(tail)) {
+      return { intPart: core.slice(0, comma), decimals: tail, decimalSep: "," };
+    }
+    return { intPart: core, decimals: "", decimalSep: ",", groupingSep: "," };
+  }
+  return { intPart: core, decimals: "", decimalSep: "." };
+}
+
+// Splits a number pattern at the first `;` outside single-quoted literals.
+function splitNumberSections(pattern: string): [string, string?] {
+  let inQuote = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "'") {
+      inQuote = !inQuote;
+    } else if (ch === ";" && !inQuote) {
+      return [pattern.slice(0, i), pattern.slice(i + 1)];
+    }
+  }
+  return [pattern];
+}
+
+// Renders one number section against the magnitude digits; `nonzero` is the
+// rounded magnitude (used by the sign and zero-suppression rules).
+function renderNumberSection(
+  section: string,
+  intInput: string,
+  fracInput: string,
+): { body: string; nonzero: boolean } | undefined {
+  const { prefix, core, suffix } = numberPatternParts(section);
   if (!core || core.includes("'")) {
-    return valueToString(value);
+    return undefined;
   }
   const percent = core.endsWith("%");
   const digitsCore = percent ? core.slice(0, -1) : core;
-  const dot = digitsCore.indexOf(".");
-  const intPart = dot >= 0 ? digitsCore.slice(0, dot) : digitsCore;
-  const decimals = dot >= 0 ? digitsCore.slice(dot + 1) : "";
-  const groups = intPart.includes(",");
-  const decCount = decimals.length;
-  const { neg, int, frac } = splitDecimalLiteral(literal);
-  let intDigits = int;
-  let fracDigits = frac;
+  const split = splitNumberCore(digitsCore);
+  if (!split) {
+    return undefined;
+  }
+  const decCount = split.decimals.length;
+  let intDigits = intInput;
+  let fracDigits = fracInput;
   // `%` multiplies by 100: shift the decimal point two digits right.
   if (percent) {
     for (let i = 0; i < 2; i++) {
@@ -1269,23 +1755,69 @@ function formatNumber(pattern: string, value: unknown): string {
   if (roundDigit >= "5") {
     incrementDigits(combined);
   }
+  const nonzero = combined.some((c) => c !== "0");
   // Split back: the last decCount digits are decimals.
-  const split = Math.max(0, combined.length - decCount);
-  const rawInt = combined.slice(0, split).join("");
+  const splitIndex = Math.max(0, combined.length - decCount);
+  const rawInt = combined.slice(0, splitIndex).join("");
   const trimmed = rawInt.replace(/^0+/, "");
   const intOut = trimmed ? trimmed : "0";
-  const fracOut = combined.slice(split).join("");
-  const grouped = groups ? groupThousands(intOut) : intOut;
-  let body = decCount > 0 ? `${grouped}.${fracOut}` : grouped;
-  // The sign survives only when the rounded magnitude is not zero.
-  if (neg && combined.some((c) => c !== "0")) {
-    body = `-${body}`;
-  }
+  const fracOut = combined.slice(splitIndex).join("");
+  const grouped = split.groupingSep
+    ? groupThousands(intOut, split.groupingSep)
+    : intOut;
+  let body = decCount > 0 ? `${grouped}${split.decimalSep}${fracOut}` : grouped;
   // The consumed `%` token stays in the output after the number.
   if (percent) {
     body += "%";
   }
-  return `${prefix}${body}${suffix}`;
+  return { body: `${prefix}${body}${suffix}`, nonzero };
+}
+
+// Number pattern: optional 'literal' prefix/suffix, self-describing
+// separators, decimals = the count of `0` after the decimal separator,
+// optional `%`, optional `;negative-section` (a `(…)` section is bracketed).
+// The value formats from the number's literal text (String(number)
+// round-trips JSON-authored decimals — no extra precision hop), rounded
+// half-up on the digit string. `suppressIfZero` renders the empty string for a
+// zero magnitude; `reverseSign` flips the displayed sign. Non-number values
+// render raw.
+function formatNumber(pattern: string, value: unknown, format: IrFieldFormat): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return valueToString(value);
+  }
+  const literal = String(value);
+  if (/e/i.test(literal)) {
+    // Scientific literals are outside the simple decimal grammar: raw.
+    return valueToString(value);
+  }
+  const { neg, int, frac } = splitDecimalLiteral(literal);
+  const rawNonzero = /[1-9]/.test(int) || /[1-9]/.test(frac);
+  const negativeValue = (neg !== !!format.reverseSign) && rawNonzero;
+  const [positive, negative] = splitNumberSections(pattern);
+  const positiveRendered = renderNumberSection(positive, int, frac);
+  if (!positiveRendered) {
+    return valueToString(value);
+  }
+  if (!positiveRendered.nonzero) {
+    // The rounded magnitude is zero: the sign never survives.
+    return format.suppressIfZero ? "" : positiveRendered.body;
+  }
+  if (!negativeValue) {
+    return positiveRendered.body;
+  }
+  if (negative === undefined) {
+    return `-${positiveRendered.body}`;
+  }
+  const bracketed = negative.startsWith("(") && negative.endsWith(")") && negative.length >= 2;
+  const inner = bracketed ? negative.slice(1, -1) : negative;
+  const rendered = renderNumberSection(inner, int, frac);
+  if (!rendered) {
+    return valueToString(value);
+  }
+  if (!rendered.nonzero) {
+    return format.suppressIfZero ? "" : positiveRendered.body;
+  }
+  return bracketed ? `(${rendered.body})` : rendered.body;
 }
 
 interface DateParts {
@@ -1327,6 +1859,27 @@ const MONTHS_ABBR: [string, string, string, string, string, string, string, stri
   "Dec",
 ];
 
+const WEEKDAYS_FULL = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+const WEEKDAYS_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+// Day-of-week index (0 = Sunday) — Sakamoto's algorithm, the same one the
+// Rust formatter uses (PR4).
+function weekdayIndex(year: number, month: number, day: number): number {
+  const shift = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+  const m = Math.min(Math.max(month, 1), 12);
+  const y = m < 3 ? Math.max(year - 1, 0) : year;
+  return (y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) + shift[m - 1] + day) % 7;
+}
+
 // Strict u32 parse (mirror of Rust's `u32::FromStr`): optional `+`, digits
 // only, no sign-less whitespace, no decimals — anything else is unparseable.
 function parseU32(text: string): number | undefined {
@@ -1357,6 +1910,10 @@ function dateElement(element: string, d: DateParts): string {
       return String(d.month).padStart(2, "0");
     case "M":
       return String(d.month);
+    case "dddd":
+      return WEEKDAYS_FULL[weekdayIndex(d.year, d.month, d.day)];
+    case "ddd":
+      return WEEKDAYS_ABBR[weekdayIndex(d.year, d.month, d.day)];
     case "dd":
       return String(d.day).padStart(2, "0");
     case "d":
@@ -1387,8 +1944,10 @@ function dateElement(element: string, d: DateParts): string {
 function parseIsoDatetime(input: string): DateParts | undefined {
   const text = input.trim();
   const sep = text.search(/T| /);
-  const date = sep >= 0 ? text.slice(0, sep) : text;
-  const time = sep >= 0 ? text.slice(sep + 1) : undefined;
+  // A time-only value formats its time parts; the date is the neutral epoch,
+  // never rendered by a time-only pattern (same rule as the Rust formatter).
+  const date = sep >= 0 ? text.slice(0, sep) : text.includes(":") ? "1970-01-01" : text;
+  const time = sep >= 0 ? text.slice(sep + 1) : text.includes(":") ? text : undefined;
   const dateParts = date.split("-");
   if (dateParts.length !== 3) {
     return undefined;
@@ -1435,8 +1994,8 @@ function parseIsoDatetime(input: string): DateParts | undefined {
   return { year, month, day, hour, minute, second };
 }
 
-// Date pattern tokens `yyyy yy MMMM MMM MM M dd d HH hh mm m ss s a` with
-// literal separators (longest match first). Input: ISO `YYYY-MM-DD` or
+// Date pattern tokens `yyyy yy MMMM MMM MM M dddd ddd dd d HH hh mm m ss s a`
+// with literal separators (longest match first). Input: ISO `YYYY-MM-DD` or
 // `YYYY-MM-DD(T| )HH:MM(:SS)?`. Unparseable input renders raw.
 function formatDate(pattern: string, value: unknown): string {
   if (typeof value !== "string") {
@@ -1453,6 +2012,8 @@ function formatDate(pattern: string, value: unknown): string {
     "MMM",
     "MM",
     "M",
+    "dddd",
+    "ddd",
     "dd",
     "d",
     "HH",
@@ -1514,6 +2075,27 @@ interface RenderState {
   assets: Record<string, string | Uint8Array>;
   /** Totals engine state (D014 / WP4); built once per render. */
   totals: TotalsState;
+  /** Structured diagnostics collected during the walk (D018 / CE5). */
+  diagnostics: RenderDiagnostic[];
+  /** Binding paths the data model declares required (D019). */
+  required: Set<string>;
+}
+
+function report(
+  state: RenderState,
+  severity: "error" | "warning",
+  code: string,
+  nodeId: string,
+  message: string,
+  fieldPath?: string
+): void {
+  state.diagnostics.push({
+    code,
+    severity,
+    nodeId,
+    ...(fieldPath ? { fieldPath } : {}),
+    message,
+  });
 }
 
 // v2 §5.1: the data source rides the node — no registry lookups.
@@ -1521,10 +2103,59 @@ function bindingOf(node: IrNode): string {
   return node.data?.fieldPath ?? "";
 }
 
+/** The model leaf a `fields[].modelPath` names (D019). */
+function modelLeafOf(
+  ir: ProjectIR,
+  field: { modelPath?: string; sourceId?: string }
+): IrModelNode | undefined {
+  const { modelPath, sourceId } = field;
+  if (!modelPath || !sourceId) {
+    return undefined;
+  }
+  const model = ir.dataSources?.find((source) => source.id === sourceId)?.model;
+  if (!model) {
+    return undefined;
+  }
+  const segments = modelPath.split(".");
+  if (segments[0] !== model.root.name) {
+    return undefined;
+  }
+  let current = model.root;
+  for (const segment of segments.slice(1)) {
+    const next =
+      current.kind === "object"
+        ? current.children?.find((child) => child.name === segment)
+        : current.kind === "array" && current.item?.kind === "object"
+          ? current.item.children?.find((child) => child.name === segment)
+          : undefined;
+    if (!next) {
+      return undefined;
+    }
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * The binding paths the data model declares required (D018 / CE5, D019): a
+ * non-nullable model leaf is required, a `nullable: true` leaf (or a field
+ * without a model projection) is optional.
+ */
+export function requiredFieldPaths(ir: ProjectIR): Set<string> {
+  const required = new Set<string>();
+  for (const field of ir.fields) {
+    const leaf = modelLeafOf(ir, field);
+    if (leaf && leaf.kind !== "object" && leaf.kind !== "array" && leaf.nullable !== true) {
+      required.add(field.path);
+    }
+  }
+  return required;
+}
+
 function exprOf(node: IrNode): IrExpr | undefined {
   // The only engine this producer writes is Rhai; an unknown additive engine
   // must never be executed as Rhai (the runtime reader warns and degrades to
-  // the honest placeholder — the preview mirrors that).
+  // the empty value - the preview mirrors that).
   const expr = node.data?.expr;
   return expr && expr.lang === "rhai" ? expr : undefined;
 }
@@ -1565,15 +2196,39 @@ function hiddenByGuard(state: RenderState, node: IrNode, scopes: Scope[]): boole
     return false;
   }
   if (node.hideWhen === null) {
+    report(
+      state,
+      "error",
+      "visibility.failed",
+      node.id,
+      `visibility guard of "${node.id}" could not be lowered to Rhai`
+    );
     return true;
   }
   // Unknown additive engines are not executed as Rhai: the guard stays
-  // unresolved (hidden, fail-safe) — the same degradation the runtime applies.
+  // unresolved — the same error the runtime reports.
   if (node.hideWhen.lang !== "rhai") {
+    report(
+      state,
+      "error",
+      "visibility.failed",
+      node.id,
+      `visibility guard of "${node.id}" uses engine "${node.hideWhen.lang}", which this consumer cannot execute`
+    );
     return true;
   }
   const resolved = evalExprInScopes(state, node.hideWhen.source, scopes);
-  return !resolved.ok || !jsTruthy(resolved.value);
+  if (!resolved.ok) {
+    report(
+      state,
+      "error",
+      "visibility.failed",
+      node.id,
+      `visibility of "${node.id}" failed: ${resolved.reason}`
+    );
+    return true;
+  }
+  return !jsTruthy(resolved.value);
 }
 
 function rootChildren(ir: ProjectIR): IrNode[] {
@@ -1616,35 +2271,68 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
   }
   switch (node.kind) {
     case "section":
-      return `<section${attrs(a, node.kind, `rs-section${hints}`)}${inlineStyle(node)}>${renderChildren(state, node.children ?? [], node.id)}</section>`;
+      return `<section${attrs(a, node.kind, `rs-section${hints}`)}${inlineStyle(node, state)}>${renderChildren(state, node.children ?? [], node.id)}</section>`;
     case "text": {
       // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): the alternative content
       // shape — spans carry the run declarations, `"\n"` runs break the line.
       if (node.runs) {
-        return `<p${attrs(a, node.kind, `rs-text${hints}`)}${inlineStyle(node)}>${runsToHtml(node.runs)}</p>`;
+        return `<p${attrs(a, node.kind, `rs-text${hints}`)}${inlineStyle(node, state)}>${runsToHtml(
+          state,
+          node.id,
+          node.runs
+        )}</p>`;
       }
       const text = typeof node.text === "string" ? node.text : "";
-      return `<p${attrs(a, node.kind, `rs-text${hints}`)}${inlineStyle(node)}>${escapeHtml(text)}</p>`;
+      return `<p${attrs(a, node.kind, `rs-text${hints}`)}${inlineStyle(node, state)}>${escapeHtml(text)}</p>`;
     }
     case "image": {
       // v2 §5.6: the hybrid source embeds a data URI or resolves a relative
-      // path from the asset map; a placement without data renders the honest
-      // empty box + comment.
+      // path from the asset map. No source is a missing optional value; a
+      // declared source that does not resolve is a structured error.
       const src = imageSrc(state, node);
-      const img = `<img${attrs(a, node.kind, `rs-image${hints}`)}${imageStyle(node)}${src ? ` src="${escapeHtml(src)}"` : ""}>`;
-      return src ? img : `${img}<!-- rpt-studio: image "${escapeHtml(node.id)}" carries no asset data; the box renders empty -->`;
+      if (src) {
+        return `<img${attrs(a, node.kind, `rs-image${hints}`)}${imageStyle(node, state)} src="${escapeHtml(src)}">`;
+      }
+      const declared = Boolean(node.image?.source || node.image?.path);
+      if (!declared) {
+        report(
+          state,
+          "warning",
+          "value.missing",
+          node.id,
+          `image "${node.id}" carries no image source; the empty value renders`
+        );
+        return `<span${attrs(a, node.kind, "rs-image rs-image--empty")}${inlineStyle(node, state)}></span>`;
+      }
+      const code = node.image?.path ? "image.data" : "image.asset";
+      report(
+        state,
+        "error",
+        code,
+        node.id,
+        `image "${node.id}" carries no resolvable image data`
+      );
+      // D020 / WP33: the block stays addressable (id + empty box) so the
+      // designer can pick a replacement; the structured error rides the box.
+      return `<span${attrs(
+        a,
+        node.kind,
+        "rs-image rs-image--empty rs-image--error"
+      )} data-rpt-error="${escapeHtml(code)}" title="${escapeHtml(
+        `image "${node.id}" cannot resolve its source`
+      )}"${inlineStyle(node, state)}></span>`;
     }
     case "table": {
       // D014 / WP9 (docs/FORMAT.md §Tables): colgroup pins the authored
       // column widths; cell subtrees render like flow children.
-      return `<table${attrs(a, node.kind, `rs-table${hints}`)}${inlineStyle(node)}>${renderTableGrid(state, node)}</table>`;
+      return `<table${attrs(a, node.kind, `rs-table${hints}`)}${inlineStyle(node, state)}>${renderTableGrid(state, node)}</table>`;
     }
     case "checkbox": {
       // D014 / WP10 (docs/FORMAT.md §Checkbox): the native input; the value
       // binds like a field (path or lowered script) and must be a boolean —
       // anything else renders unchecked (the runtime warns).
       const input = (checked: boolean, unset = false) =>
-        `<input type="checkbox"${attrs(a, node.kind, `rs-checkbox${unset ? " rs-checkbox--unset" : ""}${hints}`)}${inlineStyle(node)} disabled${checked ? " checked" : ""}>`;
+        `<input type="checkbox"${attrs(a, node.kind, `rs-checkbox${unset ? " rs-checkbox--unset" : ""}${hints}`)}${inlineStyle(node, state)} disabled${checked ? " checked" : ""}>`;
       const path = bindingOf(node);
       const expr = exprOf(node);
       if (state.mode === "design") {
@@ -1665,7 +2353,7 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       // runtime encoder; the value binds like a field and must be text.
       const symbology = node.barcode?.symbology ?? "code128";
       const box = (inner: string, unset = false) =>
-        `<span${attrs(a, node.kind, `rs-barcode${unset ? " rs-barcode--unset" : ""}${hints}`)}${inlineStyle(node)}>${inner}</span>`;
+        `<span${attrs(a, node.kind, `rs-barcode${unset ? " rs-barcode--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</span>`;
       const path = bindingOf(node);
       const expr = exprOf(node);
       if (state.mode === "design") {
@@ -1688,7 +2376,7 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       // D014 / WP10 (docs/FORMAT.md §Crosstab): the matrix renders through the
       // runtime aggregation walk (no binding — the def paths are the source).
       const box = (inner: string, unset = false) =>
-        `<div${attrs(a, node.kind, `rs-crosstab${unset ? " rs-crosstab--unset" : ""}${hints}`)}${inlineStyle(node)}>${inner}</div>`;
+        `<div${attrs(a, node.kind, `rs-crosstab${unset ? " rs-crosstab--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</div>`;
       const def = node.crosstab;
       if (state.mode === "design" || !def || !def.rowKeyPath || !def.colKeyPath) {
         return box(
@@ -1702,7 +2390,7 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       // D014 / WP10 (docs/FORMAT.md §Chart): the points render through the
       // runtime aggregation walk (no binding — the def paths are the source).
       const box = (inner: string, unset = false) =>
-        `<div${attrs(a, node.kind, `rs-chart${unset ? " rs-chart--unset" : ""}${hints}`)}${inlineStyle(node)}>${inner}</div>`;
+        `<div${attrs(a, node.kind, `rs-chart${unset ? " rs-chart--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</div>`;
       const def = node.chart;
       if (state.mode === "design" || !def || !def.categoryPath || !def.series.length) {
         return box(
@@ -1712,20 +2400,60 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       }
       return box(chartSvg(state, node.id));
     }
+    case "gauge": {
+      const box = (inner: string, unset = false) =>
+        `<div${attrs(a, node.kind, `rs-gauge${unset ? " rs-gauge--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</div>`;
+      const def = node.gauge;
+      if (state.mode === "design" || !def || !def.valuePath) {
+        return box(
+          `<span class="rs-gauge-tag">{{ ${escapeHtml(def?.kind ?? "?")} · ${escapeHtml(def?.valuePath || "?")} }}</span>`,
+          true
+        );
+      }
+      return box(visualSvg(gaugeSvgRenderer, "gauge", state, node.id));
+    }
+    case "sparkline": {
+      const box = (inner: string, unset = false) =>
+        `<div${attrs(a, node.kind, `rs-sparkline${unset ? " rs-sparkline--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</div>`;
+      const def = node.sparkline;
+      if (state.mode === "design" || !def || !def.categoryPath || !def.valuePath) {
+        return box(
+          `<span class="rs-sparkline-tag">{{ ${escapeHtml(def?.kind ?? "?")} · ${escapeHtml(def?.categoryPath || "?")} }}</span>`,
+          true
+        );
+      }
+      return box(visualSvg(sparklineSvgRenderer, "sparkline", state, node.id));
+    }
+    case "map": {
+      const box = (inner: string, unset = false) =>
+        `<div${attrs(a, node.kind, `rs-map${unset ? " rs-map--unset" : ""}${hints}`)}${inlineStyle(node, state)}>${inner}</div>`;
+      const def = node.map;
+      if (state.mode === "design" || !def || !def.regionsPath || !def.geometryPath) {
+        return box(
+          `<span class="rs-map-tag">{{ ${escapeHtml(def?.regionsPath || "?")} }}</span>`,
+          true
+        );
+      }
+      return box(visualSvg(mapSvgRenderer, "map", state, node.id));
+    }
     case "field": {
       const path = bindingOf(node);
       const total = state.totals.displayByNode.get(node.id);
       if (total) {
         // Total display node (one data source per node — no binding here).
         if (state.mode === "design") {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node)}>{{ total: ${escapeHtml(total.id)} }}</span>`;
+          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node, state)}>{{ total: ${escapeHtml(total.id)} }}</span>`;
         }
         const resolved = totalValueAt(state, total, state.scopes, undefined);
         if (!resolved.ok) {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--missing${hints}`)}${inlineStyle(node)}>—</span>`;
+          report(state, "error", "total.failed", node.id, resolved.reason);
+          return `<span${attrs(a, node.kind, `rs-field rs-field--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+            "total.failed",
+            resolved.reason
+          )}</span>`;
         }
         // A total's format rides on its total's field path (WP6).
-        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node)}>${escapeHtml(
+        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}>${escapeHtml(
           applyFormat(state.ir.fields, total.fieldPath, resolved.value)
         )}</span>`;
       }
@@ -1735,27 +2463,83 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
         // script, evaluated on the runtime engine (no TS mirror). Script
         // results render raw: no field format.
         if (state.mode === "design") {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node)}>{{ expr: ${escapeHtml(node.id)} }}</span>`;
+          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node, state)}>{{ expr: ${escapeHtml(node.id)} }}</span>`;
         }
         const resolved = evalExprBinding(state, expr.source);
         if (!resolved.ok) {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--missing${hints}`)}${inlineStyle(node)} title="${escapeHtml(
+          report(state, "error", "expr.failed", node.id, resolved.reason);
+          return `<span${attrs(a, node.kind, `rs-field rs-field--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+            "expr.failed",
             resolved.reason
-          )}">—</span>`;
+          )}</span>`;
         }
-        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node)}>${escapeHtml(valueToString(resolved.value))}</span>`;
+        if (resolved.value === null || resolved.value === undefined) {
+          report(
+            state,
+            "warning",
+            "value.missing",
+            node.id,
+            `expression of "${node.id}" evaluated to no value; the empty value renders`
+          );
+        }
+        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}>${escapeHtml(valueToString(resolved.value))}</span>`;
       }
       if (design) {
-        return `<span${attrs(a, node.kind, `rs-field${path ? "" : " rs-field--unset"}${hints}`)}${inlineStyle(node)}>{{ ${escapeHtml(path || "?")} }}</span>`;
+        if (!path) {
+          report(
+            state,
+            "error",
+            "field.unbound",
+            node.id,
+            `field "${node.id}" has no binding (no fieldPath, no expression)`
+          );
+          return `<span${attrs(a, node.kind, `rs-field rs-field--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+            "field.unbound",
+            "field has no binding"
+          )}</span>`;
+        }
+        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}>{{ ${escapeHtml(path)} }}</span>`;
       }
       if (!path) {
-        return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node)}>{{ ? }}</span>`;
+        report(
+          state,
+          "error",
+          "field.unbound",
+          node.id,
+          `field "${node.id}" has no binding (no fieldPath, no expression)`
+        );
+        return `<span${attrs(a, node.kind, `rs-field rs-field--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+          "field.unbound",
+          "field has no binding"
+        )}</span>`;
       }
       const value = resolvePath(path, state.scopes, state.root);
       if (value === undefined || value === null) {
-        return `<span${attrs(a, node.kind, `rs-field rs-field--missing${hints}`)}${inlineStyle(node)}>—</span>`;
+        if (state.required.has(path)) {
+          report(
+            state,
+            "error",
+            "value.required",
+            node.id,
+            `field "${node.id}" is bound to required path "${path}" but the data has no value there`,
+            path
+          );
+          return `<span${attrs(a, node.kind, `rs-field rs-field--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+            "value.required",
+            `required value "${path}" is absent`
+          )}</span>`;
+        }
+        report(
+          state,
+          "warning",
+          "value.missing",
+          node.id,
+          `field "${node.id}" is bound to optional path "${path}"; the empty value renders`,
+          path
+        );
+        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}></span>`;
       }
-      return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node)}>${escapeHtml(
+      return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}>${escapeHtml(
         applyFormat(state.ir.fields, path, value)
       )}</span>`;
     }
@@ -1764,28 +2548,46 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       const children = node.children ?? [];
       const tag = `repeat ${escapeHtml(rep?.collectionPath ?? "?")} as ${escapeHtml(rep?.alias ?? "?")}`;
       if (design) {
-        return `<div${attrs(a, node.kind, `rs-repeat${hints}`)}${inlineStyle(node)}><div class="rs-repeat-tag">${tag}</div>${renderChildren(state, children, node.id)}</div>`;
+        return `<div${attrs(a, node.kind, `rs-repeat${hints}`)}${inlineStyle(node, state)}><div class="rs-repeat-tag">${tag}</div>${renderChildren(state, children, node.id)}</div>`;
       }
       const collectionPath = rep?.collectionPath ?? "";
       if (!collectionPath) {
-        // Repeat without collectionPath: children render once + honest marker.
-        return `<div${attrs(a, node.kind, `rs-repeat rs-repeat--unset${hints}`)}${inlineStyle(node)}><div class="rs-repeat-tag">${tag} — no collection</div>${renderChildren(state, children, node.id)}</div>`;
+        report(
+          state,
+          "error",
+          "repeat.collection",
+          node.id,
+          `repeat "${node.id}" has no collectionPath`
+        );
+        return `<div${attrs(a, node.kind, `rs-repeat rs-repeat--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+          "repeat.collection",
+          "repeat has no collectionPath"
+        )}</div>`;
       }
       const collection = resolvePath(collectionPath, state.scopes, state.root);
       if (!Array.isArray(collection)) {
-        return `<div${attrs(a, node.kind, `rs-repeat rs-repeat--unset${hints}`)}${inlineStyle(node)}><div class="rs-repeat-tag">${tag} — no data</div>${renderChildren(state, children, node.id)}</div>`;
+        report(
+          state,
+          "error",
+          "repeat.source",
+          node.id,
+          `repeat "${node.id}" collection "${collectionPath}" is missing or not an array in the data`
+        );
+        return `<div${attrs(a, node.kind, `rs-repeat rs-repeat--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+          "repeat.source",
+          `collection "${collectionPath}" is missing or not an array`
+        )}</div>`;
       }
       const alias = rep?.alias || "item";
       return collection
         .map((row, index) => ({ row, index }))
         // Row filter (D014 / WP11, docs/FORMAT.md §Filters): the data view
         // walks the selected rows only — the lowered record selection
-        // evaluates on the same engine per row (fail-safe: an un-evaluable
-        // script drops its row, like the runtime).
+        // evaluates on the same engine per row (a failed script is an error).
         .filter(({ row }) => repeatFilterKeepsRow(state, rep, alias, row))
         .map(
           ({ row, index }) =>
-            `<div${attrs(a, node.kind, `rs-repeat-row${hints}`)}${inlineStyle(node)} data-rs-row="${index}">${renderChildren(
+            `<div${attrs(a, node.kind, `rs-repeat-row${hints}`)}${inlineStyle(node, state)} data-rs-row="${index}">${renderChildren(
               { ...state, scopes: [...state.scopes, { alias, row }] },
               children,
               node.id
@@ -1801,19 +2603,38 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
         const label = condition
           ? `${conditionLabel(condition)} — placeholder: children shown`
           : "if — unbound condition — placeholder: children shown";
-        return `<div${attrs(a, node.kind, `rs-conditional${known ? "" : " rs-conditional--unknown"}${hints}`)}${inlineStyle(node)}><div class="rs-conditional-tag">${escapeHtml(label)}</div>${renderChildren(state, children, node.id)}</div>`;
+        return `<div${attrs(a, node.kind, `rs-conditional${known ? "" : " rs-conditional--unknown"}${hints}`)}${inlineStyle(node, state)}><div class="rs-conditional-tag">${escapeHtml(label)}</div>${renderChildren(state, children, node.id)}</div>`;
       }
       if (!condition) {
-        // Unbound conditional: children render once (FORMAT honesty rule).
-        return `<div${attrs(a, node.kind, `rs-conditional rs-conditional--unset${hints}`)}${inlineStyle(node)}><div class="rs-conditional-tag">if — unbound</div>${renderChildren(state, children, node.id)}</div>`;
+        report(
+          state,
+          "error",
+          "condition.unbound",
+          node.id,
+          `condition "${node.id}" is unbound (no conditions entry)`
+        );
+        return `<div${attrs(a, node.kind, `rs-conditional rs-conditional--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+          "condition.unbound",
+          "conditional has no condition"
+        )}</div>`;
       }
       if (!["truthy", "falsy", "equals", "notEquals"].includes(condition.operator)) {
-        return `<div${attrs(a, node.kind, `rs-conditional rs-conditional--unknown${hints}`)}${inlineStyle(node)}><div class="rs-conditional-tag">if ${escapeHtml(condition.operator)} — unknown operator</div>${renderChildren(state, children, node.id)}</div>`;
+        report(
+          state,
+          "error",
+          "condition.operator",
+          node.id,
+          `condition "${node.id}" uses operator "${condition.operator}", which this consumer cannot execute`
+        );
+        return `<div${attrs(a, node.kind, `rs-conditional rs-conditional--error${hints}`)}${inlineStyle(node, state)}>${errorMarker(
+          "condition.operator",
+          `unknown operator "${condition.operator}"`
+        )}</div>`;
       }
       if (!evaluateCondition(condition, state.scopes, state.root)) {
         return "";
       }
-      return `<div${attrs(a, node.kind, `rs-conditional${hints}`)}${inlineStyle(node)}>${renderChildren(state, children, node.id)}</div>`;
+      return `<div${attrs(a, node.kind, `rs-conditional${hints}`)}${inlineStyle(node, state)}>${renderChildren(state, children, node.id)}</div>`;
     }
   }
 }
@@ -1866,8 +2687,16 @@ export function renderIrToHtml(ir: ProjectIR, options: RenderOptions = {}): stri
     root: options.sample,
     assets: options.assets ?? {},
     totals: buildTotalsState(ir, options.sample),
+    diagnostics: [],
+    required: requiredFieldPaths(ir),
   };
-  return renderChildren(state, rootChildren(ir), ROOT_NODE_ID);
+  const html = renderChildren(state, rootChildren(ir), ROOT_NODE_ID);
+  if (options.onDiagnostic) {
+    for (const diagnostic of state.diagnostics) {
+      options.onDiagnostic(diagnostic);
+    }
+  }
+  return html;
 }
 
 // ── positioned layout (docs/FORMAT.md §Positioned layout, WP3) ────────────────
@@ -2036,7 +2865,7 @@ export function paginatePositioned(ir: ProjectIR, state: RenderState): Positione
         const bodyBottom = bodyTop + bodyH;
         // WP8 (docs/FORMAT.md §Groups): a nested repeat's groups cannot
         // execute (groups break at body level only) — rows render flat + the
-        // honest warning, the bands never print (mirrors the Rust paginator).
+        // warning, the bands never print (mirrors the Rust paginator).
         if ((rep?.groups?.length ?? 0) > 0) {
           console.warn(
             `rpt-studio: nested repeat "${id}" carries groups; groups break at body level only — rendering rows flat (the group bands do not print)`
@@ -2076,7 +2905,7 @@ export function paginatePositioned(ir: ProjectIR, state: RenderState): Positione
             continue;
           }
         }
-        // Unbound/unknown-operator conditionals render children once (honesty).
+        // Unbound/unknown-operator conditionals render children once (documented fallback).
         const frame = frameOf(node);
         body.push({ page, depth, x: ox + frame.x, y: oy + frame.y, node, scopes });
         for (const child of childrenOf(node).slice().reverse()) {
@@ -2133,7 +2962,7 @@ export function paginatePositioned(ir: ProjectIR, state: RenderState): Positione
     }
     if (node.kind === "conditional") {
       // Body-level conditional: evaluate the declarative guard (unbound and
-      // unknown operators render their children once, the honesty rule).
+      // unknown operators render their children once, the documented fallback).
       const condition = node.condition;
       if (
         condition &&
@@ -2212,7 +3041,7 @@ export function paginatePositioned(ir: ProjectIR, state: RenderState): Positione
         }
         continue;
       }
-      // No collection: children once at the repeat box (honesty rule).
+      // No collection: children once at the repeat box (documented fallback).
     }
     const fx = frame.x;
     const fy = frame.y;
@@ -2442,6 +3271,15 @@ function mmNum(v: number): string {
   return String(v);
 }
 
+// Join CSS declaration blocks with exactly one `;` between them (the styleHints
+// block does not end with one; the frame block does).
+function joinCss(parts: string[]): string {
+  return parts
+    .filter((part) => part.length > 0)
+    .map((part) => (part.endsWith(";") ? part : `${part};`))
+    .join("");
+}
+
 function boxStyle(ir: ProjectIR, placement: PositionedPlacement, frame: IrFrame): string {
   const m = ir.pageSetup.margins;
   // docs/FORMAT.md §Positioned layout: a child frame is relative to the parent
@@ -2455,10 +3293,16 @@ function boxStyle(ir: ProjectIR, placement: PositionedPlacement, frame: IrFrame)
   )}mm;height:${mmNum(frame.height)}mm;`;
 }
 
-function wrapperAttrs(placement: PositionedPlacement, kind: string, extraClass: string, style: string): string {
+function wrapperAttrs(
+  placement: PositionedPlacement,
+  kind: string,
+  extraClass: string,
+  style: string,
+  extra = ""
+): string {
   return ` class="${extraClass}" data-rs-id="${escapeHtml(placement.node.id)}" data-rs-kind="${escapeHtml(
     kind
-  )}" data-rs-parent="" data-rs-index="0" style="${escapeStyle(style)}"`;
+  )}" data-rs-parent="" data-rs-index="0"${extra} style="${escapeStyle(style)}"`;
 }
 
 // Renders one placement; containers stay OPEN (children nest inside by depth),
@@ -2478,9 +3322,19 @@ function renderPositionedItem(
   // concatenation the Rust runtime applies to its positioned boxes. v2 §8:
   // `truncate` declares the clip at frame.height.
   const box = boxStyle(state.ir, placement, frame);
-  const hints = nodeStyleToCss(node.styleHints);
+  const hintsStyle = effectiveStyleHints(node, state, placement.scopes);
+  const hints = nodeStyleToCss(hintsStyle);
   const clip = overflowOf(node) === "truncate" ? "overflow:hidden;" : "";
-  const style = `${box}${hints}${clip}`;
+  // PR3 (docs/FORMAT.md §Layout behavior tokens): rotation overrides the box
+  // width/height for 90/270; a growable leaf sizes from its content (the
+  // design view has placeholder values — the runtime measures the real ones).
+  const rotation = rotationCss(hintsStyle?.textRotation, frame.width, frame.height);
+  const growable =
+    hintsStyle?.canGrow === true &&
+    (node.kind === "text" || node.kind === "field" || node.kind === "image");
+  const grow = growable ? "height:auto;" : "";
+  const style = joinCss([box, hints, clip, rotation, grow]);
+  const growAttr = growable ? ' data-rs-can-grow="true"' : "";
   const kind = node.kind;
   switch (kind) {
     case "section":
@@ -2505,23 +3359,28 @@ function renderPositionedItem(
       return true;
     }
     case "text": {
-      // Rich runs (D014 / WP9, docs/FORMAT.md §Runs): spans carry the run
-      // declarations; the plain `text` stays the other content shape.
+      // Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): spans carry the
+      // run declarations, inline dynamic runs resolve with the placement's
+      // row scopes; the plain `text` stays the other content shape.
       const body = node.runs
-        ? runsToHtml(node.runs)
+        ? runsToHtml(state, node.id, node.runs, placement.scopes)
         : escapeHtml(typeof node.text === "string" ? node.text : "");
-      out.push(`<p${wrapperAttrs(placement, kind, "rs-abs rs-text", style)}>${body}</p>`);
+      out.push(`<p${wrapperAttrs(placement, kind, "rs-abs rs-text", style, growAttr)}>${body}</p>`);
       return false;
     }
     case "image": {
       // v2 §5.6: hybrid source (data URI or asset-map path); a placement
-      // without data renders the honest empty box + comment.
+      // without data keeps its empty box + comment (the catalog closure).
       const src = imageSrc(state, node);
       const imgStyle = `${style}${imageFitCss(node)};`;
-      out.push(
-        `<img${wrapperAttrs(placement, kind, "rs-abs rs-image", imgStyle)}${src ? ` src="${escapeHtml(src)}"` : ""}>`
-      );
-      if (!src) {
+      if (src) {
+        out.push(
+          `<img${wrapperAttrs(placement, kind, "rs-abs rs-image", imgStyle, growAttr)} src="${escapeHtml(src)}">`
+        );
+      } else {
+        out.push(
+          `<span${wrapperAttrs(placement, kind, "rs-abs rs-image rs-image--empty", imgStyle, growAttr)}></span>`
+        );
         out.push(
           `<!-- rpt-studio: image "${escapeHtml(node.id)}" carries no asset data; the box renders empty -->`
         );
@@ -2545,20 +3404,20 @@ function renderPositionedItem(
       if (total) {
         if (design) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style)}>{{ total: ${escapeHtml(total.id)} }}</span>`
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style, growAttr)}>{{ total: ${escapeHtml(total.id)} }}</span>`
           );
           return false;
         }
         const resolved = totalValueAt(state, total, placement.scopes, placement.page);
         if (!resolved.ok) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style)}>—</span>`
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style, growAttr)}>—</span>`
           );
           return false;
         }
         // A total's format rides on its total's field path (WP6).
         out.push(
-          `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style)}>${escapeHtml(
+          `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style, growAttr)}>${escapeHtml(
             applyFormat(state.ir.fields, total.fieldPath, resolved.value)
           )}</span>`
         );
@@ -2570,27 +3429,27 @@ function renderPositionedItem(
         // Script results render raw: no field format.
         if (design) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style)}>{{ expr: ${escapeHtml(node.id)} }}</span>`
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style, growAttr)}>{{ expr: ${escapeHtml(node.id)} }}</span>`
           );
           return false;
         }
         const resolved = evalExprBinding(state, expr.source);
         if (!resolved.ok) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style)} title="${escapeHtml(
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style, growAttr)} title="${escapeHtml(
               resolved.reason
             )}">—</span>`
           );
           return false;
         }
         out.push(
-          `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style)}>${escapeHtml(valueToString(resolved.value))}</span>`
+          `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style, growAttr)}>${escapeHtml(valueToString(resolved.value))}</span>`
         );
         return false;
       }
       if (design || !path) {
         out.push(
-          `<span${wrapperAttrs(placement, kind, `rs-abs rs-field${path ? "" : " rs-field--unset"}`, style)}>{{ ${escapeHtml(
+          `<span${wrapperAttrs(placement, kind, `rs-abs rs-field${path ? "" : " rs-field--unset"}`, style, growAttr)}>{{ ${escapeHtml(
             path || "?"
           )} }}</span>`
         );
@@ -2604,7 +3463,7 @@ function renderPositionedItem(
         return false;
       }
       out.push(
-        `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style)}>${escapeHtml(
+        `<span${wrapperAttrs(placement, kind, "rs-abs rs-field", style, growAttr)}>${escapeHtml(
           applyFormat(state.ir.fields, path, value)
         )}</span>`
       );
@@ -2724,6 +3583,69 @@ function renderPositionedItem(
       out.push(box(chartSvg(state, node.id)));
       return false;
     }
+    case "gauge": {
+      const box = (inner: string, unset = false) =>
+        `<div${wrapperAttrs(
+          placement,
+          kind,
+          `rs-abs rs-gauge${unset ? " rs-gauge--unset" : ""}`,
+          style
+        )}>${inner}</div>`;
+      const def = node.gauge;
+      if (state.mode === "design" || !def || !def.valuePath) {
+        out.push(
+          box(
+            `<span class="rs-gauge-tag">{{ ${escapeHtml(def?.kind ?? "?")} · ${escapeHtml(def?.valuePath || "?")} }}</span>`,
+            true
+          )
+        );
+        return false;
+      }
+      out.push(box(visualSvg(gaugeSvgRenderer, "gauge", state, node.id)));
+      return false;
+    }
+    case "sparkline": {
+      const box = (inner: string, unset = false) =>
+        `<div${wrapperAttrs(
+          placement,
+          kind,
+          `rs-abs rs-sparkline${unset ? " rs-sparkline--unset" : ""}`,
+          style
+        )}>${inner}</div>`;
+      const def = node.sparkline;
+      if (state.mode === "design" || !def || !def.categoryPath || !def.valuePath) {
+        out.push(
+          box(
+            `<span class="rs-sparkline-tag">{{ ${escapeHtml(def?.kind ?? "?")} · ${escapeHtml(def?.categoryPath || "?")} }}</span>`,
+            true
+          )
+        );
+        return false;
+      }
+      out.push(box(visualSvg(sparklineSvgRenderer, "sparkline", state, node.id)));
+      return false;
+    }
+    case "map": {
+      const box = (inner: string, unset = false) =>
+        `<div${wrapperAttrs(
+          placement,
+          kind,
+          `rs-abs rs-map${unset ? " rs-map--unset" : ""}`,
+          style
+        )}>${inner}</div>`;
+      const def = node.map;
+      if (state.mode === "design" || !def || !def.regionsPath || !def.geometryPath) {
+        out.push(
+          box(
+            `<span class="rs-map-tag">{{ ${escapeHtml(def?.regionsPath || "?")} }}</span>`,
+            true
+          )
+        );
+        return false;
+      }
+      out.push(box(visualSvg(mapSvgRenderer, "map", state, node.id)));
+      return false;
+    }
   }
 }
 
@@ -2737,6 +3659,8 @@ export function renderPositionedToHtml(ir: ProjectIR, options: RenderOptions = {
     root: options.sample,
     assets: options.assets ?? {},
     totals: buildTotalsState(ir, options.sample),
+    diagnostics: [],
+    required: requiredFieldPaths(ir),
   };
   const pages = paginatePositioned(ir, state);
   const { w: pageW, h: pageH } = pageMm(ir);
@@ -2749,7 +3673,7 @@ export function renderPositionedToHtml(ir: ProjectIR, options: RenderOptions = {
     );
     const items = [...pages.header, ...pages.footer, ...pages.body].filter((p) => p.page === page);
     const open: number[] = [];
-    for (const placement of items) {
+  for (const placement of items) {
       while (open.length && open[open.length - 1] >= placement.depth) {
         open.pop();
         out.push("</div>");
@@ -2763,6 +3687,11 @@ export function renderPositionedToHtml(ir: ProjectIR, options: RenderOptions = {
       out.push("</div>");
     }
     out.push("</section>");
+  }
+  if (options.onDiagnostic) {
+    for (const diagnostic of state.diagnostics) {
+      options.onDiagnostic(diagnostic);
+    }
   }
   return out.join("\n");
 }

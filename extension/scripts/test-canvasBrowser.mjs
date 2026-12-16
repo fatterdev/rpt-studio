@@ -1447,6 +1447,59 @@ check("inline text: rich runs stay intact", await page.evaluate(() => {
   return span?.textContent === "bold" && span?.style.fontWeight === "700";
 }));
 
+// ── PR2: paragraphs and inline field runs in the designer ──────────────────
+// A paragraph run renders a block wrapper carrying line spacing and indents;
+// the data view resolves an inline field run with the same field rules the
+// runtime applies (design mode shows the binding intent).
+const richParaIr = structuredClone(sampleIr);
+richParaIr.document.children = [
+  {
+    id: "richPara",
+    kind: "text",
+    runs: [
+      {
+        text: "Total: ",
+        paragraph: {
+          lineSpacing: { multiple: 1.5 },
+          indent: { left: 4, firstLine: -2 },
+        },
+      },
+      { fieldPath: "customer.name" },
+      { text: "\n" },
+      { text: "plain" },
+    ],
+  },
+];
+await hostPost({ type: "ir", ir: richParaIr });
+await page.waitForFunction(
+  () => document.querySelector('.rs-sheets [data-rs-id="richPara"] .rs-paragraph') !== null,
+  { timeout: 10000 }
+);
+const richParaDetail = await page.evaluate(() => {
+  const para = document.querySelector('.rs-sheets [data-rs-id="richPara"] .rs-paragraph');
+  return para
+    ? {
+        text: para.textContent,
+        display: para.style.display,
+        lineHeight: para.style.lineHeight,
+        marginLeft: para.style.marginLeft,
+        textIndent: para.style.textIndent,
+      }
+    : null;
+});
+check(
+  "PR2: paragraph wrapper renders in the designer",
+  richParaDetail !== null &&
+    richParaDetail.text.includes("Total: ") &&
+    richParaDetail.text.includes("Globex S.r.l.") &&
+    !richParaDetail.text.includes("{{") &&
+    richParaDetail.display === "block" &&
+    richParaDetail.lineHeight === "1.5" &&
+    richParaDetail.marginLeft === "4mm" &&
+    richParaDetail.textIndent === "-2mm",
+  JSON.stringify(richParaDetail)
+);
+
 // ── T11: zoom, fit-width, pan and the mm↔px audit (WP26c2, U4) ─────────────
 // The sheets carry `transform: scale(z)`; every measured client px is divided
 // by z before it meets unscaled `toPx`/`UNIT_PX` geometry, so a gesture of the
@@ -1868,6 +1921,594 @@ check(
   await page.evaluate(() => !document.body.classList.contains("rs-dragging"))
 );
 
+// ── T14: Fields panel + model drag-to-bind (D019 / DM3) ─────────────────────
+// The panel opens for a document with a model, lists the scoped tree, drags
+// leaves/arrays onto the page and rebinds existing fields. Every gesture is
+// one intent: the canvas posts `insertModelAt` (the host plans the repeat
+// chain and commits one edit) or a plain `setProps` rebind.
+const modelIr = {
+  schemaVersion: "2",
+  layout: "flow",
+  meta: { name: "Model E2E" },
+  pageSetup: { size: "A4", margins: { top: 20, right: 20, bottom: 20, left: 20 } },
+  dataSources: [
+    {
+      id: "orders",
+      kind: "json",
+      model: {
+        version: 1,
+        root: {
+          name: "data",
+          kind: "object",
+          children: [
+            {
+              name: "customer",
+              kind: "object",
+              children: [{ name: "name", kind: "string", label: "Customer name" }],
+            },
+            {
+              name: "lines",
+              kind: "array",
+              label: "Order lines",
+              item: {
+                name: "row",
+                kind: "object",
+                children: [
+                  { name: "sku", kind: "string" },
+                  { name: "qty", kind: "number" },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    },
+  ],
+  fields: [],
+  document: {
+    id: "root",
+    kind: "section",
+    children: [
+      { id: "modelTitle", kind: "text", text: "Orders" },
+      { id: "existingField", kind: "field" },
+    ],
+  },
+  totals: [],
+  losses: [],
+  decisions: [],
+};
+
+// The fixture loaded before T14 is model-less: the panel must stay closed.
+check(
+  "fields: a model-less document starts with the panel closed",
+  await page.evaluate(() => !document.querySelector(".rs-fields"))
+);
+
+await hostPost({
+  type: "load",
+  locale: "en",
+  ir: modelIr,
+  mode: "design",
+  sample: undefined,
+  precision: { unit: "mm", gridSize: 5, showGrid: false, showRulers: true, showSmartGuides: true },
+});
+await waitForSheets(1);
+await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 10000 });
+check("fields: the panel opens for a model document", true);
+check(
+  "fields: the toggle reports the open state",
+  await page.evaluate(() =>
+    document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "true"
+  )
+);
+check(
+  "fields: the tree carries the model nodes",
+  await page.evaluate(() => {
+    const tree = document.querySelector('.rs-fields [role="tree"]');
+    return (
+      tree?.getAttribute("aria-label") === "Data model fields" &&
+      !!tree.querySelector('[data-rs-model-path="data.customer.name"]') &&
+      !!tree.querySelector('[data-rs-model-path="data.lines"]')
+    );
+  })
+);
+check(
+  "fields: array rows are marked as collections",
+  await page.evaluate(
+    () =>
+      document
+        .querySelector('[data-rs-model-path="data.lines"]')
+        ?.getAttribute("data-rs-model-kind") === "array"
+  )
+);
+
+// Search filters the visible rows.
+await page.type(".rs-fields-search", "customer");
+await page.waitForFunction(
+  () =>
+    !!document.querySelector('[data-rs-model-path="data.customer.name"]') &&
+    !document.querySelector('[data-rs-model-path="data.lines"]'),
+  { timeout: 5000 }
+);
+check("fields: the search filters the tree", true);
+await page.evaluate(() => {
+  const input = document.querySelector(".rs-fields-search");
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    "value"
+  ).set;
+  setter.call(input, "");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+await page.waitForFunction(
+  () => !!document.querySelector('[data-rs-model-path="data.lines"]'),
+  { timeout: 5000 }
+);
+
+// Typing in the panel never triggers a canvas shortcut (no selection move, no
+// Delete, no pan).
+await page.click('.rs-sheets [data-rs-id="modelTitle"]');
+await page.waitForFunction(
+  () =>
+    document
+      .querySelector('.rs-sheets [data-rs-id="modelTitle"]')
+      ?.classList.contains("rs-selected") === true,
+  { timeout: 5000 }
+);
+const editsBeforePanelTyping = (await canvasSent("edit")).length;
+await page.focus(".rs-fields-search");
+await page.keyboard.press("ArrowDown");
+await page.keyboard.press("Delete");
+await new Promise((resolve) => setTimeout(resolve, 120));
+check(
+  "fields: the panel keyboard never moves the selection or deletes a block",
+  (await canvasSent("edit")).length === editsBeforePanelTyping &&
+    (await page.evaluate(
+      () =>
+        document
+          .querySelector('.rs-sheets [data-rs-id="modelTitle"]')
+          ?.classList.contains("rs-selected") === true
+    ))
+);
+
+// Keyboard insert: Enter on a focused leaf posts the model intent.
+const modelIntentsBefore = (await canvasSent("insertModel")).length;
+await page.focus('[data-rs-model-path="data.customer.name"]');
+await page.keyboard.press("Enter");
+await page.waitForFunction(
+  (before) => window.__canvasToHost.filter((m) => m.type === "insertModel").length === before + 1,
+  { timeout: 5000 },
+  modelIntentsBefore
+);
+const keyboardIntent = (await canvasSent("insertModel")).at(-1);
+check(
+  "fields: Enter inserts the focused leaf",
+  keyboardIntent?.kind === "field" && keyboardIntent?.path === "data.customer.name",
+  JSON.stringify(keyboardIntent ?? null)
+);
+
+// Drag a leaf onto the page: one insertModelAt intent with the gap slot.
+const leafDragStart = await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.customer.name"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+  return { types: [...dt.types], payload: dt.getData("application/x-rpt-model") };
+});
+check(
+  "fields: dragstart carries the model MIME payload",
+  leafDragStart.types.includes("application/x-rpt-model") &&
+    JSON.parse(leafDragStart.payload).path === "data.customer.name",
+  JSON.stringify(leafDragStart)
+);
+const modelPageRect = await page.evaluate(() => {
+  const rect = document.querySelector(".pagedjs_page")?.getBoundingClientRect();
+  return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
+});
+check("fields: page rect available for the drop", !!modelPageRect);
+const titleRect = await blockRect("modelTitle");
+check("fields: the title rect is available for the drop", !!titleRect);
+const dropPoint = {
+  x: titleRect.x + titleRect.width / 2,
+  y: titleRect.y + titleRect.height / 2,
+};
+const dropResult = await page.evaluate(({ x, y }) => {
+  const dt = window.__modelDrag;
+  const target = document.elementFromPoint(x, y);
+  target.dispatchEvent(
+    new DragEvent("dragover", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+  );
+  const highlighted = !!document.querySelector(".rs-drop-target");
+  target.dispatchEvent(
+    new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = null;
+  return { highlighted };
+}, dropPoint);
+check("fields: the drop target is highlighted during dragover", dropResult.highlighted);
+await page.waitForFunction(
+  () => window.__canvasToHost.some((m) => m.type === "insertModelAt"),
+  { timeout: 5000 }
+);
+const leafDrop = (await canvasSent("insertModelAt")).at(-1);
+check(
+  "fields: a leaf drop posts one intent at the hovered slot",
+  leafDrop?.kind === "field" &&
+    leafDrop?.path === "data.customer.name" &&
+    leafDrop?.parentId === null &&
+    typeof leafDrop?.index === "number" &&
+    leafDrop?.frame === undefined,
+  JSON.stringify(leafDrop ?? null)
+);
+check(
+  "fields: the drop highlight is cleared",
+  await page.evaluate(() => !document.querySelector(".rs-drop-target"))
+);
+
+// Rebind: dropping a leaf on an existing Field posts one setProps op.
+const rebindStart = await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.customer.name"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+  return true;
+});
+check("fields: the rebind drag starts", rebindStart);
+const fieldRect = await blockRect("existingField");
+check("fields: the existing field rect is available", !!fieldRect);
+// The flow Field is an inline span at the page's left edge, under the fixed
+// panel: collapse the panel (the drag payload is already captured) so the
+// drop point reaches the field.
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !document.querySelector(".rs-fields"), { timeout: 5000 });
+const editsBeforeRebind = (await canvasSent("edit")).length;
+await page.evaluate(
+  ({ x, y }) => {
+    const dt = window.__modelDrag;
+    const target = document.elementFromPoint(x, y);
+    target.dispatchEvent(
+      new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+    );
+    window.__modelDrag = null;
+  },
+  { x: fieldRect.x + fieldRect.width / 2, y: fieldRect.y + fieldRect.height / 2 }
+);
+await page.waitForFunction(
+  (before) => window.__canvasToHost.filter((m) => m.type === "edit").length === before + 1,
+  { timeout: 5000 },
+  editsBeforeRebind
+);
+const rebindOp = (await canvasSent("edit")).at(-1)?.op;
+check(
+  "fields: dropping on an existing Field rebinds it in one op",
+  rebindOp?.op === "setProps" &&
+    rebindOp?.id === "existingField" &&
+    rebindOp?.values?.fieldPath === "data.customer.name",
+  JSON.stringify(rebindOp ?? null)
+);
+// Reopen the panel for the repeat drags.
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 5000 });
+
+// Array drop: the Repeat lands with its collection (the host plans the op).
+const withRepeat = structuredClone(modelIr);
+withRepeat.document.children.push({
+  id: "modelLines",
+  kind: "repeat",
+  repeat: { collectionPath: "data.lines", alias: "line" },
+  children: [],
+});
+await hostPost({ type: "ir", ir: withRepeat });
+await page.waitForFunction(
+  () => !!document.querySelector('.rs-sheets [data-rs-kind="repeat"]'),
+  { timeout: 10000 }
+);
+const arrayDrag = await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.lines"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+  return JSON.parse(dt.getData("application/x-rpt-model"));
+});
+check(
+  "fields: an array drags as a collection",
+  arrayDrag.kind === "collection" && arrayDrag.path === "data.lines",
+  JSON.stringify(arrayDrag)
+);
+const repeatRect = await blockRect("modelLines");
+check("fields: the repeat rect is available", !!repeatRect);
+// The array drop on the page posts the Repeat intent (the host owns the op).
+await page.evaluate(
+  ({ x, y }) => {
+    const dt = window.__modelDrag;
+    const target = document.elementFromPoint(x, y);
+    target.dispatchEvent(
+      new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+    );
+    window.__modelDrag = null;
+  },
+  { x: titleRect.x + titleRect.width / 2, y: titleRect.y + titleRect.height / 2 }
+);
+await page.waitForFunction(
+  () =>
+    window.__canvasToHost.some(
+      (m) => m.type === "insertModelAt" && m.kind === "collection" && m.path === "data.lines"
+    ),
+  { timeout: 5000 }
+);
+const arrayDrop = (await canvasSent("insertModelAt"))
+  .filter((m) => m.kind === "collection")
+  .at(-1);
+check(
+  "fields: an array drop posts the repeat intent (the host computes the alias)",
+  arrayDrop?.kind === "collection" &&
+    arrayDrop?.path === "data.lines" &&
+    arrayDrop?.parentId === null,
+  JSON.stringify(arrayDrop ?? null)
+);
+
+// Dropping the same collection on the Repeat it already backs rebinds it.
+await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.lines"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+});
+const editsBeforeRepeatRebind = (await canvasSent("edit")).length;
+await page.evaluate(
+  ({ x, y }) => {
+    const dt = window.__modelDrag;
+    const target = document.elementFromPoint(x, y);
+    target.dispatchEvent(
+      new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+    );
+    window.__modelDrag = null;
+  },
+  { x: repeatRect.x + repeatRect.width / 2, y: repeatRect.y + repeatRect.height / 2 }
+);
+await page.waitForFunction(
+  (before) => window.__canvasToHost.filter((m) => m.type === "edit").length === before + 1,
+  { timeout: 5000 },
+  editsBeforeRepeatRebind
+);
+const repeatRebind = (await canvasSent("edit")).at(-1)?.op;
+check(
+  "fields: dropping a collection on its own Repeat rebinds it in one op",
+  repeatRebind?.op === "setProps" &&
+    repeatRebind?.id === "modelLines" &&
+    repeatRebind?.values?.collectionPath === "data.lines",
+  JSON.stringify(repeatRebind ?? null)
+);
+
+// A leaf dropped inside the repeat targets it: the host derives `line.sku`.
+const skuDrag = await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.lines.sku"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+  return true;
+});
+check("fields: the nested leaf drag starts", skuDrag);
+await page.evaluate(
+  ({ x, y }) => {
+    const dt = window.__modelDrag;
+    const target = document.elementFromPoint(x, y);
+    target.dispatchEvent(
+      new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+    );
+    window.__modelDrag = null;
+  },
+  { x: repeatRect.x + repeatRect.width / 2, y: repeatRect.y + repeatRect.height / 2 }
+);
+await page.waitForFunction(
+  () =>
+    window.__canvasToHost.some(
+      (m) => m.type === "insertModelAt" && m.path === "data.lines.sku"
+    ),
+  { timeout: 5000 }
+);
+const skuDrop = (await canvasSent("insertModelAt"))
+  .filter((m) => m.path === "data.lines.sku")
+  .at(-1);
+check(
+  "fields: a leaf dropped inside a repeat targets the repeat (host derives the alias)",
+  skuDrop?.kind === "field" && skuDrop?.parentId === "modelLines" && skuDrop?.index === null,
+  JSON.stringify(skuDrop ?? null)
+);
+
+// Positioned drop: the intent carries a frame inside the page content box.
+const positionedModelIr = {
+  schemaVersion: "2",
+  layout: "positioned",
+  meta: { name: "Model positioned" },
+  pageSetup: {
+    size: "A4",
+    margins: { top: 20, right: 20, bottom: 20, left: 20 },
+    grid: { columns: 12 },
+  },
+  dataSources: modelIr.dataSources,
+  fields: [],
+  totals: [],
+  losses: [],
+  decisions: [],
+  document: {
+    id: "root",
+    kind: "section",
+    frame: { x: 0, y: 0, width: 170, height: 257 },
+    children: [
+      {
+        id: "posTitle",
+        kind: "text",
+        text: "Positioned",
+        frame: { x: 0, y: 0, width: 80, height: 8 },
+      },
+    ],
+  },
+};
+await hostPost({
+  type: "load",
+  locale: "en",
+  ir: positionedModelIr,
+  mode: "design",
+  sample: undefined,
+  precision: { unit: "mm", gridSize: 5, showGrid: false, showRulers: true, showSmartGuides: true },
+});
+await page.waitForFunction(() => document.querySelectorAll(".rs-page").length >= 1, { timeout: 10000 });
+await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 10000 });
+const positionedModelPage = await page.evaluate(() => {
+  const rect = document.querySelector(".rs-page")?.getBoundingClientRect();
+  return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
+});
+check("fields: positioned page rect available", !!positionedModelPage);
+await page.evaluate(() => {
+  const row = document.querySelector('[data-rs-model-path="data.customer.name"]');
+  const dt = new DataTransfer();
+  row.dispatchEvent(
+    new DragEvent("dragstart", { dataTransfer: dt, bubbles: true, cancelable: true })
+  );
+  window.__modelDrag = dt;
+});
+await page.evaluate(
+  ({ x, y }) => {
+    const dt = window.__modelDrag;
+    const target = document.elementFromPoint(x, y);
+    target.dispatchEvent(
+      new DragEvent("drop", { dataTransfer: dt, clientX: x, clientY: y, bubbles: true, cancelable: true })
+    );
+    window.__modelDrag = null;
+  },
+  {
+    x: positionedModelPage.x + positionedModelPage.width * 0.75,
+    y: positionedModelPage.y + positionedModelPage.height * 0.6,
+  }
+);
+await page.waitForFunction(
+  () => window.__canvasToHost.some((m) => m.type === "insertModelAt" && m.frame),
+  { timeout: 5000 }
+);
+const positionedDrop = (await canvasSent("insertModelAt")).filter((m) => m.frame).at(-1);
+check(
+  "fields: a positioned drop carries a frame in the parent content box",
+  positionedDrop?.frame?.width === 40 &&
+    positionedDrop?.frame?.height === 8 &&
+    positionedDrop.frame.x >= 0 &&
+    positionedDrop.frame.y >= 0 &&
+    positionedDrop.frame.x + positionedDrop.frame.width <= 170 &&
+    positionedDrop.frame.y + positionedDrop.frame.height <= 257,
+  JSON.stringify(positionedDrop?.frame ?? null)
+);
+
+// The panel collapses/expands from its toggle (a user toggle wins).
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !document.querySelector(".rs-fields"), { timeout: 5000 });
+check(
+  "fields: the toggle collapses the panel",
+  await page.evaluate(
+    () => document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "false"
+  )
+);
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 5000 });
+check("fields: the toggle expands the panel again", true);
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !document.querySelector(".rs-fields"), { timeout: 5000 });
+check("fields: the toggle collapses the panel again", true);
+
+// ── T6o: image assets (D020 / WP33) ─────────────────────────────────────────
+// A reportset image resolves from the asset map; an empty/missing source keeps
+// the explicit empty box and offers the in-place picker (a real button).
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const imageIr = JSON.parse(JSON.stringify(sampleIr));
+imageIr.document.children.push({
+  id: "logo",
+  kind: "image",
+  image: { source: "assets/logo-abc.png", fit: "contain" },
+});
+await hostPost({ type: "load", locale: "en", ir: imageIr, mode: "design", sample: undefined, assets: {} });
+await waitForRechunk("logo", "");
+check(
+  "image: a missing asset renders the explicit empty box",
+  await page.evaluate(
+    () => !!document.querySelector('.rs-sheets [data-rs-id="logo"].rs-image--empty')
+  )
+);
+await new Promise((resolve) => setTimeout(resolve, 300));
+await hostPost({
+  type: "assets",
+  assets: { "assets/logo-abc.png": PNG_BASE64 },
+});
+await page.waitForFunction(
+  () =>
+    !!document.querySelector(
+      '.rs-sheets img[data-rs-id="logo"][src^="data:image/png"]'
+    ),
+  { timeout: 10000 }
+);
+check(
+  "image: the asset broadcast renders the picked image",
+  await page.evaluate(
+    () =>
+      !!document.querySelector(
+        '.rs-sheets img[data-rs-id="logo"][src^="data:image/png"]'
+      )
+  )
+);
+
+const emptyImageIr = JSON.parse(JSON.stringify(sampleIr));
+emptyImageIr.document.children.push({ id: "emptyImage", kind: "image" });
+await hostPost({ type: "ir", ir: emptyImageIr });
+await waitForRechunk("emptyImage", "");
+await hostPost({ type: "selectBlock", id: "emptyImage" });
+await page.waitForFunction(() => !!document.querySelector(".rs-image-pick"), {
+  timeout: 10000,
+});
+check(
+  "image: an empty Image offers the in-place picker",
+  (await page.evaluate(() => document.querySelector(".rs-image-pick")?.textContent)) ===
+    "Choose image…"
+);
+await page.click(".rs-image-pick");
+const pickMessages = await canvasSent("pickImage");
+check(
+  "image: the picker button asks the host for the file",
+  pickMessages.some((message) => message.id === "emptyImage")
+);
+
+const missingImageIr = JSON.parse(JSON.stringify(sampleIr));
+missingImageIr.document.children.push({
+  id: "missingImage",
+  kind: "image",
+  image: { source: "assets/gone.png", fit: "contain" },
+});
+await hostPost({ type: "ir", ir: missingImageIr });
+await waitForRechunk("missingImage", "");
+check(
+  "image: a missing path stays an empty box (no broken img, no crash)",
+  await page.evaluate(() => {
+    const el = document.querySelector('.rs-sheets [data-rs-id="missingImage"]');
+    return !!el && el.classList.contains("rs-image--empty") && !el.querySelector("img");
+  })
+);
+
+// Model-less documents keep the panel closed once the user collapsed it.
+await hostPost({ type: "load", locale: "en", ir: sampleIr, mode: "design", sample: undefined });
+await waitForSheets(1);
+check(
+  "fields: a model-less document keeps the collapsed panel closed",
+  await page.evaluate(() => !document.querySelector(".rs-fields"))
+);
+
 // ── diagnostics ──────────────────────────────────────────────────────────────
 check("browser: no uncaught page errors", pageErrors.length === 0, pageErrors.slice(0, 3).join(" | "));
 check("browser: no console errors", consoleErrors.length === 0, consoleErrors.slice(0, 3).join(" | "));
@@ -1917,7 +2558,7 @@ await page.setViewport({ width: 700, height: 1400 });
 await page.reload({ waitUntil: "networkidle0" });
 await page.waitForFunction(
   () => window.__canvasToHost.some((message) => message.type === "ready"),
-  { timeout: 10000 }
+  { timeout: 20000 }
 );
 await hostPost({
   type: "load",

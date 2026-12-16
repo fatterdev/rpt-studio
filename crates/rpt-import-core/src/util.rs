@@ -13,7 +13,7 @@ pub(crate) fn non_empty(s: &str) -> Option<&str> {
 }
 
 // Bytes → str: UTF-8 (with or without BOM) or UTF-16 (BOM-required). Anything
-// else fails honestly instead of guessing. Shared by the XML-based importers.
+// else fails with a typed error instead of guessing. Shared by the XML-based importers.
 pub(crate) fn decode_text(bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return std::str::from_utf8(&bytes[3..])
@@ -31,12 +31,41 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<String, String> {
     })
 }
 
+/// The deepest XML nesting the importers accept (PR11 robustness). The XML
+/// parser (`roxmltree`) recurses once per element, so an unbounded document can
+/// exhaust the native/wasm stack before any typed error exists. 128 is far above
+/// any report structure (bands, sections, cells) and safely below the smallest
+/// stack the project builds for (the debug test runner overflows at ~200).
+pub(crate) const MAX_XML_NESTING: usize = 128;
+
+/// Rejects an XML source nested deeper than [`MAX_XML_NESTING`] **before** the
+/// parser recurses into it. A non-XML source (JSON, plain text) is not scanned.
+pub(crate) fn ensure_xml_nesting(text: &str) -> Result<(), crate::ImportError> {
+    if !text.trim_start().starts_with('<') {
+        return Ok(());
+    }
+    let depth = rpt_core::xml::max_nesting(text);
+    if depth > MAX_XML_NESTING {
+        return Err(crate::ImportError::new(
+            "decode.depth-exceeded",
+            "source",
+            format!(
+                "the XML source nests {depth} elements deep; the importer accepts at most \
+                 {MAX_XML_NESTING} (a deeper document would exhaust the parser stack)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn utf16_to_string(bytes: &[u8], big_endian: bool) -> Result<String, String> {
     if !bytes.len().is_multiple_of(2) {
         return Err("truncated UTF-16 content".to_string());
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if big_endian {
                 u16::from_be_bytes([pair[0], pair[1]])
@@ -52,12 +81,35 @@ pub(crate) fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// The closed paper-size table shared by the importers whose page setup names
+/// a size instead of a width/height pair (BIRT `page type`, Stimulsoft
+/// `PaperSize`). Values are portrait millimetres; an unknown name is a
+/// malformed source, never a silent A4.
+pub(crate) fn paper_size_mm(name: &str) -> Option<(f64, f64)> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "letter" => (215.9, 279.4),
+        "legal" => (215.9, 355.6),
+        "ledger" | "tabloid" | "11x17" => (279.4, 431.8),
+        "executive" => (184.2, 266.7),
+        "statement" => (139.7, 215.9),
+        "a3" => (297.0, 420.0),
+        "a4" => (210.0, 297.0),
+        "a5" => (148.0, 210.0),
+        "b4" => (250.0, 353.0),
+        "b5" => (176.0, 250.0),
+        "folio" => (210.0, 330.0),
+        "quarto" => (215.0, 275.0),
+        "note" => (203.2, 254.0),
+        _ => return None,
+    })
+}
+
 pub(crate) fn mm(v: f64) -> Mm {
     Mm::from_f64(round1(v.max(0.0))).expect("non-negative mm")
 }
 
 // ---------------------------------------------------------------------------
-// Positioned frames: every node of an imported
+// Positioned frames (EXECUTIVE-PLAN §3.1 / WP3): every node of an imported
 // document carries a `frame`; origins are relative to the parent content box.
 // ---------------------------------------------------------------------------
 
@@ -137,7 +189,7 @@ pub(crate) fn content_box_mm(setup: &PageSetup) -> (f64, f64) {
     )
 }
 
-/// Page size in millimetres: the preset name is
+/// Page size in millimetres (EXECUTIVE-PLAN §3.1 / WP3): the preset name is
 /// written only when the source size matches the preset **in the given
 /// orientation** within 0.5 mm on both dimensions; otherwise the exact size in
 /// mm (3 decimals) is kept via `rpt_core::units::page_size_mm`. No snap, no
@@ -279,7 +331,7 @@ pub(crate) fn js_string_literal(s: &str) -> Option<String> {
 
 /// A source symbology name → the closed IR set (`code128 | code39 | ean13 |
 /// qr`), case-insensitively over the common spellings. Anything else —
-/// postal codes, UPC, ITF, PDF417, … — is not in the set and stays an honest
+/// postal codes, UPC, ITF, PDF417, . - is not in the set and stays an
 /// `Open` row: the set never widens silently.
 pub(crate) fn map_barcode_symbology(source: &str) -> Option<BarcodeSymbology> {
     let name = source

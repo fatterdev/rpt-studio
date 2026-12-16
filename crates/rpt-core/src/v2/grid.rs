@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 
 use crate::v2::{Node, PageSetup, ProjectIr, TableCell, TableDef};
-use crate::{units, PageSize, PresetSize};
+use crate::{PageSize, PresetSize, units};
 
 /// The page content box width in micrometres (page width − left/right
 /// margins). Negative when the margins exceed the page.
@@ -184,21 +184,20 @@ fn recompute_node(
     columns: u32,
     changed: &mut usize,
 ) {
-    if let (Some(grid_ref), Some(parent_width)) = (node.grid_ref, parent_width_um) {
-        if parent_width >= 0 {
-            let (x_um, width_um) = expected_grid_frame_um(parent_width, &grid_ref, columns);
-            if let Some(frame) = node.frame.as_mut() {
-                let current_x_um = units::mm_to_um(frame.x.as_f64());
-                let current_width_um = units::mm_to_um(frame.width.as_f64());
-                if current_x_um != x_um || current_width_um != width_um {
-                    if let (Some(x), Some(width)) =
-                        (units::mm_signed_from_um(x_um), units::mm_from_um(width_um))
-                    {
-                        frame.x = x;
-                        frame.width = width;
-                        *changed += 1;
-                    }
-                }
+    if let (Some(grid_ref), Some(parent_width)) = (node.grid_ref, parent_width_um)
+        && parent_width >= 0
+    {
+        let (x_um, width_um) = expected_grid_frame_um(parent_width, &grid_ref, columns);
+        if let Some(frame) = node.frame.as_mut() {
+            let current_x_um = units::mm_to_um(frame.x.as_f64());
+            let current_width_um = units::mm_to_um(frame.width.as_f64());
+            if (current_x_um != x_um || current_width_um != width_um)
+                && let (Some(x), Some(width)) =
+                    (units::mm_signed_from_um(x_um), units::mm_from_um(width_um))
+            {
+                frame.x = x;
+                frame.width = width;
+                *changed += 1;
             }
         }
     }

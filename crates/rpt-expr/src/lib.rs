@@ -23,12 +23,15 @@ pub type JsonValue = serde_json::Value;
 
 /// Sandbox ceiling (docs/EXPRESSIONS.md): bounded work per evaluation.
 const MAX_OPERATIONS: u64 = 10_000;
-const MAX_DEPTH: usize = 32;
+// Expression/call depth ceiling. Real-world Crystal formulas inline their
+// referenced formulas, which can nest statement blocks deeply; 64 is Rhai's own
+// default and still bounds the AST well below a stack risk (PR4).
+const MAX_DEPTH: usize = 64;
 
 /// Size ceilings (docs/EXPRESSIONS.md sandbox paragraph): native functions and
 /// value growth are NOT charged against the operation budget, so without these
 /// a script like `loop { s += s; }` would double the string past any operation
-/// limit and take the host down. A script that hits a ceiling gets an honest
+/// limit and take the host down. A script that hits a ceiling gets an engine
 /// engine error, never a process crash.
 pub(crate) const MAX_STRING_SIZE: usize = 1_000_000;
 pub(crate) const MAX_ARRAY_SIZE: usize = 100_000;
@@ -176,7 +179,7 @@ fn json_to_dynamic_ref(value: &serde_json::Value) -> Dynamic {
     }
 }
 
-pub(crate) fn dynamic_to_json(dynamic: &Dynamic) -> serde_json::Value {
+pub fn dynamic_to_json(dynamic: &Dynamic) -> serde_json::Value {
     if dynamic.is_unit() {
         return serde_json::Value::Null;
     }
@@ -200,6 +203,9 @@ pub(crate) fn dynamic_to_json(dynamic: &Dynamic) -> serde_json::Value {
     if let Some(datetime) = dynamic.clone().try_cast::<DateTime>() {
         return serde_json::Value::String(datetime.to_string());
     }
+    if let Some(time) = dynamic.clone().try_cast::<chrono::NaiveTime>() {
+        return serde_json::Value::String(time.format("%H:%M:%S").to_string());
+    }
     if let Some(list) = dynamic.clone().try_cast::<rhai::Array>() {
         return serde_json::Value::Array(list.iter().map(dynamic_to_json).collect());
     }
@@ -210,7 +216,7 @@ pub(crate) fn dynamic_to_json(dynamic: &Dynamic) -> serde_json::Value {
         }
         return serde_json::Value::Object(out);
     }
-    // Anything else (functions, odd values): its Rhai display form, honest
+    // Anything else (functions, odd values): its Rhai display form, verbatim
     // about what the script produced.
     serde_json::Value::String(dynamic.to_string())
 }
@@ -238,7 +244,7 @@ mod tests {
 
     #[test]
     fn while_and_trim_compile_gate() {
-        // First-commit gate: a Crystal-shaped formula
+        // First-commit gate (EXECUTIVE-PLAN §5 WP5): a Crystal-shaped formula
         // lowered with `while` and `trim` compiles and runs. Rhai's `trim` is
         // a mutating method, so the lowerer emits the mutator block form.
         let script = crate::compile(
@@ -290,7 +296,7 @@ mod tests {
     fn sandbox_bounds_value_growth() {
         // Value growth is not charged against the operation budget: without the
         // size ceilings, string doubling would take the host down long before
-        // the 10k operation limit. The script gets an honest engine error.
+        // the 10k operation limit. The script gets an engine error.
         let cursor = Cursor::new(&json!({}));
         let err = ExprEngine::new()
             .eval_source("let s = \"x\"; loop { s += s; }", &cursor)
@@ -316,5 +322,33 @@ mod tests {
         assert_eq!(eval("to_lower(\"ABC\")"), json!("abc"));
         assert_eq!(eval("len(\"abc\")"), json!(3));
         assert_eq!(eval("sub_string(\"abcdef\", 1, 3)"), json!("bcd"));
+    }
+
+    #[test]
+    fn format_value_uses_the_shared_formatter() {
+        assert_eq!(
+            eval("format_value(parse_decimal(\"1234.5\"), \"#,##0.00\")"),
+            json!("1,234.50")
+        );
+        assert_eq!(
+            eval("format_value(\"2026-03-07\", \"dd/MM/yyyy\")"),
+            json!("07/03/2026")
+        );
+        assert_eq!(
+            eval("format_value(\"2026-03-07\", \"dddd\")"),
+            json!("Saturday")
+        );
+        assert_eq!(eval("format_value(true, \"yesNo\")"), json!("Yes"));
+        assert_eq!(
+            eval("format_value(parse_decimal(\"-1234.5\"), \"#,##0.00;(#,##0.00)\")"),
+            json!("(1,234.50)")
+        );
+        // The patterned `CStr` alias executes the same formatter.
+        assert_eq!(
+            eval("c_str(parse_decimal(\"1234.5\"), \"#,##0.00\")"),
+            json!("1,234.50")
+        );
+        // An invalid pattern is a raw fallback, never a panic.
+        assert_eq!(eval("format_value(\"x\", \"not a pattern\")"), json!("x"));
     }
 }

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<order currency="EUR">
+  <id>1001</id>
+  <created>2026-01-31</created>
+  <paid>true</paid>
+  <customer>
+    <name>Ada</name>
+    <email>ada@example.com</email>
+  </customer>
+  <lines>
+    <line sku="A-1" discount="0.10">
+      <qty>2</qty>
+    </line>
+    <line sku="B-2">
+      <qty>1</qty>
+    </line>
+  </lines>
+</order>

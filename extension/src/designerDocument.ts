@@ -6,6 +6,7 @@
 // supplies the real reportset functions, tests supply fakes.
 import * as vscode from "vscode";
 import type { ProjectIR } from "./ir";
+import type { CoreFinding } from "./coreWasm";
 import type { LoadedReportset, ReportsetRef, SaveReportsetResult } from "./reportset";
 
 /** The reportset operations the document needs (real impl in designerEditor). */
@@ -39,6 +40,40 @@ export interface DesignerDocumentView {
     sampleData?: unknown;
   }): void;
   acceptSampleData(sampleData: unknown): void;
+  /** D020 / WP33: the asset map changed (add/remove) without an IR edit. */
+  acceptDocumentAssets?(assets: Record<string, string>): void;
+}
+
+/**
+ * The external-change policy (WP29, PR11): a clean document reloads silently;
+ * a dirty one asks, and only an explicit revert discards the in-memory edits.
+ * The provider maps the prompt answer onto this pure decision so the matrix
+ * test pins it without a VS Code host.
+ */
+export type ReconcileChoice = "revert" | "keep";
+export type ReconcileAction = "reload" | "keep" | "ask";
+
+/** The `property.unknown` paths of a load (D020 / WP40). */
+function unknownPropertiesFrom(warnings: CoreFinding[]): string[] {
+  return warnings
+    .filter((finding) => finding.code === "property.unknown")
+    .map((finding) => finding.path ?? finding.message);
+}
+
+export function reconcileAction(
+  dirty: boolean,
+  choice?: ReconcileChoice
+): ReconcileAction {
+  if (!dirty) {
+    return "reload";
+  }
+  if (choice === "revert") {
+    return "reload";
+  }
+  if (choice === "keep") {
+    return "keep";
+  }
+  return "ask";
 }
 
 export class DesignerDocument implements vscode.CustomDocument {
@@ -48,6 +83,8 @@ export class DesignerDocument implements vscode.CustomDocument {
   public sampleData?: unknown;
   public manifestText?: string;
   public migrated: boolean;
+  /** Unknown v2 properties the reader warned about (D020 / WP40). */
+  public unknownProperties: string[];
   /** Host-side dirty flag for the status bar (VS Code owns the title dot). */
   public dirty = false;
   /** The last saved/loaded IR (JSON) — dirty is derived from it, so undoing
@@ -73,6 +110,7 @@ export class DesignerDocument implements vscode.CustomDocument {
     this.sampleData = loaded.sampleData;
     this.manifestText = loaded.manifestText;
     this.migrated = loaded.migrated;
+    this.unknownProperties = unknownPropertiesFrom(loaded.warnings);
     this.savedSnapshot = JSON.stringify(this.ir);
   }
 
@@ -120,6 +158,27 @@ export class DesignerDocument implements vscode.CustomDocument {
     }
   }
 
+  /** D020 / WP33: one asset entered the reportset (copy/pick). The asset map
+   * is not part of the IR undo stack; the paired `image.source` edit is. */
+  public addAsset(path: string, base64: string): void {
+    this.assets = { ...this.assets, [path]: base64 };
+    this.dirty = true;
+    for (const view of this.views) {
+      view.acceptDocumentAssets?.(this.assets);
+    }
+  }
+
+  /** D020 / WP33: one asset left the reportset (explicit delete). */
+  public removeAsset(path: string): void {
+    const next = { ...this.assets };
+    delete next[path];
+    this.assets = next;
+    this.dirty = true;
+    for (const view of this.views) {
+      view.acceptDocumentAssets?.(this.assets);
+    }
+  }
+
   /** A form conversion/reload replaced the whole state (explicit, never a guess). */
   public applyState(
     state: {
@@ -128,6 +187,7 @@ export class DesignerDocument implements vscode.CustomDocument {
       assets: Record<string, string>;
       sampleData?: unknown;
       manifestText?: string;
+      warnings?: CoreFinding[];
     },
     dirty = false
   ): void {
@@ -138,6 +198,7 @@ export class DesignerDocument implements vscode.CustomDocument {
     // Always replace the manifest text: a conversion that omits it must never
     // leave the pre-conversion text behind for the next save.
     this.manifestText = state.manifestText;
+    this.unknownProperties = unknownPropertiesFrom(state.warnings ?? []);
     this.savedSnapshot = JSON.stringify(this.ir);
     this.dirty = dirty;
     for (const view of this.views) {
@@ -150,12 +211,13 @@ export class DesignerDocument implements vscode.CustomDocument {
     }
   }
 
-  /** Validate through the v2 core and write the canonical form. */
-  public async save(): Promise<SaveReportsetResult> {
+  /** Validate through the v2 core and write the canonical form. `force` writes
+   * the live IR even when the host-side dirty flag disagrees with the tab. */
+  public async save(force = false): Promise<SaveReportsetResult> {
     // A clean v2 document preserves its exact manifest bytes; an edited or
     // migrated one must write the live IR (never stale legacy text).
     const preserveText =
-      this.dirty || this.migrated ? undefined : this.manifestText;
+      !force && !this.dirty && !this.migrated ? this.manifestText : undefined;
     const result = await this.io.save(
       this.reportset,
       this.ir,
@@ -180,6 +242,7 @@ export class DesignerDocument implements vscode.CustomDocument {
         assets: loaded.assets,
         sampleData: loaded.sampleData,
         manifestText: loaded.manifestText,
+        warnings: loaded.warnings,
       },
       false
     );
@@ -211,6 +274,11 @@ export class DesignerDocument implements vscode.CustomDocument {
   public markRestored(): void {
     this.savedSnapshot = "";
     this.dirty = true;
+  }
+
+  /** The user accepted the unknown-property loss for this document (WP40). */
+  public acknowledgeUnknownProperties(): void {
+    this.unknownProperties = [];
   }
 
   private syncDirty(): void {

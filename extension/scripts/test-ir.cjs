@@ -135,6 +135,163 @@ try {
 }
 check("write: refuses an invalid draft", writeRejected);
 
+// --- data model (D019 / DM1) -------------------------------------------------
+// The neutral model contract: the Rust core validates it end to end, the JSON
+// Schema accepts the same shape and rejects an unknown kind, and the canonical
+// writer preserves both `dataSources[].model` and `fields[].modelPath`.
+const modelFixture = {
+  version: 1,
+  root: {
+    name: "order",
+    kind: "object",
+    label: "Order",
+    children: [
+      { name: "@id", kind: "number", sourcePath: "/id" },
+      { name: "#text", kind: "string", nullable: true },
+      { name: "customer", kind: "object", children: [{ name: "name", kind: "string" }] },
+      {
+        name: "lines",
+        kind: "array",
+        item: {
+          name: "line",
+          kind: "object",
+          children: [
+            { name: "sku", kind: "string" },
+            { name: "qty", kind: "number" },
+          ],
+        },
+      },
+    ],
+  },
+};
+
+const modeled = JSON.parse(JSON.stringify(blank));
+modeled.dataSources = [{ id: "orders", kind: "json", model: modelFixture }];
+modeled.fields = [
+  { path: "item.sku", type: "string", sourceId: "orders", modelPath: "order.lines.sku" },
+  { path: "customer", type: "string", sourceId: "orders", modelPath: "order.customer.name" },
+];
+const modeledReport = JSON.parse(wasm.validate_report(JSON.stringify(modeled)));
+check("model: a complete model validates", (modeledReport.errors ?? []).length === 0);
+check("model: no validation warnings", (modeledReport.warnings ?? []).length === 0);
+
+const modeledWritten = JSON.parse(wasm.write_report(JSON.stringify(modeled)));
+check("model: the writer keeps the model", eq(modeledWritten.dataSources[0].model, modelFixture));
+check("model: the writer keeps modelPath", modeledWritten.fields[0].modelPath === "order.lines.sku");
+check(
+  "model: no model keys are fabricated",
+  (written.dataSources ?? []).every((source) => !("model" in source)) &&
+    (written.fields ?? []).every((field) => !("modelPath" in field))
+);
+
+const badKind = JSON.parse(JSON.stringify(modeled));
+badKind.dataSources[0].model.root.children[0].kind = "table";
+const badKindReport = JSON.parse(wasm.validate_report(JSON.stringify(badKind)));
+check(
+  "model: an unknown kind is a hard read error",
+  badKindReport.errors?.[0]?.code === "read.invalid" &&
+    String(badKindReport.errors[0].message).includes("unknown model kind")
+);
+
+const badModelPath = JSON.parse(JSON.stringify(modeled));
+badModelPath.fields[0].modelPath = "order.lines.missing";
+const badModelPathReport = JSON.parse(wasm.validate_report(JSON.stringify(badModelPath)));
+check(
+  "model: an unknown modelPath segment is an error",
+  (badModelPathReport.errors ?? []).some(
+    (finding) => finding.code === "field.model-path-unknown" && finding.path === "/fields/0/modelPath"
+  )
+);
+
+const mismatched = JSON.parse(JSON.stringify(modeled));
+mismatched.fields[0].type = "number";
+const mismatchedReport = JSON.parse(wasm.validate_report(JSON.stringify(mismatched)));
+check(
+  "model: a modelPath type mismatch is an error",
+  (mismatchedReport.errors ?? []).some(
+    (finding) => finding.code === "field.model-path-type" && finding.path === "/fields/0/modelPath"
+  )
+);
+
+// A small JSON Schema subset validator: the schema is the published contract,
+// so the test reads the real document instead of a copy of its shape.
+function schemaValidate(schema, root, value, at = "$") {
+  if (schema.$ref) {
+    let target = root;
+    for (const part of schema.$ref.replace(/^#\//, "").split("/")) target = target[part];
+    return schemaValidate(target, root, value, at);
+  }
+  const errors = [];
+  if ("const" in schema && value !== schema.const) errors.push(`${at}: const`);
+  if (schema.enum && !schema.enum.includes(value)) errors.push(`${at}: enum`);
+  if (schema.type === "object") {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      return [...errors, `${at}: object`];
+    }
+    for (const key of schema.required ?? []) if (!(key in value)) errors.push(`${at}: missing ${key}`);
+    for (const [key, child] of Object.entries(value)) {
+      if (schema.properties?.[key]) {
+        errors.push(...schemaValidate(schema.properties[key], root, child, `${at}.${key}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${at}: additional ${key}`);
+      }
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(value)) return [...errors, `${at}: array`];
+    if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${at}: minItems`);
+    (schema.items ? value : []).forEach((item, index) =>
+      errors.push(...schemaValidate(schema.items, root, item, `${at}[${index}]`))
+    );
+  } else if (schema.type === "string") {
+    if (typeof value !== "string") errors.push(`${at}: string`);
+    else {
+      if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${at}: minLength`);
+      if (schema.pattern && !new RegExp(schema.pattern).test(value)) errors.push(`${at}: pattern`);
+    }
+  } else if (schema.type === "number" || schema.type === "integer") {
+    if (typeof value !== "number") errors.push(`${at}: number`);
+  } else if (schema.type === "boolean") {
+    if (typeof value !== "boolean") errors.push(`${at}: boolean`);
+  }
+  return errors;
+}
+
+const schemaDoc = JSON.parse(
+  fs.readFileSync(path.resolve(extRoot, "..", "docs", "formats", "ir-schema-v2.json"), "utf8")
+);
+check("schema: dataSource carries the model", schemaDoc.$defs?.dataSource?.properties?.model?.$ref === "#/$defs/dataModel");
+check("schema: field carries modelPath", schemaDoc.$defs?.field?.properties?.modelPath?.minLength === 1);
+check("schema: the model version is 1", schemaDoc.$defs?.dataModel?.properties?.version?.const === 1);
+check(
+  "schema: the kind set is closed",
+  eq(schemaDoc.$defs?.modelNode?.properties?.kind?.enum, [
+    "object",
+    "array",
+    "string",
+    "number",
+    "date",
+    "boolean",
+    "mixed",
+  ])
+);
+check("schema: model nodes are closed", schemaDoc.$defs?.modelNode?.additionalProperties === false);
+check(
+  "schema: accepts the complete model",
+  schemaValidate({ $ref: "#/$defs/dataModel" }, schemaDoc, modelFixture).length === 0
+);
+const schemaBadKind = JSON.parse(JSON.stringify(modelFixture));
+schemaBadKind.root.children[0].kind = "table";
+check(
+  "schema: rejects an unknown kind",
+  schemaValidate({ $ref: "#/$defs/dataModel" }, schemaDoc, schemaBadKind).length > 0
+);
+const schemaExtraKey = JSON.parse(JSON.stringify(modelFixture));
+schemaExtraKey.root.extra = true;
+check(
+  "schema: rejects an unknown model property",
+  schemaValidate({ $ref: "#/$defs/dataModel" }, schemaDoc, schemaExtraKey).length > 0
+);
+
 // --- pageSetupCss (unchanged) ----------------------------------------------
 const css = irMod.pageSetupCss(blank.pageSetup);
 check("css: @page size", css.includes("size: A4;"));

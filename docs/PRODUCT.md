@@ -10,7 +10,7 @@
 2. **IR first** — The editor speaks a neutral project IR; languages are exporters.
 3. **Ready editor** — the paginated WYSIWYG canvas (D013) is shipped assembled in the Webview; Paged.js renders the paginated print preview (not a “build a pagebuilder” kit for end users).
 4. **Multi-export** — Same project → Handlebars, Razor, Liquid, Vue, …
-5. **Honest import** — Legacy → IR with a closed loss ledger: every catalogued construct either lowers end to end or is listed with its source (D014).
+5. **Coverage or error** — Legacy → IR is complete or loud: every catalogued construct lowers and executes end to end, or is `OutOfScope` for one of the four external boundaries; an unsupported construct is a structured error, never a placeholder (D018, D014).
 6. **ERP-agnostic** — No baked-in ERP schemas; consumers bring their field models.
 7. **Templates in git** — Artefacts are text files next to application code.
 

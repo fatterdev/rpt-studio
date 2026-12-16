@@ -24,17 +24,32 @@ import {
   resolveTarget,
 } from "./canvasOps";
 import { ProjectIR, ROOT_NODE_ID } from "./ir";
+import { AssetChoice, assetChoices, imageNodeIdsForSource } from "./assets";
 import { uiLocale, uiText } from "./locale";
 import { dataSuggestions } from "./dataSuggestions";
+import {
+  hasDataModel,
+  modelSources,
+  planModelInsertion,
+  relativePathInScope,
+} from "./modelTree";
 import { tHost } from "./hostCopy";
+import { showWarning } from "./hostErrors";
 import type { DesignerDocument, DesignerDocumentView } from "./designerDocument";
 import { insertChoices } from "./insertChoices";
 import { LossPatch } from "./lossLedger";
 import { loadImportWasm } from "./importers/wasm";
+import { redactForLog } from "./redaction";
 import {
   ReportsetRef,
   reportsetPath,
 } from "./reportset";
+import {
+  DESIGNER_COMMANDS,
+  DesignerInboundMessage,
+  parseDesignerMessage,
+} from "./webviewMessages";
+import { panelHtml } from "./webviewHtml";
 
 /** The designer's view mode (design ⇄ data). */
 export type DesignerMode = "design" | "data";
@@ -61,42 +76,9 @@ export function readPrecisionConfig(): PrecisionConfig {
   };
 }
 
-// Host ⇄ canvas protocol. `save`/`history` are keyboard
+// Host ⇄ canvas protocol (REWRITE-PLAN §6). The webview→host half is a closed,
+// bounded schema (`webviewMessages.ts`, PR8): `save`/`history` are §9 keyboard
 // conveniences handled by the host (canvas owns no editing state).
-interface DesignerMessage {
-  type:
-    | "ready"
-    | "edit"
-    | "save"
-    | "history"
-    | "selectionChanged"
-    | "command"
-    | "insertHere";
-  ir?: ProjectIR;
-  precision?: PrecisionConfig;
-  mode?: "design" | "data";
-  sample?: unknown;
-  id?: string | null;
-  op?: CanvasOp;
-  componentType?: string;
-  command?: string;
-  /** Chunk failure detail (`rpt-studio.chunkError`). */
-  detail?: string;
-  dir?: "undo" | "redo";
-  /** Insertion gesture (WP25): the gap slot, or the anchor block to follow. */
-  parentId?: string | null;
-  index?: number | null;
-  anchorId?: string;
-}
-
-// Commands the canvas webview is allowed to trigger on the host (option toggles
-// plus the Enter-to-Props gesture). Chunk failures are handled explicitly in
-// onMessage, before this allowlist.
-const CANVAS_COMMANDS = new Set([
-  "rpt-studio.toggleGrid",
-  "rpt-studio.cycleUnit",
-  "rpt-studio.focusProps",
-]);
 
 // Sidebar/Props commands are routed through the same op surface as canvas edits.
 export type HostCommand =
@@ -115,8 +97,13 @@ export interface SelectionInfo {
   fieldPaths?: string[];
   /** Props autocomplete (WP27b): repeat collection paths already in use. */
   collectionPaths?: string[];
+  /** DM3: scope-aware model suggestions for the rich Props picker. */
+  modelFields?: import("./modelTree").ModelFieldSuggestion[];
+  modelCollections?: import("./modelTree").ModelFieldSuggestion[];
   /** Props unit conversion (WP30): millimetre values display in this unit. */
   editorUnit?: EditorUnit;
+  /** D020 / WP33: the reportset image assets (picker list, thumbnails). */
+  assets?: AssetChoice[];
 }
 
 const KIND_TO_TYPE: Record<string, BlockType> = {
@@ -152,6 +139,8 @@ function opLabel(op: CanvasOp): string {
       return tHost("undoWrap", { block: block(op.block) });
     case "resolveLoss":
       return tHost("undoResolveLoss");
+    case "setDataSource":
+      return tHost("undoSetDataSource");
     default:
       return tHost("undoEdit");
   }
@@ -209,8 +198,11 @@ export class DesignerPanel implements DesignerDocumentView {
     this.assets = document.assets;
     this.sampleData = document.sampleData;
     this.panel = panel;
+    // One web wasm copy ships: the standalone runtime package under
+    // runtime/dist (the same bytes the bundleRuntime command emits). The
+    // webview build no longer emits a duplicate under webview/dist.
     this.wasmUri = this.panel.webview.asWebviewUri(
-      vscode.Uri.joinPath(extensionUri, "webview", "dist", "runtime-wasm.wasm")
+      vscode.Uri.joinPath(extensionUri, "runtime", "dist", "rpt-runtime.wasm")
     );
     this.panel.webview.html = this.html(this.panel.webview);
     this.panel.onDidDispose(
@@ -236,7 +228,16 @@ export class DesignerPanel implements DesignerDocumentView {
       }
     });
     this.panel.webview.onDidReceiveMessage(
-      (msg: DesignerMessage) => void this.onMessage(msg),
+      (raw: unknown) => {
+        const parsed = parseDesignerMessage(raw);
+        if (!parsed.ok) {
+          DesignerPanel.log?.appendLine(
+            redactForLog(`rpt-studio: rejected webview message: ${parsed.reason}`)
+          );
+          return;
+        }
+        void this.onMessage(parsed.value);
+      },
       null,
       []
     );
@@ -262,7 +263,16 @@ export class DesignerPanel implements DesignerDocumentView {
   /** A document edit/undo/redo: update this view's IR and canvas. */
   public acceptDocumentIr(ir: ProjectIR): void {
     this.ir = ir;
-    this.post({ type: "ir", ir });
+    if (this.mode === "data") {
+      // The model may have changed (import/edit): the generated sample follows.
+      this.sample = undefined;
+      this.sample = this.effectiveSample();
+      this.post({ type: "ir", ir, sample: this.sample });
+    } else {
+      this.post({ type: "ir", ir });
+    }
+    // DM3: the Fields panel follows the model independently of the chunk.
+    this.post({ type: "model", model: modelSources(ir) });
     if (DesignerPanel.current === this) {
       DesignerPanel.onIrChanged?.(ir);
     }
@@ -279,7 +289,8 @@ export class DesignerPanel implements DesignerDocumentView {
     this.ir = state.ir;
     this.assets = state.assets;
     this.sampleData = state.sampleData;
-    this.sample = this.mode === "data" ? this.sampleData : undefined;
+    this.sample = undefined;
+    this.sample = this.effectiveSample();
     this.postLoad();
   }
 
@@ -287,28 +298,52 @@ export class DesignerPanel implements DesignerDocumentView {
   public acceptSampleData(sampleData: unknown): void {
     this.sampleData = sampleData;
     if (this.mode === "data") {
-      this.sample = sampleData;
+      this.sample = undefined;
+      this.sample = this.effectiveSample();
       this.post({ type: "mode", mode: this.mode, sample: this.sample });
     }
   }
 
-  private async onMessage(msg: DesignerMessage): Promise<void> {
+  /** D020 / WP33: the document's asset map changed (add/remove). */
+  public acceptDocumentAssets(assets: Record<string, string>): void {
+    this.assets = assets;
+    this.post({ type: "assets", assets });
+    // Props shows the picker list; refresh the same selection in place.
+    if (DesignerPanel.current === this && this.selectionId) {
+      DesignerPanel.onSelectionChanged?.(this.selectionInfo(this.selectionId));
+    }
+  }
+
+  private async onMessage(msg: DesignerInboundMessage): Promise<void> {
     switch (msg.type) {
       case "ready":
         this.postLoad();
         break;
       case "edit":
-        if (msg.op) {
-          this.applyAndSync(msg.op);
+        this.applyAndSync(msg.op);
+        break;
+      case "insertModel":
+        if (msg.kind === "collection") {
+          this.insertModelCollection(msg.path);
+        } else {
+          this.insertModelField(msg.path);
         }
         break;
+      case "insertModelAt":
+        this.insertModelAt(msg.path, msg.kind, msg.parentId, msg.index, msg.frame);
+        break;
       case "selectionChanged":
-        this.selectionId = msg.id ?? null;
+        this.selectionId = msg.id;
         if (DesignerPanel.current === this) {
           DesignerPanel.onSelectionChanged?.(
-            this.selectionInfo(msg.id ?? null, msg.componentType)
+            this.selectionInfo(msg.id, msg.componentType)
           );
         }
+        break;
+      case "pickImage":
+        await vscode.commands.executeCommand("rpt-studio.addImageAsset", {
+          id: msg.id,
+        });
         break;
       case "insertHere":
         await this.insertHere(msg);
@@ -326,7 +361,7 @@ export class DesignerPanel implements DesignerDocumentView {
           this.reportChunkError(msg.detail);
           break;
         }
-        if (msg.command && CANVAS_COMMANDS.has(msg.command)) {
+        if (DESIGNER_COMMANDS.has(msg.command)) {
           await vscode.commands.executeCommand(msg.command);
         }
         break;
@@ -344,6 +379,8 @@ export class DesignerPanel implements DesignerDocumentView {
       precision: readPrecisionConfig(),
       mode: this.mode,
       sample: this.sample,
+      // DM3: the Fields panel tree (sources → model nodes).
+      model: modelSources(this.ir),
       locale: uiLocale(),
       // External image assets (v2 `image.source` paths): path -> base64.
       assets: this.assets,
@@ -364,7 +401,9 @@ export class DesignerPanel implements DesignerDocumentView {
    * a declared field, and one op lands — one undo step. The existing
    * `createdId` path selects the new block and scrolls it into view.
    */
-  private async insertHere(msg: DesignerMessage): Promise<void> {
+  private async insertHere(
+    msg: Extract<DesignerInboundMessage, { type: "insertHere" }>
+  ): Promise<void> {
     let parentId = msg.parentId ?? null;
     if (parentId === ROOT_NODE_ID) {
       parentId = null; // the canvas's root marker is the document list
@@ -381,7 +420,12 @@ export class DesignerPanel implements DesignerDocumentView {
       }
     }
 
-    type InsertItem = vscode.QuickPickItem & { block?: BlockType; fieldPath?: string };
+    type InsertItem = vscode.QuickPickItem & {
+      block?: BlockType;
+      fieldPath?: string;
+      collectionPath?: string;
+      alias?: string;
+    };
     const choices = insertChoices(this.ir, resolveLocale(uiLocale()));
     const items: InsertItem[] = [
       { label: tHost("insertBlocksSeparator"), kind: vscode.QuickPickItemKind.Separator },
@@ -392,7 +436,7 @@ export class DesignerPanel implements DesignerDocumentView {
     items.push({ label: tHost("insertFieldsSeparator"), kind: vscode.QuickPickItemKind.Separator });
     if (choices.fields.length === 0) {
       // QuickPick has no per-item disabled flag: the hint carries no block, so
-      // accepting it inserts nothing (the honest "nothing to pick" state).
+      // accepting it inserts nothing (the empty "nothing to pick" state).
       items.push({
         label: tHost("insertNoFields"),
         description: tHost("insertNoFieldsDescription"),
@@ -407,6 +451,21 @@ export class DesignerPanel implements DesignerDocumentView {
         });
       }
     }
+    if (choices.collections.length > 0) {
+      items.push({
+        label: tHost("insertCollectionsSeparator"),
+        kind: vscode.QuickPickItemKind.Separator,
+      });
+      for (const choice of choices.collections) {
+        items.push({
+          label: choice.label,
+          description: choice.description,
+          block: choice.block,
+          collectionPath: choice.collectionPath,
+          alias: choice.alias,
+        });
+      }
+    }
     const picked = await vscode.window.showQuickPick(items, {
       placeHolder: tHost("insertPlaceholder"),
       matchOnDescription: true,
@@ -414,14 +473,23 @@ export class DesignerPanel implements DesignerDocumentView {
     if (!picked?.block) {
       return;
     }
-    this.applyAndSync({
+    const inserted = this.applyOpAndSync({
       op: "insert",
       block: picked.block,
       parentId,
       index,
       frame: insertFrameFor(this.ir, parentId, index, anchorId),
       fieldPath: picked.fieldPath,
+      collectionPath: picked.collectionPath,
+      alias: picked.alias,
     });
+    // D020 / WP33: a brand-new Image block has no source yet — open the
+    // picker immediately (the empty box is never the end state of a gesture).
+    if (inserted.ok && inserted.createdId && picked.block === "Image") {
+      void vscode.commands.executeCommand("rpt-studio.addImageAsset", {
+        id: inserted.createdId,
+      });
+    }
   }
 
   // Apply an op on the document IR: one edit event, broadcast to every view.
@@ -439,36 +507,71 @@ export class DesignerPanel implements DesignerDocumentView {
       resolved.op === "insert" && this.positioned && resolved.frame === undefined
         ? { ...resolved, frame: insertFrameFor(this.ir, resolved.parentId, resolved.index) }
         : resolved;
-    const before = this.ir;
-    const result = applyOp(before, placed);
-    if (!result.ok) {
-      // Loud failure: an op that cannot be applied (invalid grid, unknown
-      // parent, total-display rebinding) never mutates the IR silently.
-      if (result.reason) {
-        void vscode.window.showWarningMessage(tHost("errorPrefixed", { message: result.reason }));
-      }
-      return result;
+    return this.applyOpsAndSync([placed], label);
+  }
+
+  /** Folds several ops into ONE document edit (one undo step): a model insert
+   * may create the Repeat chain and the Field in the same gesture. */
+  private applyOpsAndSync(ops: CanvasOp[], label?: string): ApplyResult {
+    if (this.disposed) {
+      return { ir: this.ir, ok: false, reason: tHost("designerClosedReason") };
     }
-    this.ir = result.ir;
+    const before = this.ir;
+    let ir = before;
+    let createdId: string | undefined;
+    for (const op of ops) {
+      const placed: CanvasOp =
+        op.op === "insert" && this.positioned && op.frame === undefined
+          ? { ...op, frame: insertFrameFor(ir, op.parentId, op.index) }
+          : op;
+      const result = applyOp(ir, placed);
+      if (!result.ok) {
+        // Loud failure: an op that cannot be applied (invalid grid, unknown
+        // parent, total-display rebinding) never mutates the IR silently.
+        if (result.reason) {
+          void showWarning("errorPrefixed", { message: result.reason });
+        }
+        return result;
+      }
+      ir = result.ir;
+      createdId = result.createdId ?? createdId;
+    }
+    const last = ops[ops.length - 1];
+    this.commitEdit(before, ir, createdId, label ?? opLabel(last));
+    return { ir, ok: true, createdId };
+  }
+
+  /** The single commit point: one edit event, one selection follow-up. */
+  private commitEdit(
+    before: ProjectIR,
+    after: ProjectIR,
+    createdId: string | undefined,
+    label: string
+  ): void {
+    this.ir = after;
     // The document takes the snapshot and fires one edit event; the broadcast
     // updates every view, including this one. A caller-specific label keeps the
-    // workbench undo stack honest (Rename block vs Edit properties).
-    this.document.applyEdit(before, result.ir, label ?? opLabel(placed));
-    if (result.createdId) {
-      this.lastCreatedId = { id: result.createdId, at: Date.now() };
+    // workbench undo stack readable (Rename block vs Edit properties).
+    this.document.applyEdit(before, after, label);
+    if (!createdId) {
+      return;
     }
-    if (result.createdId && (op.op === "insert" || op.op === "duplicate")) {
-      // Select what was just inserted/duplicated so the next Delete/props action
-      // targets the created block.
-      this.selectionId = result.createdId;
-      this.post({ type: "selectBlock", id: result.createdId });
-      if (DesignerPanel.current === this) {
-        DesignerPanel.onSelectionChanged?.(
-          this.selectionInfo(result.createdId, undefined, op.op === "insert")
-        );
-      }
+    this.lastCreatedId = { id: createdId, at: Date.now() };
+    // Select what was just inserted/duplicated so the next Delete/props action
+    // targets the created block.
+    this.selectionId = createdId;
+    this.post({ type: "selectBlock", id: createdId });
+    if (DesignerPanel.current === this) {
+      DesignerPanel.onSelectionChanged?.(this.selectionInfo(createdId, undefined, true));
     }
-    return result;
+  }
+
+  /** Re-push the current selection (the model/suggestions changed under it). */
+  public refreshSelection(): void {
+    if (!this.selectionId) {
+      return;
+    }
+    DesignerPanel.onSelectionChanged?.(this.selectionInfo(this.selectionId));
   }
 
   private applyAndSync(op: CanvasOp, label?: string): void {
@@ -513,11 +616,27 @@ export class DesignerPanel implements DesignerDocumentView {
     return this.applyOpAndSync({ op: "resolveLoss", occurrenceId, patch });
   }
 
+  /** D020 / WP33: the picker list, cached per asset-map identity (decoding
+   * every base64 payload on every selection would be wasteful). */
+  private assetChoicesCache:
+    | { assets: Record<string, string>; choices: AssetChoice[] }
+    | undefined;
+
+  private pickerAssets(): AssetChoice[] {
+    if (this.assetChoicesCache?.assets !== this.assets) {
+      this.assetChoicesCache = {
+        assets: this.assets,
+        choices: assetChoices(this.assets),
+      };
+    }
+    return this.assetChoicesCache.choices;
+  }
+
   private selectionInfo(id: string | null, componentType?: string, focusFirst = false): SelectionInfo {
     if (!id) {
       return { id: null };
     }
-    const suggestions = dataSuggestions(this.ir);
+    const suggestions = dataSuggestions(this.ir, id);
     const visibility = visibilityFor(this.ir);
     const editorUnit = readPrecisionConfig().unit;
     const locale = resolveLocale(uiLocale());
@@ -544,6 +663,7 @@ export class DesignerPanel implements DesignerDocumentView {
       values: nodePropsFromIr(this.ir, id),
       focusFirst: focusFirst || this.isFresh(id),
       editorUnit,
+      assets: this.pickerAssets(),
       ...suggestions,
     };
   }
@@ -564,12 +684,17 @@ export class DesignerPanel implements DesignerDocumentView {
         if (!BLOCK_ORDER.includes(message.block as BlockType)) {
           return;
         }
-        this.applyAndSync({
+        const inserted = this.applyOpAndSync({
           op: "insert",
           block: message.block as BlockType,
           parentId: null,
           index: null,
         });
+        if (inserted.ok && inserted.createdId && message.block === "Image") {
+          void vscode.commands.executeCommand("rpt-studio.addImageAsset", {
+            id: inserted.createdId,
+          });
+        }
         break;
       }
       case "selectBlock":
@@ -597,6 +722,34 @@ export class DesignerPanel implements DesignerDocumentView {
     return node ? KIND_TO_TYPE[node.kind] : undefined;
   }
 
+  /** D020 / WP33: the selected block when it is an Image (the picker target). */
+  public selectedImageId(): string | undefined {
+    if (!this.selectionId) {
+      return undefined;
+    }
+    const node = findNode(this.ir, this.selectionId);
+    return node?.kind === "image" ? node.id : undefined;
+  }
+
+  /** D020 / WP33: set `image.source` on one Image block (one undo step). The
+   * current `fit` is preserved; a new placement defaults to `contain`. */
+  public applyImageSource(id: string, source: string): boolean {
+    const node = findNode(this.ir, id);
+    if (!node || node.kind !== "image") {
+      return false;
+    }
+    const fit = node.image?.fit ?? "contain";
+    return this.applyOpAndSync(
+      { op: "setProps", id, values: { "image.source": source, "image.fit": fit } },
+      tHost("undoSetImageSource")
+    ).ok;
+  }
+
+  /** D020 / WP33: the image node ids that reference one asset source. */
+  public imageNodesUsing(source: string): string[] {
+    return imageNodeIdsForSource(this.ir, source);
+  }
+
   /** WP27b: insert a Field block bound to `fieldPath` through the WP25
    * placement (selection gap, deterministic positioned frame) — one op. */
   public insertField(fieldPath: string): boolean {
@@ -622,6 +775,134 @@ export class DesignerPanel implements DesignerDocumentView {
     return this.bindFieldAt(this.selectionId, fieldPath);
   }
 
+  // ── DM3: model-driven insertion ──────────────────────────────────────────
+  // The sidebar tree and the canvas Fields panel share these entry points: the
+  // host plans the Repeat chain and commits one edit (one undo step).
+
+  /** Insert a model leaf at the current selection scope. */
+  public insertModelField(modelPath: string): boolean {
+    const result = planModelInsertion(this.ir, modelPath, "field", {
+      nodeId: this.selectionId,
+    });
+    if (!result.ok) {
+      void showWarning("modelInsertRefused", { message: result.reason });
+      return false;
+    }
+    this.revealIfHidden();
+    return this.applyInsertionPlan(result.plan);
+  }
+
+  /** Insert a Repeat over a model collection at the current selection scope. */
+  public insertModelCollection(modelPath: string): boolean {
+    const result = planModelInsertion(this.ir, modelPath, "collection", {
+      nodeId: this.selectionId,
+    });
+    if (!result.ok) {
+      void showWarning("modelInsertRefused", { message: result.reason });
+      return false;
+    }
+    this.revealIfHidden();
+    return this.applyInsertionPlan(result.plan);
+  }
+
+  /** A canvas drop: the gesture owns the slot (and the positioned frame). */
+  public insertModelAt(
+    modelPath: string,
+    kind: "field" | "collection",
+    parentId: string | null,
+    index: number | null,
+    frame?: import("./ir").IrFrame
+  ): boolean {
+    const result = planModelInsertion(this.ir, modelPath, kind, {
+      slot: { parentId, index },
+    });
+    if (!result.ok) {
+      void showWarning("modelInsertRefused", { message: result.reason });
+      return false;
+    }
+    return this.applyInsertionPlan(result.plan, frame);
+  }
+
+  /** Bind a model leaf to the selected data leaf (alias-relative in scope). */
+  public bindModelField(modelPath: string): boolean {
+    if (!this.selectionId) {
+      void showWarning("fieldSelectBindable");
+      return false;
+    }
+    const path = relativePathInScope(this.ir, this.selectionId, modelPath);
+    if (!path) {
+      void showWarning("modelBindOutOfScope");
+      return false;
+    }
+    return this.bindFieldAt(this.selectionId, path);
+  }
+
+  private applyInsertionPlan(
+    plan: import("./modelTree").ModelInsertionPlan,
+    frame?: import("./ir").IrFrame
+  ): boolean {
+    const before = this.ir;
+    let ir = before;
+    let parentId = plan.parentId;
+    let index = plan.index;
+    let createdId: string | undefined;
+    const positioned = ir.layout === "positioned";
+    for (const [repeatIndex, repeat] of plan.repeats.entries()) {
+      const op: CanvasOp = {
+        op: "insert",
+        block: "Repeat",
+        parentId,
+        index,
+        frame: positioned
+          ? repeatIndex === 0 && frame
+            ? frame
+            : insertFrameFor(ir, parentId, index)
+          : undefined,
+        collectionPath: repeat.collectionPath,
+        alias: repeat.alias,
+      };
+      const result = applyOp(ir, op);
+      if (!result.ok || !result.createdId) {
+        void vscode.window.showWarningMessage(
+          tHost("errorPrefixed", { message: result.reason ?? "insert refused" })
+        );
+        return false;
+      }
+      ir = result.ir;
+      createdId = result.createdId;
+      parentId = result.createdId;
+      index = null;
+    }
+    if (plan.fieldPath !== undefined) {
+      const op: CanvasOp = {
+        op: "insert",
+        block: "Field",
+        parentId,
+        index,
+        frame: positioned
+          ? plan.repeats.length === 0 && frame
+            ? frame
+            : insertFrameFor(ir, parentId, index)
+          : undefined,
+        fieldPath: plan.fieldPath,
+      };
+      const result = applyOp(ir, op);
+      if (!result.ok || !result.createdId) {
+        void vscode.window.showWarningMessage(
+          tHost("errorPrefixed", { message: result.reason ?? "insert refused" })
+        );
+        return false;
+      }
+      ir = result.ir;
+      createdId = result.createdId;
+    }
+    if (!createdId) {
+      return false;
+    }
+    this.commitEdit(before, ir, createdId, tHost("undoInsertModel"));
+    return true;
+  }
+
   /** WP30: bind a data-bound leaf by id (Outline context action). Field,
    * Checkbox and Barcode all read their value through `node.data`. */
   public bindFieldAt(id: string, fieldPath: string): boolean {
@@ -630,7 +911,7 @@ export class DesignerPanel implements DesignerDocumentView {
     }
     const node = findNode(this.ir, id);
     if (!node || (node.kind !== "field" && node.kind !== "checkbox" && node.kind !== "barcode")) {
-      void vscode.window.showInformationMessage(tHost("fieldSelectBindable"));
+      void showWarning("fieldSelectBindable");
       return false;
     }
     this.applyAndSync({ op: "setProps", id: node.id, values: { fieldPath } }, tHost("undoBindField"));
@@ -729,14 +1010,63 @@ export class DesignerPanel implements DesignerDocumentView {
     return this.assets;
   }
 
+  /** The sample data the Data view, preview and packs use: the container's
+   * `sample-data.json` wins; without one the model generates it (D019 §2.4). */
   public sampleDataValue(): unknown {
-    return this.sampleData;
+    return this.sampleData ?? this.generatedModelSample();
+  }
+
+  /** The effective Data-view sample: an explicit caller sample wins, then the
+   * container file, then the deterministic model sample. */
+  private effectiveSample(): unknown {
+    if (this.mode !== "data") {
+      return undefined;
+    }
+    if (this.sample !== undefined) {
+      return this.sample;
+    }
+    return this.sampleDataValue();
+  }
+
+  /** The deterministic sample generated from the declared model(s), cached by
+   * the model payload (the core owns the generation rules). */
+  private modelSampleCache: { key: string; value: unknown } | undefined;
+
+  private generatedModelSample(): unknown {
+    if (!hasDataModel(this.ir)) {
+      return undefined;
+    }
+    const key = JSON.stringify(this.ir.dataSources);
+    if (this.modelSampleCache?.key === key) {
+      return this.modelSampleCache.value;
+    }
+    try {
+      const wasm = loadImportWasm(this.extensionUri);
+      const value = JSON.parse(wasm.model_sample_data(JSON.stringify(this.ir))) as unknown;
+      this.modelSampleCache = { key, value };
+      return value;
+    } catch (err) {
+      // A model that cannot generate a sample is a defect, not a blank view:
+      // the failure is logged and the Data view stays empty.
+      DesignerPanel.log?.appendLine(
+        redactForLog(
+          tHost("designerModelSampleFailed", {
+            message: err instanceof Error ? err.message : String(err),
+          })
+        )
+      );
+      return undefined;
+    }
   }
 
   public setMode(mode: "design" | "data", sample?: unknown): void {
     this.mode = mode;
-    this.sample = sample;
-    this.post({ type: "mode", mode, sample });
+    if (mode === "data") {
+      this.sample = sample !== undefined ? sample : this.sampleDataValue();
+    } else {
+      this.sample = sample;
+    }
+    this.post({ type: "mode", mode, sample: this.sample });
     DesignerPanel.onModeChanged?.(mode);
   }
 
@@ -744,7 +1074,7 @@ export class DesignerPanel implements DesignerDocumentView {
    * first caller of `setMode` from a user gesture. */
   public toggleMode(): void {
     const next: DesignerMode = this.mode === "design" ? "data" : "design";
-    this.setMode(next, next === "data" ? this.sampleData : undefined);
+    this.setMode(next);
   }
 
   public modeValue(): DesignerMode {
@@ -767,7 +1097,9 @@ export class DesignerPanel implements DesignerDocumentView {
       return; // one warning per distinct failure per 10 s
     }
     DesignerPanel.lastChunkWarning = { message, at: now };
-    DesignerPanel.log?.appendLine(tHost("designerChunkFailedLog", { message }));
+    DesignerPanel.log?.appendLine(
+      redactForLog(tHost("designerChunkFailedLog", { message }))
+    );
     void vscode.window
       .showWarningMessage(tHost("designerPaginationFailed"), tHost("actionShowDetails"))
       .then((choice) => {
@@ -780,22 +1112,15 @@ export class DesignerPanel implements DesignerDocumentView {
   private html(webview: vscode.Webview): string {
     const js = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "webview", "dist", "designer.js"));
     const css = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "webview", "dist", "designer.css"));
-    // The expression engine's wasm (D014 / WP5) is emitted next to the bundle;
-    // the panel hands its webview URI to the runtime client.
-    const wasm = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "webview", "dist", "runtime-wasm.wasm"));
-    const csp = webview.cspSource;
-    return `<!DOCTYPE html>
-<html lang="${uiLocale()}">
-<head>
-  <meta charset="UTF-8">
-  <title>${uiText("rpt-studio Designer", "Designer rpt-studio")}</title>
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${csp} data:; style-src ${csp} 'unsafe-inline'; script-src ${csp} 'wasm-unsafe-eval'; font-src ${csp} data:;">
-  <link rel="stylesheet" href="${css}">
-</head>
-<body>
-  <div id="root"></div>
-  <script src="${js}"></script>
-</body>
-</html>`;
+    // The expression engine's single web wasm copy (D014 / WP5) lives under
+    // runtime/dist; the panel hands its webview URI to the runtime client.
+    return panelHtml({
+      title: uiText("rpt-studio Designer", "Designer rpt-studio"),
+      locale: uiLocale(),
+      cspSource: webview.cspSource,
+      scriptUri: js.toString(),
+      styleUri: css.toString(),
+      wasm: true,
+    });
   }
 }

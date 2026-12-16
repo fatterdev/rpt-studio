@@ -1,10 +1,10 @@
-//! Shared HTML builders for the rich kinds (D014):
+//! Shared HTML builders for the WP9 kinds (D014, EXECUTIVE-PLAN §3.5):
 //! rich-run text (§Runs), image leaves (§Images) and the table grid (§Tables).
 //! One generator, many consumers — the runtime HTML pipeline, the designer
 //! preview mirror and the four template exporters all emit this exact shape.
 
 use crate::css::{escape_html, js_f64, style_hints_to_css};
-use crate::resolve::{node_id, node_visibility, ResolvedNode, ResolvedTable};
+use crate::resolve::{ResolvedNode, ResolvedTable, node_visibility};
 use rpt_core::{Asset, ProjectIr};
 
 /// `assets[]` → data URIs keyed by asset id (docs/FORMAT.md §Images): the
@@ -23,8 +23,8 @@ pub fn asset_data_uris(ir: &ProjectIr) -> std::collections::HashMap<String, Stri
 }
 
 /// The `<img>` tag of an image leaf. `Some(uri)` renders the media; `None`
-/// (a placement without data, or an asset this consumer cannot resolve)
-/// renders the honest comment — the box is real geometry either way.
+/// renders nothing — an unresolvable image is a structured error on every
+/// strict surface (D018 / CE5), never a placeholder box.
 pub fn image_html(id: &str, uri: Option<&str>, style: &str) -> String {
     let style = if style.is_empty() {
         String::new()
@@ -38,8 +38,10 @@ pub fn image_html(id: &str, uri: Option<&str>, style: &str) -> String {
             escape_html(uri),
             style
         ),
+        // A data-less placement keeps its box: the catalog closure is the
+        // empty box + warning, never a dropped placement.
         None => format!(
-            "<!-- rpt-studio: image \"{id}\" carries no asset data; the box renders empty -->\n<img class=\"rs-image\" data-node-id=\"{}\"{}>",
+            "<span class=\"rs-image rs-image--empty\" data-node-id=\"{}\"{}></span>",
             escape_html(id),
             style
         ),
@@ -67,17 +69,11 @@ fn cell_html(emit: &mut dyn CellEmit, children: &[ResolvedNode]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for child in children {
         if let Some(visibility) = node_visibility(child) {
-            match &visibility.expr {
-                Some(_) => {
-                    let (open, close) = emit.cell_guard(child);
-                    lines.push(open);
-                    emit.cell_child(child, &mut lines);
-                    lines.push(close);
-                }
-                None => lines.push(format!(
-                    "<!-- rpt-studio: visibility \"{}\" could not be lowered to Rhai; the object stays hidden -->",
-                    escape_html(node_id(child))
-                )),
+            if visibility.expr.is_some() {
+                let (open, close) = emit.cell_guard(child);
+                lines.push(open);
+                emit.cell_child(child, &mut lines);
+                lines.push(close);
             }
             continue;
         }

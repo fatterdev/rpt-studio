@@ -16,7 +16,7 @@ use rpt_core::container;
 #[cfg(any(feature = "host", test))]
 use rpt_core::v2::{Finding, Severity, ValidationReport};
 use rpt_runtime_core::{RenderOptions, RuntimeTemplate};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -335,12 +335,14 @@ pub fn recompute_grid(ir_json: &str) -> Result<String, JsValue> {
 // normalizers); the web build keeps `load_bytes`/`probe_container` only, so the
 // browser runtime stays lean and still renders straight from sealed bytes.
 
+/// `(sample data bytes, assets by path)` for [`pack_reportset`].
+#[cfg(any(feature = "host", test))]
+type CompanionFiles = (Option<Vec<u8>>, BTreeMap<String, Vec<u8>>);
+
 /// The companion files map of [`pack_reportset`]: a JSON object of
 /// `{ "sample-data.json"?: "<base64>", "assets/…": "<base64>" }`.
 #[cfg(any(feature = "host", test))]
-fn parse_files_json(
-    files_json: &str,
-) -> Result<(Option<Vec<u8>>, BTreeMap<String, Vec<u8>>), String> {
+fn parse_files_json(files_json: &str) -> Result<CompanionFiles, String> {
     let value: Value = serde_json::from_str(files_json)
         .map_err(|err| format!("invalid companion files JSON: {err}"))?;
     let map = value
@@ -606,16 +608,24 @@ pub fn render_to_html(
     serde_json::to_string(&result).map_err(|err| JsValue::from_str(&format!("{err}")))
 }
 
-/// Byte-direct PDF result: `bytes` is the PDF file (Uint8Array in JS),
-/// `warnings` is the JSON-encoded warning list shared with `render_to_html`.
+/// Byte-direct PDF result: `bytes` is the PDF file (Uint8Array in JS), `ok`
+/// says whether the render completed, and `warnings`/`errors` are the
+/// JSON-encoded diagnostic lists (D018 / CE5).
 #[wasm_bindgen]
 pub struct PdfRender {
+    ok: bool,
     bytes: Vec<u8>,
     warnings_json: String,
+    errors_json: String,
 }
 
 #[wasm_bindgen]
 impl PdfRender {
+    #[wasm_bindgen(getter)]
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+
     #[wasm_bindgen(getter)]
     pub fn bytes(&self) -> Vec<u8> {
         self.bytes.clone()
@@ -624,6 +634,11 @@ impl PdfRender {
     #[wasm_bindgen(getter)]
     pub fn warnings(&self) -> String {
         self.warnings_json.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn errors(&self) -> String {
+        self.errors_json.clone()
     }
 }
 
@@ -643,9 +658,13 @@ pub fn render_to_pdf(
         .map_err(|err| JsValue::from_str(&err.to_string()))?;
     let warnings_json = serde_json::to_string(&result.warnings)
         .map_err(|err| JsValue::from_str(&format!("{err}")))?;
+    let errors_json = serde_json::to_string(&result.errors)
+        .map_err(|err| JsValue::from_str(&format!("{err}")))?;
     Ok(PdfRender {
+        ok: result.ok,
         bytes: result.bytes,
         warnings_json,
+        errors_json,
     })
 }
 
@@ -662,12 +681,12 @@ pub fn sample_data(ir_json: &str) -> Result<String, JsValue> {
 /// runtime renders with.
 ///
 /// - `value`: the plain text to encode (strings and numbers are text; the
-///   encoder rejects everything it cannot encode honestly).
+///   encoder rejects everything it cannot encode explicitly).
 /// - `symbology`: `code128 | code39 | ean13 | qr` (closed set).
 /// - `frame_json`: empty for the natural-size SVG, or
 ///   `{"width": mm, "height": mm}` for the frame-sized one.
 ///
-/// Rejects with the encoder's error (the caller renders the honest empty box).
+/// Rejects with the encoder's error (the caller renders the empty box).
 #[wasm_bindgen]
 pub fn barcode_svg(value: &str, symbology: &str, frame_json: &str) -> Result<String, JsValue> {
     let sym = rpt_runtime_core::symbology_from_str(symbology)
@@ -697,7 +716,7 @@ pub fn barcode_svg(value: &str, symbology: &str, frame_json: &str) -> Result<Str
 /// docs/FORMAT.md §Barcode): the node's symbology comes from the IR, the
 /// value from its binding (expr → engine, path → data with the active loop
 /// scopes) — the same resolution the runtime renders with. Rejects with the
-/// honest message when the node is not a barcode or the value cannot be
+/// typed message when the node is not a barcode or the value cannot be
 /// encoded.
 #[wasm_bindgen]
 pub fn barcode_svg_by_node(
@@ -745,12 +764,13 @@ pub fn barcode_svg_by_node(
         })
         .collect();
     let value = match binding {
-        Some(b) if b.expr.is_some() => rpt_runtime_core::eval_expr(
-            &ir,
+        Some(b) if b.expr.is_some() => rpt_runtime_core::eval_expr_with_variables(
+            ir,
             &data,
             b.expr.as_ref().expect("checked above").source.as_str(),
             &scopes,
             print.as_ref(),
+            template.variables(),
         )?,
         Some(b) if !b.field_path.trim().is_empty() => {
             resolve_path(b.field_path.as_str(), &scope_refs, &data)
@@ -787,7 +807,7 @@ pub fn barcode_svg_by_node(
 /// map, docs/FORMAT.md §Crosstab): the def rides the IR, the matrix
 /// aggregates over the row source against the data — the same walk the
 /// runtime renders with. Rejects when the node is not a crosstab; a failed
-/// walk renders the honest empty table (the warning stays with the caller
+/// walk renders the empty table (the warning stays with the caller
 /// surface, like every engine-call map).
 #[wasm_bindgen]
 pub fn crosstab_html_by_node(
@@ -804,15 +824,21 @@ pub fn crosstab_html_by_node(
         .filter(|n| n.kind == rpt_core::NodeKind::Crosstab)
         .ok_or_else(|| JsValue::from_str(&format!("crosstab node {node_id:?} does not exist")))?;
     let def = node.crosstab.as_ref().expect("validate requires the def");
-    let mut warnings = Vec::new();
-    let matrix = rpt_runtime_core::crosstab_matrix(ir, &data, def, node_id, &mut warnings);
+    let mut diagnostics = Vec::new();
+    let matrix = rpt_runtime_core::crosstab_matrix(ir, &data, def, node_id, &mut diagnostics);
+    if let Some(error) = diagnostics.iter().find(|d| d.is_error()) {
+        return Err(JsValue::from_str(&format!(
+            "{}: {}",
+            error.code, error.message
+        )));
+    }
     let render = rpt_runtime_core::crosstab_render(
         &matrix,
         rpt_core::field_format_for(&ir.fields, &def.measure_path),
     );
     // Even widths over the flow content box (a positioned placement fills its
     // frame through the runtime's own render — the facade serves flow).
-    let (pw, _) = rpt_runtime_core::page_size_mm(&ir);
+    let (pw, _) = rpt_runtime_core::page_size_mm(ir);
     let m = &ir.page_setup.margins;
     let width = (pw - m.left.as_f64() - m.right.as_f64()).max(1.0);
     Ok(rpt_runtime_core::crosstab_table_html(
@@ -827,7 +853,7 @@ pub fn crosstab_html_by_node(
 /// Resolve one `chart` node to its rendered SVG (the engine-call host map,
 /// docs/FORMAT.md §Chart): the def rides the IR, the points aggregate over
 /// the row source against the data — the same walk the runtime renders with.
-/// Rejects when the node is not a chart; a failed walk renders the honest
+/// Rejects when the node is not a chart; a failed walk renders the empty
 /// empty chart (the warning stays with the caller surface, like every
 /// engine-call map).
 #[wasm_bindgen]
@@ -841,12 +867,18 @@ pub fn chart_svg_by_node(ir_json: &str, data_json: &str, node_id: &str) -> Resul
         .filter(|n| n.kind == rpt_core::NodeKind::Chart)
         .ok_or_else(|| JsValue::from_str(&format!("chart node {node_id:?} does not exist")))?;
     let def = node.chart.as_ref().expect("validate requires the def");
-    let mut warnings = Vec::new();
-    let points = rpt_runtime_core::chart_points(ir, &data, def, node_id, &mut warnings);
+    let mut diagnostics = Vec::new();
+    let points = rpt_runtime_core::chart_points(ir, &data, def, node_id, &mut diagnostics);
+    if let Some(error) = diagnostics.iter().find(|d| d.is_error()) {
+        return Err(JsValue::from_str(&format!(
+            "{}: {}",
+            error.code, error.message
+        )));
+    }
     // The pinned layout over the flow content box at the pinned flow height
     // (a positioned placement fills its frame through the runtime's own
     // render — the facade serves flow).
-    let (pw, _) = rpt_runtime_core::page_size_mm(&ir);
+    let (pw, _) = rpt_runtime_core::page_size_mm(ir);
     let m = &ir.page_setup.margins;
     let width = (pw - m.left.as_f64() - m.right.as_f64()).max(1.0);
     let shapes =
@@ -856,6 +888,120 @@ pub fn chart_svg_by_node(ir_json: &str, data_json: &str, node_id: &str) -> Resul
         "",
         &shapes,
         Some(width),
+    ))
+}
+
+/// The gauge SVG of one node (D018 / CE3, docs/FORMAT.md §Gauge) — the
+/// designer preview's single source of truth.
+#[wasm_bindgen]
+pub fn gauge_svg_by_node(ir_json: &str, data_json: &str, node_id: &str) -> Result<String, JsValue> {
+    let template = load_template(ir_json, &BTreeMap::new())?;
+    let data: serde_json::Value = serde_json::from_str(data_json)
+        .map_err(|err| JsValue::from_str(&format!("invalid data: {err}")))?;
+    let node = template
+        .special_kinds()
+        .get(node_id)
+        .filter(|node| node.kind == rpt_core::NodeKind::Gauge)
+        .ok_or_else(|| JsValue::from_str(&format!("gauge node {node_id:?} does not exist")))?;
+    let def = node.gauge.as_ref().expect("validate requires the def");
+    let (pw, _) = rpt_runtime_core::page_size_mm(template.ir());
+    let m = &template.ir().page_setup.margins;
+    let width = (pw - m.left.as_f64() - m.right.as_f64()).max(1.0);
+    let value = rpt_runtime_core::eval_expr(
+        template.ir(),
+        &data,
+        &format!("field(\"{}\")", def.value_path.replace('"', "\\\"")),
+        &[],
+        None,
+    )
+    .ok();
+    let value = rpt_runtime_core::gauge_value(def, value.as_ref());
+    if value.is_none() {
+        return Err(JsValue::from_str(&format!(
+            "gauge.failed: gauge {node_id:?} has no numeric value at {:?}",
+            def.value_path
+        )));
+    }
+    Ok(rpt_runtime_core::gauge_svg(
+        node_id,
+        "",
+        def,
+        value,
+        width,
+        rpt_runtime_core::GAUGE_FLOW_HEIGHT_MM,
+    ))
+}
+
+/// The sparkline SVG of one node (D018 / CE3, docs/FORMAT.md §Sparkline).
+#[wasm_bindgen]
+pub fn sparkline_svg_by_node(
+    ir_json: &str,
+    data_json: &str,
+    node_id: &str,
+) -> Result<String, JsValue> {
+    let template = load_template(ir_json, &BTreeMap::new())?;
+    let ir = template.ir();
+    let data: serde_json::Value = serde_json::from_str(data_json)
+        .map_err(|err| JsValue::from_str(&format!("invalid data: {err}")))?;
+    let node = template
+        .special_kinds()
+        .get(node_id)
+        .filter(|node| node.kind == rpt_core::NodeKind::Sparkline)
+        .ok_or_else(|| JsValue::from_str(&format!("sparkline node {node_id:?} does not exist")))?;
+    let def = node.sparkline.as_ref().expect("validate requires the def");
+    let chart = rpt_runtime_core::sparkline::chart_def_for(def);
+    let mut diagnostics = Vec::new();
+    let points = rpt_runtime_core::chart_points(ir, &data, &chart, node_id, &mut diagnostics);
+    if let Some(error) = diagnostics.iter().find(|d| d.is_error()) {
+        return Err(JsValue::from_str(&format!(
+            "{}: {}",
+            error.code, error.message
+        )));
+    }
+    let (pw, _) = rpt_runtime_core::page_size_mm(ir);
+    let m = &ir.page_setup.margins;
+    let width = (pw - m.left.as_f64() - m.right.as_f64()).max(1.0);
+    Ok(rpt_runtime_core::sparkline_svg(
+        node_id,
+        "",
+        def,
+        &points,
+        width,
+        rpt_runtime_core::SPARKLINE_FLOW_HEIGHT_MM,
+    ))
+}
+
+/// The map SVG of one node (D018 / CE3, docs/FORMAT.md §Map).
+#[wasm_bindgen]
+pub fn map_svg_by_node(ir_json: &str, data_json: &str, node_id: &str) -> Result<String, JsValue> {
+    let template = load_template(ir_json, &BTreeMap::new())?;
+    let ir = template.ir();
+    let data: serde_json::Value = serde_json::from_str(data_json)
+        .map_err(|err| JsValue::from_str(&format!("invalid data: {err}")))?;
+    let node = template
+        .special_kinds()
+        .get(node_id)
+        .filter(|node| node.kind == rpt_core::NodeKind::Map)
+        .ok_or_else(|| JsValue::from_str(&format!("map node {node_id:?} does not exist")))?;
+    let def = node.map.as_ref().expect("validate requires the def");
+    let mut diagnostics = Vec::new();
+    let regions = rpt_runtime_core::map_regions(ir, &data, def, node_id, &mut diagnostics);
+    if let Some(error) = diagnostics.iter().find(|d| d.is_error()) {
+        return Err(JsValue::from_str(&format!(
+            "{}: {}",
+            error.code, error.message
+        )));
+    }
+    let (pw, _) = rpt_runtime_core::page_size_mm(ir);
+    let m = &ir.page_setup.margins;
+    let width = (pw - m.left.as_f64() - m.right.as_f64()).max(1.0);
+    Ok(rpt_runtime_core::map_svg(
+        node_id,
+        "",
+        def,
+        &regions,
+        width,
+        rpt_runtime_core::MAP_FLOW_HEIGHT_MM,
     ))
 }
 
@@ -871,7 +1017,7 @@ pub fn chart_svg_by_node(ir_json: &str, data_json: &str, node_id: &str) -> Resul
 ///   counters and document properties.
 ///
 /// Returns the JSON-encoded value, or rejects with the engine's error (the
-/// caller renders the honest placeholder).
+/// caller reports the empty value).
 #[wasm_bindgen]
 pub fn eval_expr(
     ir_json: &str,
@@ -894,9 +1040,16 @@ pub fn eval_expr(
                 .map_err(|err| JsValue::from_str(&format!("invalid print state: {err}")))?,
         )
     };
-    rpt_runtime_core::eval_expr(ir, &data, source, &scopes, print.as_ref())
-        .map(|value| serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()))
-        .map_err(|err| JsValue::from_str(&err))
+    rpt_runtime_core::eval_expr_with_variables(
+        ir,
+        &data,
+        source,
+        &scopes,
+        print.as_ref(),
+        template.variables(),
+    )
+    .map(|value| serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()))
+    .map_err(|err| JsValue::from_str(&err))
 }
 
 /// Report-scope totals keyed by total id (JSON `{ values, warnings }`) — the
@@ -1052,9 +1205,11 @@ mod tests {
         let report: Value =
             serde_json::from_str(&validate_report_json(INVALID_V2)).expect("report is JSON");
         let errors = report["errors"].as_array().expect("errors array");
-        assert!(errors
-            .iter()
-            .any(|finding| finding["code"] == "node.data-field-path"));
+        assert!(
+            errors
+                .iter()
+                .any(|finding| finding["code"] == "node.data-field-path")
+        );
         // `ValidationReport` skips empty lists: absent means no warnings.
         assert!(report.get("warnings").is_none());
     }
@@ -1218,9 +1373,11 @@ mod tests {
         let assets = parse_assets(&options).expect("valid asset map");
         assert_eq!(assets.get("assets/logo.png"), Some(&vec![1, 2, 3]));
         assert_eq!(render_options(&options).locale.as_deref(), Some("it"));
-        assert!(parse_assets(&Value::Null)
-            .expect("absent assets")
-            .is_empty());
+        assert!(
+            parse_assets(&Value::Null)
+                .expect("absent assets")
+                .is_empty()
+        );
     }
 
     // --- `.rptz` facades (D016 / WP21) -------------------------------------
@@ -1397,10 +1554,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(embedded["embedded"], 1);
-        assert!(embedded["ir"]["document"]["children"][0]["image"]["source"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
+        assert!(
+            embedded["ir"]["document"]["children"][0]["image"]["source"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
 
         let missing: Value = serde_json::from_str(
             &embed_images_json(&externalized["ir"].to_string(), "{}").unwrap(),

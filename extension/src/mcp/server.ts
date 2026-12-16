@@ -12,8 +12,11 @@
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { initCoreWasm } from "../coreWasm";
+import { initImportWasm } from "../importers/wasm";
 import { normalizePath } from "../reportsetPaths";
 import { nodeReportsetFs } from "../reportsetNodeFs";
+import { redactForLog, redactSecrets } from "../redaction";
+import { createHostLogger } from "../hostLog";
 import { McpContext } from "./workspace";
 import { TOOLS, callTool, findTool } from "./tools";
 import { listResourceTemplates, listResources, readResource } from "./resources";
@@ -33,10 +36,21 @@ import {
 
 const SERVER_NAME = "rpt-studio";
 const INVALID_REQUEST = -32600;
+// One JSON-RPC line is bounded: a runaway client cannot make the server buffer
+// an unbounded message. The largest legitimate tool call carries a model or a
+// definition; 64 MiB is far above it.
+const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
 function log(message: string): void {
-  process.stderr.write(`[rpt-studio-mcp] ${message}\n`);
+  process.stderr.write(`[rpt-studio-mcp] ${redactForLog(message)}\n`);
 }
+
+// PR12: the MCP server is a separate process; its structured log goes to
+// stderr (stdout is protocol only) with the same event names as the host.
+const mcpLog = createHostLogger({
+  level: process.env.RPT_STUDIO_LOG_LEVEL ?? "info",
+  sink: (line) => process.stderr.write(`${line}\n`),
+});
 
 function serverVersion(): string {
   try {
@@ -94,7 +108,11 @@ function errorResponse(
   return {
     jsonrpc: "2.0",
     id,
-    error: { code, message, ...(data === undefined ? {} : { data }) },
+    error: {
+      code,
+      message: redactSecrets(message),
+      ...(data === undefined ? {} : { data }),
+    },
   };
 }
 
@@ -169,7 +187,23 @@ async function dispatch(
           "tools/call arguments must be an object"
         );
       }
-      const result = await callTool(ctx, name, args);
+      const startedAt = Date.now();
+      let result: Awaited<ReturnType<typeof callTool>>;
+      try {
+        result = await callTool(ctx, name, args);
+      } catch (err) {
+        mcpLog.warn("mcp.failed", () => ({
+          tool: name,
+          error: err instanceof Error ? err.message : String(err),
+          ms: Date.now() - startedAt,
+        }));
+        throw err;
+      }
+      mcpLog.info("mcp.call", () => ({
+        tool: name,
+        ok: result.isError ? false : true,
+        ms: Date.now() - startedAt,
+      }));
       return { jsonrpc: "2.0", id: id ?? null, result };
     }
 
@@ -241,6 +275,18 @@ async function handleLine(
   line: string,
   version: string
 ): Promise<void> {
+  if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+    await writeLine(
+      JSON.stringify(
+        errorResponse(
+          null,
+          INVALID_REQUEST,
+          `the JSON-RPC line exceeds the ${MAX_LINE_BYTES} byte limit`
+        )
+      )
+    );
+    return;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -303,9 +349,10 @@ function main(): void {
   try {
     // The bundled server lives in dist/; the vendored wasm in ../vendor.
     initCoreWasm(path.join(__dirname, ".."));
+    initImportWasm(path.join(__dirname, ".."));
   } catch (err) {
     log(
-      `cannot load the v2 core wasm: ${err instanceof Error ? err.message : String(err)}`
+      `cannot load the v2 wasm facades: ${err instanceof Error ? err.message : String(err)}`
     );
     process.exit(1);
   }
@@ -315,7 +362,12 @@ function main(): void {
     workspace: options.workspace,
     fs: nodeReportsetFs(),
   };
-  log(`${SERVER_NAME} ${version} ready (workspace: ${ctx.workspace})`);
+  log(`${SERVER_NAME} ${version} ready (workspace: ${path.basename(ctx.workspace)})`);
+  mcpLog.info("activation", () => ({
+    server: SERVER_NAME,
+    version,
+    workspace: path.basename(ctx.workspace),
+  }));
 
   let buffer = "";
   let queue: Promise<void> = Promise.resolve();
@@ -332,6 +384,21 @@ function main(): void {
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk: string) => {
     buffer += chunk;
+    if (Buffer.byteLength(buffer, "utf8") > MAX_LINE_BYTES) {
+      // A client that never sends a newline must not grow the buffer without
+      // bound: report the framing failure and drop the oversized prefix.
+      buffer = "";
+      void writeLine(
+        JSON.stringify(
+          errorResponse(
+            null,
+            INVALID_REQUEST,
+            `the JSON-RPC line exceeds the ${MAX_LINE_BYTES} byte limit`
+          )
+        )
+      );
+      return;
+    }
     const { lines, rest } = takeLines(buffer);
     buffer = rest;
     for (const line of lines) {

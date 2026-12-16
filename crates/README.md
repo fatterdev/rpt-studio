@@ -6,11 +6,24 @@ The project's core logic is Rust, compiled to WASM and consumed by the VS Code e
 |-------|------|
 | `rpt-core` | Project IR types (v0/v1, serde), mirroring `docs/ir-schema.json` 1:1 |
 | `rpt-import-core` | Source models → Project IR (Crystal: `rpt-reader`/`rpt-model`), with the loss ledger ([docs/LOSS-MAP.md](../docs/LOSS-MAP.md)) |
-| `rpt-import-wasm` | wasm-bindgen facade: `probe(bytes)` / `import_report(bytes, sourceName)` |
+| `rpt-model-core` | Neutral data-model parsers (JSON Schema, JSON/XML samples, XSD, CSV/TSV, dataset descriptor) and deterministic sample generation ([docs/formats/data-model.md](../docs/formats/data-model.md)) |
+| `rpt-import-wasm` | wasm-bindgen facade: `probe(bytes)` / `import_report(bytes, sourceName)` + `import_data_model(format, bytes)` / `model_sample_data(irJson)` |
 | `rpt-export-core` | Project IR → template files (Handlebars, Liquid, Razor, Vue) |
 | `rpt-export-wasm` | wasm-bindgen facade: `exporters()` / `export_report(irJson, exporterId, optionsJson)` |
 | `rpt-runtime-core` | Client runtime: `.rpts` + data → rendered HTML (v1) / PDF bytes (v2 writer: base-14 fonts, flow layout in `layout.rs`, serializer in `pdf.rs`; shared `@page`/style conventions with `rpt-export-core::css`) |
 | `rpt-runtime-wasm` | wasm-bindgen facade: `render_to_html(irJson, dataJson, optionsJson)` / `render_to_pdf(...)` → `{ bytes, warnings }` / `supported_format_versions()` / `sample_data(irJson)` |
+
+The neutral data model (D019) is parsed by `rpt-model-core` and exposed through
+the import facade:
+
+- `import_data_model(format, bytes)` — `format` is
+  `json-schema|json-sample|xsd|xml|csv|tsv|dataset`; returns the `DataModel`
+  JSON (`docs/formats/rpts-v2.md` §9.1) or a `code at path: message` error.
+- `model_sample_data(irJson)` — reads every `dataSources[].model` and returns
+  the deterministic `sample-data.json` object (two rows per array).
+
+The supported subsets and the error codes are normative in
+[docs/formats/data-model.md](../docs/formats/data-model.md).
 
 Non-Rust delivery shells: `extension/runtime/` is the `@rpt-studio/runtime` npm
 package (web-target wasm build + esbuild bundle, consumed by web clients —
@@ -33,7 +46,7 @@ cargo test
 The extension loads compiled wasm, but **the wasm packages are generated
 artifacts, not tracked in git**: `extension/vendor/`,
 `extension/runtime/wasm/`, `extension/runtime/dist/`, `extension/webview/dist/`
-and `extension/dist/` are gitignored. A
+and `extension/dist/` are gitignored (`docs/TODO.md` §0). A
 fresh clone builds them before the extension:
 
 ```sh

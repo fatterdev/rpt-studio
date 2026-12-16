@@ -121,8 +121,9 @@ try {
   );
   const convertReport = { startedAt: new Date().toISOString(), finishedAt: "", entries: [] };
   for (const exporterId of ["handlebars", "liquid"]) {
-    const files = JSON.parse(exportWasm.export_report(JSON.stringify(ir), exporterId, "{}"));
-    check(Array.isArray(files) && files.length > 0, `${exporterId}: export returned files`);
+    const result = JSON.parse(exportWasm.export_report(JSON.stringify(ir), exporterId, "{}"));
+    const files = result.files;
+    check(result.ok === true && Array.isArray(files) && files.length > 0, `${exporterId}: export returned files`);
     check(files.every((f) => !isUnsafePath(f.path)), `${exporterId}: no unsafe paths`);
     check(files.every((f) => typeof f.content === "string" && f.content.length > 0), `${exporterId}: files have content`);
     const outDir = path.join(rdlProject, "export", exporterId);

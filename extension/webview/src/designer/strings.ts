@@ -38,6 +38,7 @@ export const DESIGNER_STRINGS = {
     it: "Selezionato: {kind} «{label}», pagina {page} di {pages}",
   },
   selectionCleared: { en: "Selection cleared", it: "Selezione rimossa" },
+  chooseImage: { en: "Choose image…", it: "Scegli immagine…" },
   kindSection: { en: "Section", it: "Sezione" },
   kindText: { en: "Text", it: "Testo" },
   kindField: { en: "Field", it: "Campo" },
@@ -50,6 +51,19 @@ export const DESIGNER_STRINGS = {
   kindCrosstab: { en: "Crosstab", it: "Tabella incrociata" },
   kindChart: { en: "Chart", it: "Grafico" },
   kindBlock: { en: "Block", it: "Blocco" },
+  fieldsTitle: { en: "Data model", it: "Modello dati" },
+  fieldsTree: { en: "Data model fields", it: "Campi del modello dati" },
+  fieldsSearch: { en: "Search fields", it: "Cerca campi" },
+  fieldsEmpty: {
+    en: "No data model yet.",
+    it: "Nessun modello dati.",
+  },
+  fieldsImport: { en: "Import data model", it: "Importa modello dati" },
+  fieldsHint: {
+    en: "Enter inserts · drag onto the page · double-click inserts",
+    it: "Invio inserisce · trascina sulla pagina · doppio clic inserisce",
+  },
+  fieldsToggle: { en: "Toggle data model panel", it: "Attiva/disattiva il pannello del modello dati" },
 } satisfies Catalog;
 
 export type DesignerKey = keyof typeof DESIGNER_STRINGS;

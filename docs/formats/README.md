@@ -31,6 +31,15 @@ to container (first companion) is transparent and visible, demotion is
 explicit; the legacy `<folder>/report.rpts` layout stays readable, never
 written.
 
+## Data-model inputs
+
+`dataSources[].model` (rpts-v2 §9.1) can be produced from the programmatic
+inputs a host already has: JSON Schema, a JSON payload, XSD/XML, CSV/TSV and a
+neutral dataset descriptor. The supported subsets, the XML conventions, the
+error codes and the deterministic sample rules are normative in
+[`data-model.md`](data-model.md); the implementation is `crates/rpt-model-core`
+and the `rpt-import-wasm` facade.
+
 ## Version matrix
 
 | `schemaVersion` (`.rpts`) | Layout | Notes |
@@ -60,13 +69,18 @@ Reader/writer policy (inherited from `docs/FORMAT.md`, unchanged in spirit):
 | MCP server + AI agents | read + write through tools; **direct LLM file editing works here** | read + write through tools only (unpack → ops → pack; the binary is machine-first, not prompt-friendly) |
 | `rpt-studio.bundleRuntime` | `template.rpts` in the bundle | `template.rptz` as the sealed alternative |
 
-## Consumers and the honesty contract
+## Consumers and the evaluation contract
 
 Every rule that binds all interpreters of the IR — evaluation semantics,
-placeholders, warnings, degradation of unknown enum values — remains the
-shared contract in [`docs/FORMAT.md`](../FORMAT.md) §Evaluation semantics.
-`rpts-v2.md` amends it for the v2-only constructs (image rendering, group and
-filter evaluation, behavior defaults); it never contradicts it.
+diagnostics and the handling of unknown values — remains the shared contract in
+[`docs/FORMAT.md`](../FORMAT.md) §Evaluation semantics. `rpts-v2.md` amends it
+for the v2-only constructs (image rendering, group and filter evaluation,
+behavior defaults); it never contradicts it.
+
+**D018 — coverage or error (2026-11-18).** A construct outside the executed set
+is a structured error in the designer, the exporters and the runtime, never a
+placeholder; `Open` is a defect in the import ledger, not an acceptance state.
+The pre-CE5 placeholder descriptions in the documents above are retired by CE5.
 
 ## Implementation status (2026-11-09)
 
@@ -94,16 +108,22 @@ form, and the designer opens/saves sealed bytes through the wasm facades.
 the lean web build; `@rpt-studio/runtime` exposes `loadBytes`. **WP22 landed the
 MCP surface**: `rpt-core::v2::view` computes the live semantic view (never
 stored) and `grid::recompute_grid_frames` applies the `gridRef` precedence; the
-node wasm exposes both behind `host`; `extension/src/mcp/` serves the six tools
+node wasm exposes both behind `host`; `extension/src/mcp/` serves the seven tools
 and the resources over stdio JSON-RPC (form-transparent file/container/sealed,
 loud ambiguity, `package_report` into `export/mcp/`), and the extension
 contributes the `rpt-studio.mcp` provider. See [`docs/MCP.md`](../MCP.md).
 
-The implementation sequence (§5 of the work breakdown): **WP16** runtime v2 +
-parity gate, **WP17** `.rptz` codec, **WP18**
+The implementation sequence is in `docs/EXECUTIVE-PLAN.md` (internal)
+§5: **WP16** runtime v2 + parity gate, **WP17** `.rptz` codec, **WP18**
 importer v2, **WP19** exporter v2 — wave 1 complete; **WP20**
 designer/extension v2; **WP21** `.rptz` workspace/runtime; **WP22** MCP —
 the D015/D016 program is complete.
+
+**D019 / DM1–DM2 landed the neutral data model**: `dataSources[].model` in the
+IR with validation invariants 26–27, and the `rpt-model-core` parsers (JSON
+Schema, JSON sample, XSD, XML sample, CSV/TSV, dataset descriptor) with
+deterministic sample generation. The input subsets, conventions and error
+codes are normative in [`data-model.md`](data-model.md).
 
 ## Decision records
 
@@ -116,6 +136,7 @@ the D015/D016 program is complete.
 |------|---------|
 | [`rpts-v2.md`](rpts-v2.md) | `.rpts` v2 semantic specification (identity, reportset layout, shape, invariants, grid, roles, groups/filters, images, data sources, migration, AI conventions) |
 | [`ir-schema-v2.json`](ir-schema-v2.json) | Official JSON Schema (draft 2020-12) of the v2 document — the machine-readable contract, with AI-grade descriptions |
+| [`data-model.md`](data-model.md) | Neutral data-model inputs (JSON Schema, JSON sample, XSD, XML sample, CSV/TSV, dataset descriptor): supported subsets, error codes, sample rules |
 | [`rptz.md`](rptz.md) | `.rptz` container specification (binary layout, entry set, DEFLATE framing, integrity, limits, packing/unpacking, workspace integration, tooling) |
 
 The early CBOR + CDDL draft of the container (`rptz.cddl`) was retired before

@@ -69,7 +69,7 @@ function fragment(html) {
     root.querySelector("p").textContent);
 }
 
-// Honest edge: a token split across two text nodes (a chunker break landing
+// Edge case: a token split across two text nodes (a chunker break landing
 // inside the token) stays literal — substitution is per text node.
 {
   const root = fragment("<p>Pa</p><p>ge}</p>");

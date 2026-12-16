@@ -22,6 +22,11 @@ pub fn exporters() -> String {
 }
 
 /// The native implementation behind [`export_report`] — testable off wasm.
+///
+/// Returns the structured `{ ok, files, warnings, errors }` JSON (D018 / CE5):
+/// an unsupported construct is an `errors` entry and `files` is empty, so a
+/// host never writes a partial export. Invalid input (unreadable IR, malformed
+/// options) still rejects loudly.
 pub fn export_report_json(
     ir_json: &str,
     exporter_id: &str,
@@ -39,8 +44,16 @@ pub fn export_report_json(
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let parsed = ExportOptions { razor_namespace };
-    let files = rpt_export_core::export_loaded(&loaded, exporter_id, &parsed)?;
-    serde_json::to_string(&files).map_err(|err| format!("{err}"))
+    let result = match rpt_export_core::export_loaded(&loaded, exporter_id, &parsed) {
+        Ok(result) => result,
+        Err(err) => rpt_export_core::ExportResult {
+            ok: false,
+            files: Vec::new(),
+            warnings: Vec::new(),
+            errors: vec![err.diagnostic()],
+        },
+    };
+    serde_json::to_string(&result).map_err(|err| format!("{err}"))
 }
 
 #[wasm_bindgen]
@@ -73,16 +86,41 @@ mod tests {
         let v1 = export_report_json(V1_SAMPLE, "handlebars", "{}").expect("v1 exports");
         let v2 = export_report_json(&migrated_v2_json(), "handlebars", "{}").expect("v2 exports");
         assert_eq!(v1, v2, "v1 and migrated v2 must export identical files");
+        let value: serde_json::Value = serde_json::from_str(&v1).expect("result is JSON");
+        assert_eq!(value["ok"], true);
+        assert!(
+            value["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+        );
+        assert_eq!(value["errors"], serde_json::json!([]));
     }
 
     #[test]
     fn facade_accepts_every_exporter_for_v2() {
         let v2 = migrated_v2_json();
         for exporter in ["handlebars", "razor", "liquid", "vue"] {
-            let files = export_report_json(&v2, exporter, "{}")
+            let result = export_report_json(&v2, exporter, "{}")
                 .unwrap_or_else(|err| panic!("{exporter}: {err}"));
-            assert!(files.starts_with('['), "{exporter}: {files}");
+            let value: serde_json::Value = serde_json::from_str(&result).expect("result is JSON");
+            assert_eq!(value["ok"], true, "{exporter}: {result}");
+            assert!(
+                value["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty()),
+                "{exporter}: {result}"
+            );
         }
+    }
+
+    #[test]
+    fn facade_reports_an_unknown_exporter_as_a_structured_error() {
+        let result = export_report_json(&migrated_v2_json(), "nope", "{}")
+            .expect("the request is well-formed");
+        let value: serde_json::Value = serde_json::from_str(&result).expect("result is JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["files"], serde_json::json!([]));
+        assert_eq!(value["errors"][0]["code"], "export.unknown");
     }
 
     #[test]

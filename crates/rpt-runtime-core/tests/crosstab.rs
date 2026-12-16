@@ -1,10 +1,10 @@
 // Crosstab runtime goldens (D014 / WP10, docs/FORMAT.md §Crosstab): the
-// aggregation walk over the row source (dense matrix, first-seen keys, honest
+// aggregation walk over the row source (dense matrix, first-seen keys, empty
 // empty cells, totals flags), the HTML table surfaces (flow + positioned +
 // cells) and the PDF table synthesis — the same render strings everywhere.
 use rpt_core::*;
 use rpt_runtime_core::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn base_ir(layout: Layout) -> ProjectIr {
     let mut ir = ProjectIr {
@@ -123,7 +123,7 @@ fn base_ir(layout: Layout) -> ProjectIr {
 fn data() -> Value {
     // 2×2 dense matrix plus one row the walk has never seen: the arrival
     // order pins Q1 before Q2 and West before East; the West/Q2 combination
-    // stays unobserved (honest empty cell).
+    // stays unobserved (empty cell).
     json!({
         "Sales": [
             { "region": "West", "quarter": "Q1", "amount": 10 },
@@ -163,7 +163,7 @@ fn flow_html_renders_the_dense_matrix_with_totals() {
     // Column totals: Q1 = 35, grand = 76.
     assert!(html.contains("<td>35</td>"), "{html}");
     assert!(html.contains("<td>76</td>"), "{html}");
-    // The unobserved West/Q2 combination renders the honest empty cell —
+    // The unobserved West/Q2 combination renders the empty cell —
     // never a zero.
     assert!(!html.contains("<td>0</td>"), "{html}");
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
@@ -188,28 +188,18 @@ fn row_counting_aggregation_needs_no_measure_path() {
 }
 
 #[test]
-fn missing_row_source_warns_and_renders_empty() {
+fn missing_row_source_fails_the_render() {
     let ir = base_ir(Layout::Flow);
     let result = html(&ir, json!({}));
-    let warning = result
-        .warnings
+    assert!(!result.ok);
+    assert!(result.html.is_empty());
+    let error = result
+        .errors
         .iter()
-        .find(|w| w.code == WarningCode::CrosstabFailed)
-        .expect("the missing row source warns");
-    assert_eq!(warning.node_id, "pivot");
-    assert!(
-        warning.message.contains("not an array"),
-        "{}",
-        warning.message
-    );
-    // The honest empty table still renders (one header row with the corner).
-    assert!(
-        result
-            .html
-            .contains(r#"<table class="rs-crosstab" data-node-id="pivot">"#),
-        "{}",
-        result.html
-    );
+        .find(|w| w.code == rpt_runtime_core::codes::CROSSTAB_FAILED)
+        .expect("the missing row source fails");
+    assert_eq!(error.node_id, "pivot");
+    assert!(error.message.contains("not an array"), "{}", error.message);
 }
 
 #[test]
@@ -272,9 +262,9 @@ fn grid_def_pins_the_cell_borders() {
         .grid = true;
     let result = html(&ir, data());
     assert!(
-        result
-            .html
-            .contains(r#"<table class="rs-crosstab" data-node-id="pivot" style="border-collapse:collapse">"#),
+        result.html.contains(
+            r#"<table class="rs-crosstab" data-node-id="pivot" style="border-collapse:collapse">"#
+        ),
         "{}",
         result.html
     );
@@ -304,12 +294,12 @@ fn grid_def_pins_the_cell_borders() {
 #[test]
 fn suppress_empty_drops_all_empty_rows_and_columns() {
     // Rows/columns whose every cell stayed without a value drop when the
-    // flags are on (Crystal empty-suppression semantics; the honest empty
+    // flags are on (Crystal empty-suppression semantics; the empty
     // cell — never a zero — is the `None` finalize). A `Min` aggregation
     // finalizes null-only buckets to `None`, so "Central" (no amounts
     // anywhere) is the all-empty row and "Q9" (only null measures) the
     // all-empty column; with Sum such buckets finalize to a value and the
-    // keys stay — the suppression rides the honest `None` cells.
+    // keys stay - the suppression rides the empty `None` cells.
     let mut gapped = data();
     let sales = gapped["Sales"].as_array_mut().expect("array");
     sales.push(json!({ "region": "Central", "quarter": "Q1" }));
@@ -327,7 +317,7 @@ fn suppress_empty_drops_all_empty_rows_and_columns() {
         .expect("def")
         .agg = TotalKind::Min;
 
-    // Without the flags the keys stay visible (honest empty cells).
+    // Without the flags the keys stay visible (empty cells).
     let result = html(&ir, gapped.clone());
     assert!(result.html.contains("<td>Central</td>"), "{}", result.html);
     assert!(result.html.contains("<td>Q9</td>"), "{}", result.html);
@@ -347,11 +337,7 @@ fn suppress_empty_drops_all_empty_rows_and_columns() {
         def.suppress_empty_columns = true;
     }
     let result = html(&ir, gapped);
-    assert!(
-        !result.html.contains("<td>Central</td>"),
-        "{}",
-        result.html
-    );
+    assert!(!result.html.contains("<td>Central</td>"), "{}", result.html);
     assert!(!result.html.contains("<td>Q9</td>"), "{}", result.html);
     // The valued keys and their numbers survive the drop.
     assert!(result.html.contains("<td>West</td>"), "{}", result.html);

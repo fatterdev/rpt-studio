@@ -160,10 +160,7 @@ fn flow_v1() -> ProjectIr {
             field_def("item.quarter", FieldType::String),
             field_def("item.sku", FieldType::String),
             Field {
-                format: Some(FieldFormat {
-                    kind: FormatKind::Number,
-                    pattern: "#,##0".to_string(),
-                }),
+                format: Some(FieldFormat::new(FormatKind::Number, "#,##0")),
                 ..field_def("item.qty", FieldType::Number)
             },
         ],
@@ -280,6 +277,8 @@ fn flow_v1() -> ProjectIr {
         grid: false,
         suppress_empty_rows: false,
         suppress_empty_columns: false,
+        row_keys: Vec::new(),
+        col_keys: Vec::new(),
     });
 
     let mut chart = node("chart", NodeKind::Chart);
@@ -290,6 +289,7 @@ fn flow_v1() -> ProjectIr {
             path: "item.qty".to_string(),
             agg: TotalKind::Sum,
         }],
+        empty: false,
     });
 
     let mut barcode = node("code", NodeKind::Barcode);
@@ -313,14 +313,17 @@ fn flow_v1() -> ProjectIr {
                         bold: Some(true),
                         ..Default::default()
                     }),
+                    ..TextRun::plain("")
                 },
                 TextRun {
                     text: "\n".to_string(),
                     style: None,
+                    ..TextRun::plain("")
                 },
                 TextRun {
                     text: "world".to_string(),
                     style: None,
+                    ..TextRun::plain("")
                 },
             ]),
             ..node("rich", NodeKind::Text)
@@ -384,8 +387,15 @@ fn positioned_v1() -> ProjectIr {
             groups: vec![GroupDef {
                 id: "byRegion".to_string(),
                 key_path: "item.region".to_string(),
+                period: None,
                 sort_dir: SortDir::Asc,
                 repeat_header: true,
+                keep_together: None,
+                visible_groups_per_page: None,
+                start_new_page: None,
+                union: None,
+                min_height_to_start_new_page: None,
+                reset_page_number: None,
                 header: Some(
                     node("groupHead", NodeKind::Section)
                         .framed(frame(0.0, 0.0, 90.0, 4.0))

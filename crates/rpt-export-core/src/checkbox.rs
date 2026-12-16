@@ -13,8 +13,8 @@ pub fn checkbox_input_html(checked_slot: &str) -> String {
 
 /// The native checkbox input: `checked` is the caller's slot — the target's
 /// truthiness conditional over the bound path / engine call (leading space
-/// included), or an empty string for an unbound node (honest unchecked box
-/// next to the honest placeholder comment).
+/// included), or an empty string for an unbound node (unchecked box
+/// next to the strict construct error).
 pub fn checkbox_html(id: &str, style_css: &str, checked_slot: &str) -> String {
     let style = if style_css.trim().is_empty() {
         String::new()

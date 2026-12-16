@@ -135,7 +135,7 @@ fn is_strict_base64(payload: &str) -> bool {
     }
     // RFC 4648 padding is conventional; the schema also accepts the unpadded
     // form, so a body of 2/3 mod 4 is legal while a lone trailing char is not.
-    if padding > 0 && payload.len() % 4 != 0 {
+    if padding > 0 && !payload.len().is_multiple_of(4) {
         return false;
     }
     if padding == 0 && payload.len() % 4 == 1 {
@@ -244,11 +244,7 @@ fn sanitized_stem(name: &str) -> Option<String> {
     while out.ends_with('-') {
         out.pop();
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Appends `-2`, `-3`, … before the extension until the path is unique
@@ -317,10 +313,11 @@ impl AssetNameAllocator {
 pub fn collect_referenced_paths(ir: &ProjectIr) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     ir.document.for_each_node(&mut |node| {
-        if let Some(image) = &node.image {
-            if !is_data_uri(&image.source) {
-                out.insert(image.source.clone());
-            }
+        if let Some(image) = &node.image
+            && let Some(source) = &image.source
+            && !is_data_uri(source)
+        {
+            out.insert(source.clone());
         }
     });
     out
@@ -343,20 +340,21 @@ fn externalize_node(
     allocator: &mut AssetNameAllocator,
     files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), ImageSourceError> {
-    if let Some(image) = &mut node.image {
-        if is_data_uri(&image.source) {
-            let ImageSource::DataUri {
-                media_type,
-                payload,
-            } = parse_image_source(&image.source)?
-            else {
-                unreachable!("is_data_uri matched a non-data source")
-            };
-            let bytes = b64::decode(payload).ok_or(ImageSourceError::InvalidBase64)?;
-            let path = allocator.allocate(node.label.as_deref(), media_type, &bytes);
-            files.insert(path.clone(), bytes);
-            image.source = path;
-        }
+    if let Some(image) = &mut node.image
+        && let Some(source) = &image.source
+        && is_data_uri(source)
+    {
+        let ImageSource::DataUri {
+            media_type,
+            payload,
+        } = parse_image_source(source)?
+        else {
+            unreachable!("is_data_uri matched a non-data source")
+        };
+        let bytes = b64::decode(payload).ok_or(ImageSourceError::InvalidBase64)?;
+        let path = allocator.allocate(node.label.as_deref(), media_type, &bytes);
+        files.insert(path.clone(), bytes);
+        image.source = Some(path);
     }
     if let Some(children) = &mut node.children {
         for child in children {
@@ -407,18 +405,19 @@ pub fn embed_images(ir: &mut ProjectIr, files: &BTreeMap<String, Vec<u8>>) -> Em
 }
 
 fn embed_node(node: &mut Node, files: &BTreeMap<String, Vec<u8>>, report: &mut EmbedReport) {
-    if let Some(image) = &mut node.image {
-        if !is_data_uri(&image.source) {
-            match files.get(&image.source) {
-                None => report.missing.push(image.source.clone()),
-                Some(bytes) => match media_type_for_bytes(bytes) {
-                    None => report.unsupported.push(image.source.clone()),
-                    Some(media_type) => {
-                        image.source = format!("data:{media_type};base64,{}", b64::encode(bytes));
-                        report.embedded += 1;
-                    }
-                },
-            }
+    if let Some(image) = &mut node.image
+        && let Some(source) = &image.source
+        && !is_data_uri(source)
+    {
+        match files.get(source) {
+            None => report.missing.push(source.clone()),
+            Some(bytes) => match media_type_for_bytes(bytes) {
+                None => report.unsupported.push(source.clone()),
+                Some(media_type) => {
+                    image.source = Some(format!("data:{media_type};base64,{}", b64::encode(bytes)));
+                    report.embedded += 1;
+                }
+            },
         }
     }
     if let Some(children) = &mut node.children {

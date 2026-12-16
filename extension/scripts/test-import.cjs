@@ -161,6 +161,22 @@ if (!fs.existsSync(crystalSample)) {
 
   const out = JSON.parse(wasm.import_report(bytes, "report.rpt"));
   assertInvariants(out, "ir");
+  // D019 / DM4: the decoded table schema projects into the source models
+  // (array roots with typed columns) and the bindable fields carry modelPath.
+  const modeled = (out.ir.dataSources || []).filter((source) => source.model);
+  check(
+    modeled.length >= 1 &&
+      modeled.every((source) => source.model.root.kind === "array") &&
+      modeled.some((source) =>
+        (out.ir.fields || []).some(
+          (field) =>
+            field.sourceId === source.id &&
+            typeof field.modelPath === "string" &&
+            field.modelPath.startsWith(`${source.model.root.name}.`)
+        )
+      ),
+    "ir: decoded table schema projects into the source model"
+  );
 }
 
 // --- RDL (committed neutral sample) -----------------------------------------
@@ -186,9 +202,9 @@ if (!fs.existsSync(rdlSample)) {
     "ir: tablix mapped to a repeat bound to the Lines dataset"
   );
   check(
-    out.ir.fields.some((f) => f.path === "Qty" && f.type === "number") &&
-      out.ir.fields.some((f) => f.path === "OrderedOn" && f.type === "date") &&
-      out.ir.fields.some((f) => f.path === "Flag" && f.type === "boolean") &&
+    out.ir.fields.some((f) => f.path === "lines.Qty" && f.type === "number") &&
+      out.ir.fields.some((f) => f.path === "lines.OrderedOn" && f.type === "date") &&
+      out.ir.fields.some((f) => f.path === "lines.Flag" && f.type === "boolean") &&
       out.ir.fields.some((f) => f.path === "?Title" && f.type === "string"),
     "ir: field types mapped from TypeName + parameters"
   );
@@ -211,7 +227,23 @@ if (!fs.existsSync(rdlSample)) {
     dataPaths(out.ir).includes("?Title"),
     "ir: parameter expression bound"
   );
-  check(hasLoss(out, "loss.kind.chart", "chart"), "report: dropped objects reported");
+  check(
+    (() => {
+      // D018 / CE6: the empty <Chart Name="QtyChart"/> shell lowers to the
+      // explicit empty chart (no coverage row); a typed diagnostic names the
+      // source gap.
+      let emptyChart = false;
+      walkNodes(out.ir, (node) => {
+        if (node.kind === "chart" && node.chart && node.chart.empty === true) emptyChart = true;
+      });
+      return (
+        emptyChart &&
+        !out.ir.losses.some((l) => l.catalogId === "loss.kind.chart") &&
+        (out.diagnostics || []).some((d) => d.code === "decode.chart-empty")
+      );
+    })(),
+    "report: empty chart shell lowered as an explicit empty chart"
+  );
 }
 
 // --- JRXML (committed neutral sample) ---------------------------------------
@@ -237,9 +269,9 @@ if (!fs.existsSync(jrxmlSample)) {
     "ir: detail band mapped to a repeat bound to the queryString FROM table"
   );
   check(
-    out.ir.fields.some((f) => f.path === "Qty" && f.type === "number") &&
-      out.ir.fields.some((f) => f.path === "OrderedOn" && f.type === "date") &&
-      out.ir.fields.some((f) => f.path === "Flag" && f.type === "boolean") &&
+    out.ir.fields.some((f) => f.path === "orderlines.Qty" && f.type === "number") &&
+      out.ir.fields.some((f) => f.path === "orderlines.OrderedOn" && f.type === "date") &&
+      out.ir.fields.some((f) => f.path === "orderlines.Flag" && f.type === "boolean") &&
       out.ir.fields.some((f) => f.path === "?Title" && f.type === "string"),
     "ir: field types mapped from the class attribute + parameters"
   );
@@ -270,8 +302,22 @@ if (!fs.existsSync(jrxmlSample)) {
     "report: image node lowers (WP9 placement without data, no row)"
   );
   check(
-    hasLoss(out, "loss.data.inference", "'OrderLines'"),
-    "report: FROM-table inference reported"
+    out.ir.fields.some(
+      (f) =>
+        f.path === "orderlines.Qty" &&
+        f.type === "number" &&
+        f.sourceId === "OrderLines" &&
+        f.modelPath === "OrderLines.Qty"
+    ) &&
+      out.ir.dataSources.some(
+        (s) => s.id === "OrderLines" && s.model && s.model.root.kind === "array"
+      ),
+    "ir: dataset fields carry sourceId/modelPath and the source carries its model"
+  );
+  check(
+    !hasLoss(out, "loss.data.inference", "") &&
+      !hasLoss(out, "loss.param.inference", ""),
+    "report: the repeat binds the declared dataset (no inference rows)"
   );
 }
 
@@ -298,8 +344,8 @@ if (!fs.existsSync(birtSample)) {
     "ir: table detail rows mapped to a repeat bound to the Lines data set"
   );
   check(
-    out.ir.fields.some((f) => f.path === "Qty" && f.type === "number") &&
-      out.ir.fields.some((f) => f.path === "OrderedOn" && f.type === "date") &&
+    out.ir.fields.some((f) => f.path === "lines.Qty" && f.type === "number") &&
+      out.ir.fields.some((f) => f.path === "lines.OrderedOn" && f.type === "date") &&
       out.ir.fields.some((f) => f.path === "?Title" && f.type === "string"),
     "ir: field types mapped from dataType + parameters"
   );
@@ -317,7 +363,22 @@ if (!fs.existsSync(birtSample)) {
     dataPaths(out.ir).includes("lines.Qty") && dataPaths(out.ir).includes("lines.Name"),
     "ir: column bindings resolved under the loop alias"
   );
-  check(hasLoss(out, "loss.kind.chart", "carries no chart model"), "report: dropped objects reported");
+  check(
+    (() => {
+      // D018 / CE6: the chart item with no xmlRepresentation lowers to the
+      // explicit empty chart (no coverage row) + the typed diagnostic.
+      let emptyChart = false;
+      walkNodes(out.ir, (node) => {
+        if (node.kind === "chart" && node.chart && node.chart.empty === true) emptyChart = true;
+      });
+      return (
+        emptyChart &&
+        !out.ir.losses.some((l) => l.catalogId === "loss.kind.chart") &&
+        (out.diagnostics || []).some((d) => d.code === "decode.chart-empty")
+      );
+    })(),
+    "report: empty chart shell lowered as an explicit empty chart"
+  );
   check(
     (() => {
       // WP8 (docs/FORMAT.md §Groups): the table group lowers into the
@@ -357,8 +418,8 @@ if (!fs.existsSync(frxSample)) {
     "ir: DataBand mapped to a repeat bound to its DataSource"
   );
   check(
-    out.ir.fields.some((f) => f.path === "Qty" && f.type === "number") &&
-      out.ir.fields.some((f) => f.path === "OrderedOn" && f.type === "date") &&
+    out.ir.fields.some((f) => f.path === "orderlines.Qty" && f.type === "number") &&
+      out.ir.fields.some((f) => f.path === "orderlines.OrderedOn" && f.type === "date") &&
       out.ir.fields.some((f) => f.path === "?Title" && f.type === "string"),
     "ir: field types mapped from DataType + parameters"
   );
@@ -408,8 +469,8 @@ if (!fs.existsSync(mrtSample)) {
     "ir: DataBand mapped to a repeat bound to DataSourceName"
   );
   check(
-    out.ir.fields.some((f) => f.path === "Qty" && f.type === "number") &&
-      out.ir.fields.some((f) => f.path === "OrderedOn" && f.type === "date"),
+    out.ir.fields.some((f) => f.path === "orderlines.Qty" && f.type === "number") &&
+      out.ir.fields.some((f) => f.path === "orderlines.OrderedOn" && f.type === "date"),
     "ir: field types mapped from the column type strings"
   );
   check(
@@ -441,11 +502,16 @@ if (!fs.existsSync(mrtSample)) {
     })(),
     "report: group lowered with its band"
   );
-  // WP5: variable usages resolve individually; the sample's unused `Title`
-  // variable keeps its per-definition Open row (the blanket note is gone).
+  // D018 / CE3: the sample's `Title` variable is a first-class executable
+  // definition (used or not); no Open row survives.
   check(
-    hasLoss(out, "loss.formula.variables", "variable 'Title' is defined but never used"),
-    "report: unused variable definition reported"
+    Array.isArray(out.ir.variables) &&
+      out.ir.variables.some((variable) => variable.name === "Title" && variable.expr && variable.expr.source),
+    "report: unused variable definition preserved"
+  );
+  check(
+    !hasLoss(out, "loss.formula.variables", ""),
+    "report: no variable Open row"
   );
 
   // JSON serialization variant (converted to the XML model).
@@ -465,8 +531,12 @@ if (!fs.existsSync(mrtSample)) {
       "ir (json): alias-prefixed bindings"
     );
     check(
-      hasLoss(jsonOut, "loss.decode.stage", "JSON serialization form converted"),
-      "report (json): conversion reported"
+      !(jsonOut.ir.losses ?? []).some((loss) => String(loss.catalogId ?? "").startsWith("loss.decode")),
+      "report (json): no decode coverage row"
+    );
+    check(
+      !(jsonOut.diagnostics ?? []).some((d) => d.code === "decode.stage"),
+      "report (json): the JSON stage is implemented, not a diagnostic"
     );
   }
 }
@@ -496,6 +566,26 @@ if (!fs.existsSync(repxSample)) {
   check(
     dataPaths(out.ir).includes("employees.Floor"),
     "ir: ExpressionBindings resolved with the loop alias prefix"
+  );
+  check(
+    (() => {
+      // CE2: the relation path stays whole and the model sample (the designer
+      // Data view source) carries the nested object, so the binding executes.
+      const office = out.ir.fields.find(
+        (f) => f.path === "employees.Person.Office"
+      );
+      const sample = JSON.parse(wasm.model_sample_data(JSON.stringify(out.ir)));
+      return (
+        !!office &&
+        office.sourceId === "Employees" &&
+        office.modelPath === "Employees.Person.Office" &&
+        Array.isArray(sample.Employees) &&
+        typeof sample.Employees[0].Person.Office === "string" &&
+        !out.ir.losses.some((l) => l.catalogId === "loss.data.relations") &&
+        !out.ir.losses.some((l) => l.catalogId === "loss.param.inference")
+      );
+    })(),
+    "ir: relation path bound with sourceId/modelPath and a nested model sample"
   );
   check(out.ir.pageSetup.showPageNumbers === undefined, "ir: XRPageInfo → showPageNumbers");
   check(

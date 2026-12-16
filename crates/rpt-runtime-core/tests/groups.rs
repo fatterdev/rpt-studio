@@ -8,8 +8,8 @@ use rpt_core::{
     NodeId, NodeKind, PageSetup, PageSize, ProjectIr, Repeat, SortDir, TotalDef, TotalKind,
     TotalScope,
 };
-use rpt_runtime_core::{render_to_html, render_to_pdf, RenderOptions, WarningCode};
-use serde_json::{json, Value};
+use rpt_runtime_core::{RenderOptions, render_to_html, render_to_pdf};
+use serde_json::json;
 
 fn frame(x: f64, y: f64, w: f64, h: f64) -> Frame {
     Frame::new(
@@ -36,20 +36,14 @@ fn node(id: &str, kind: NodeKind) -> Node {
         barcode: None,
         crosstab: None,
         chart: None,
-        
     }
 }
 
 trait NodeEdit {
-    fn with_text(self, text: &str) -> Self;
     fn with_children(self, children: Vec<Node>) -> Self;
 }
 
 impl NodeEdit for Node {
-    fn with_text(mut self, text: &str) -> Self {
-        self.text = Some(text.to_string());
-        self
-    }
     fn with_children(mut self, children: Vec<Node>) -> Self {
         self.children = Some(children);
         self
@@ -150,8 +144,7 @@ fn grouped_repeat(
     sku_binding: bool,
 ) -> (Node, Repeat, Vec<Binding>) {
     let mut bindings = Vec::new();
-    let mut row_children =
-        vec![node("skuField", NodeKind::Field).framed(frame(0.0, 0.0, 40.0, 6.0))];
+    let row_children = vec![node("skuField", NodeKind::Field).framed(frame(0.0, 0.0, 40.0, 6.0))];
     if sku_binding {
         bindings.push(Binding {
             node_id: NodeId::new("skuField").unwrap(),
@@ -183,8 +176,15 @@ fn group(
     rpt_core::GroupDef {
         id: id.to_string(),
         key_path: key_path.to_string(),
+        period: None,
         sort_dir,
         repeat_header,
+        keep_together: None,
+        visible_groups_per_page: None,
+        start_new_page: None,
+        union: None,
+        min_height_to_start_new_page: None,
+        reset_page_number: None,
         header,
         footer,
     }
@@ -607,18 +607,22 @@ fn group_totals_resolve_per_instance() {
     assert!(out.html.contains(">3<"), "East sums to 3\n{}", out.html);
     assert!(out.html.contains(">30<"), "West sums to 30\n{}", out.html);
     assert!(!out.html.contains("group scope"));
-    assert!(!out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnresolvedTotal));
+    assert!(
+        !out.warnings
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::TOTAL_FAILED)
+    );
     // The engine exposes the report-scope value too (host facade parity).
     let computed = rpt_runtime_core::compute_totals(&ir, &data);
     assert_eq!(computed.values.get("tQtyReport"), Some(&json!(33)));
-    // Group scope stays unresolved in the non-paginated facade (honest).
-    assert!(computed
-        .warnings
-        .iter()
-        .any(|w| w.node_id == "groupTotal" && w.code == WarningCode::UnresolvedTotal));
+    // Group scope stays unresolved in the non-paginated facade.
+    assert!(
+        computed
+            .warnings
+            .iter()
+            .any(|w| w.node_id == "groupTotal"
+                && w.code == rpt_runtime_core::codes::TOTAL_UNRESOLVED)
+    );
     // PDF parity: the per-instance values print in the content stream.
     let pdf = render_to_pdf(&ir, &data, &RenderOptions::default()).unwrap();
     let text = String::from_utf8_lossy(&pdf.bytes);
@@ -646,6 +650,13 @@ fn nested_repeat_with_groups_renders_flat_with_warning() {
     nested.children = Some(vec![repeat_node]);
     ir.bindings = bindings;
     ir.repeats = vec![repeat];
+    ir.repeats.push(Repeat {
+        node_id: NodeId::new("nestedRows").unwrap(),
+        collection_path: "items".to_string(),
+        alias: "outer".to_string(),
+        groups: Vec::new(),
+        filter: None,
+    });
     ir.document
         .children
         .as_mut()
@@ -658,19 +669,20 @@ fn nested_repeat_with_groups_renders_flat_with_warning() {
         { "region": "West", "sku": "b1" },
     ]});
     let out = render_to_html(&ir, &data, &RenderOptions::default()).unwrap();
+    assert!(!out.ok);
     assert!(
-        out.warnings
+        out.errors
             .iter()
-            .any(|w| w.code == WarningCode::GroupsUnsupported),
+            .any(|w| w.code == rpt_runtime_core::codes::GROUPS_UNSUPPORTED),
         "{:?}",
-        out.warnings
+        out.errors
     );
-    // The band never prints (rows render flat, honestly).
+    // The band never prints (rows render flat, with the documented warning).
     assert_eq!(out.html.matches("data-node-id=\"groupHead\"").count(), 0);
 }
 
 #[test]
-fn totals_without_matching_group_key_stay_honest() {
+fn totals_without_matching_group_key_stay_unresolved() {
     let mut ir = ir_with_page(80);
     let footer = band_section(
         "groupFoot",
@@ -704,12 +716,13 @@ fn totals_without_matching_group_key_stay_honest() {
         { "region": "East", "sku": "a1", "qty": 1 },
     ]});
     let out = render_to_html(&ir, &data, &RenderOptions::default()).unwrap();
-    // The resetOn names no group key: the placeholder renders + the warning.
+    // The resetOn names no group key: the render fails with a structured error.
+    assert!(!out.ok);
     assert!(
-        out.warnings
+        out.errors
             .iter()
-            .any(|w| w.code == WarningCode::UnresolvedTotal),
+            .any(|w| w.code == rpt_runtime_core::codes::TOTAL_FAILED),
         "{:?}",
-        out.warnings
+        out.errors
     );
 }

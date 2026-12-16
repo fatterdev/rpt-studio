@@ -11,7 +11,7 @@
 //!
 //! The v2 asset model is hybrid (`image.source` = reportset-relative path or
 //! `data:` URI): embedded sources stay inline, external sources resolve from
-//! the caller's `path -> bytes` map, and a missing file degrades to the honest
+//! the caller's `path -> bytes` map, and a missing file degrades to the typed
 //! empty box + `missingAsset` warning (never a broken render).
 //!
 //! v2 metadata without evaluation semantics in this WP stays out of the
@@ -31,7 +31,9 @@ use rpt_core::{
 };
 use serde_json::Value;
 
-use crate::render::{RenderError, RenderOptions, RenderResult, RuntimeWarning, WarningCode};
+use crate::render::{
+    Diagnostic, RenderError, RenderOptions, RenderResult, codes, split_diagnostics,
+};
 use crate::{ComputeTotalsResult, PdfRenderResult};
 
 /// A runtime-ready template: the v1-shaped execution document adapted from the
@@ -40,6 +42,25 @@ use crate::{ComputeTotalsResult, PdfRenderResult};
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeTemplate {
     ir: ProjectIr,
+    /// First-class variables of the v2 source (D018 / CE3); the legacy
+    /// adapter has no slot for them, so the template keeps them here.
+    variables: Vec<core_v2::VariableDef>,
+    /// The CE3 visual kinds (gauge/sparkline/map) of the v2 source: the
+    /// frozen v1 node model has no payload slot, so the render substitutes
+    /// them into the resolved tree by node id.
+    special_kinds: std::collections::HashMap<String, core_v2::Node>,
+    /// The binding paths the data model declares required (D019): an absent
+    /// required value fails the render, an absent optional value renders the
+    /// explicit empty value with a `value.missing` warning (D018 / CE5).
+    required: std::collections::HashSet<String>,
+    /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles) of
+    /// the v2 source keyed by node id: the adapted v1 model has no slot for
+    /// them, so the render attaches them to the resolved tree.
+    style_when: std::collections::HashMap<String, Vec<core_v2::StyleWhenRule>>,
+    /// Section id → outline title (v2 label, first text or role; D020 / WP41).
+    labels: BTreeMap<String, String>,
+    /// `meta.author` of the v2 source (PDF `/Author`).
+    author: Option<String>,
     warnings: Vec<Finding>,
 }
 
@@ -78,6 +99,12 @@ impl RuntimeTemplate {
     pub fn from_v1(ir: ProjectIr) -> Self {
         Self {
             ir,
+            variables: Vec::new(),
+            special_kinds: std::collections::HashMap::new(),
+            required: std::collections::HashSet::new(),
+            style_when: std::collections::HashMap::new(),
+            labels: BTreeMap::new(),
+            author: None,
             warnings: Vec::new(),
         }
     }
@@ -85,6 +112,36 @@ impl RuntimeTemplate {
     /// The v1-shaped execution document the render engine consumes.
     pub fn ir(&self) -> &ProjectIr {
         &self.ir
+    }
+
+    /// The v2 first-class variables (D018 / CE3).
+    pub fn variables(&self) -> &[core_v2::VariableDef] {
+        &self.variables
+    }
+
+    /// The v2 CE3 visual kinds (gauge/sparkline/map) keyed by node id.
+    pub fn special_kinds(&self) -> &std::collections::HashMap<String, core_v2::Node> {
+        &self.special_kinds
+    }
+
+    /// The binding paths the data model declares required (D019).
+    pub fn required(&self) -> &std::collections::HashSet<String> {
+        &self.required
+    }
+
+    /// The v2 conditional-style rules (PR5) keyed by node id.
+    pub fn style_when(&self) -> &std::collections::HashMap<String, Vec<core_v2::StyleWhenRule>> {
+        &self.style_when
+    }
+
+    /// The section id → outline title map (D020 / WP41).
+    pub fn labels(&self) -> &BTreeMap<String, String> {
+        &self.labels
+    }
+
+    /// The v2 `meta.author` (PDF `/Author`).
+    pub fn author(&self) -> Option<&str> {
+        self.author.as_deref()
     }
 
     /// Non-fatal findings from the v2 reader (unknown additive properties and
@@ -102,38 +159,95 @@ impl RuntimeTemplate {
             assets.entry(path.clone()).or_insert_with(|| bytes.clone());
         }
         let ir = adapt(&loaded.ir, &assets);
+        let mut labels = BTreeMap::new();
+        collect_section_labels(&loaded.ir.document, &mut labels);
+        let mut special_kinds = std::collections::HashMap::new();
+        let mut style_when = std::collections::HashMap::new();
+        loaded.ir.document.for_each_node(&mut |node| {
+            if matches!(
+                node.kind,
+                rpt_core::NodeKind::Gauge | rpt_core::NodeKind::Sparkline | rpt_core::NodeKind::Map
+            ) {
+                special_kinds.insert(node.id.to_string(), node.clone());
+            }
+            if !node.style_when.is_empty() {
+                style_when.insert(node.id.to_string(), node.style_when.clone());
+            }
+        });
         Self {
             ir,
+            variables: loaded.ir.variables.clone(),
+            special_kinds,
+            required: core_v2::required_field_paths(&loaded.ir),
+            style_when,
+            labels,
+            author: loaded.ir.meta.author.clone(),
             warnings: loaded.warnings,
         }
     }
 }
 
 /// Renders a loaded template to HTML (`renderToHtml` for `"0"`, `"1"` and
-/// `"2"` sources). Load warnings ride first, then the evaluation warnings.
+/// `"2"` sources). Load diagnostics ride first, then the evaluation ones; a
+/// load-time construct error (unknown enum from a newer producer) fails the
+/// render (D018 / CE5).
 pub fn render_template_to_html(
     template: &RuntimeTemplate,
     data: &Value,
     options: &RenderOptions,
 ) -> Result<RenderResult, RenderError> {
-    let mut result = crate::render::render_to_html(&template.ir, data, options)?;
-    let mut warnings = load_warnings(template);
-    warnings.append(&mut result.warnings);
+    let mut result = crate::render::render_to_html_with_kinds_and_styles(
+        &template.ir,
+        data,
+        options,
+        template.variables(),
+        template.special_kinds(),
+        template.required(),
+        template.style_when(),
+    )?;
+    let mut diagnostics = load_diagnostics(template);
+    diagnostics.append(&mut result.warnings);
+    diagnostics.append(&mut result.errors);
+    let (warnings, errors) = split_diagnostics(diagnostics);
+    result.ok = errors.is_empty();
+    result.html = if result.ok {
+        result.html
+    } else {
+        String::new()
+    };
     result.warnings = warnings;
+    result.errors = errors;
     Ok(result)
 }
 
 /// Renders a loaded template to byte-direct PDF (same evaluation contract and
-/// warnings as [`render_template_to_html`]).
+/// diagnostics as [`render_template_to_html`]).
 pub fn render_template_to_pdf(
     template: &RuntimeTemplate,
     data: &Value,
     options: &RenderOptions,
 ) -> Result<PdfRenderResult, RenderError> {
-    let mut result = crate::render_to_pdf(&template.ir, data, options)?;
-    let mut warnings = load_warnings(template);
-    warnings.append(&mut result.warnings);
+    let mut result = crate::render_to_pdf_with_kinds_and_styles(
+        &template.ir,
+        data,
+        options,
+        template.variables(),
+        template.special_kinds(),
+        template.required(),
+        template.style_when(),
+        Some(template.labels()),
+        template.author(),
+    )?;
+    let mut diagnostics = load_diagnostics(template);
+    diagnostics.append(&mut result.warnings);
+    diagnostics.append(&mut result.errors);
+    let (warnings, errors) = split_diagnostics(diagnostics);
+    result.ok = errors.is_empty();
+    if !result.ok {
+        result.bytes.clear();
+    }
     result.warnings = warnings;
+    result.errors = errors;
     Ok(result)
 }
 
@@ -141,27 +255,126 @@ pub fn render_template_to_pdf(
 /// calls resolve against). Load warnings ride first, like the render surfaces.
 pub fn compute_template_totals(template: &RuntimeTemplate, data: &Value) -> ComputeTotalsResult {
     let mut result = crate::compute_totals(&template.ir, data);
-    let mut warnings = load_warnings(template);
+    let mut warnings = load_diagnostics(template)
+        .into_iter()
+        .filter(Diagnostic::is_warning)
+        .collect::<Vec<_>>();
     warnings.append(&mut result.warnings);
     result.warnings = warnings;
     result
 }
 
-fn load_warnings(template: &RuntimeTemplate) -> Vec<RuntimeWarning> {
+/// Section id → outline title: the v2 label, the first text or the inert role
+/// (D020 / WP41). Page-header/footer sections are stamps, not bookmarks.
+fn collect_section_labels(node: &core_v2::Node, out: &mut BTreeMap<String, String>) {
+    if node.kind == rpt_core::NodeKind::Section {
+        let title = node
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string)
+            .or_else(|| first_text_v2(node))
+            .or_else(|| node.role.as_ref().map(role_label).map(str::to_string));
+        if let Some(title) = title {
+            out.insert(node.id.to_string(), title);
+        }
+    }
+    for child in node.children.iter().flatten() {
+        collect_section_labels(child, out);
+    }
+    if let Some(table) = &node.table {
+        for row in &table.rows {
+            for cell in &row.cells {
+                for child in &cell.children {
+                    collect_section_labels(child, out);
+                }
+            }
+        }
+    }
+}
+
+fn first_text_v2(node: &core_v2::Node) -> Option<String> {
+    if node.kind == rpt_core::NodeKind::Text
+        && let Some(text) = node
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    {
+        return Some(text.to_string());
+    }
+    for child in node.children.iter().flatten() {
+        if let Some(text) = first_text_v2(child) {
+            return Some(text);
+        }
+    }
+    if let Some(table) = &node.table {
+        for row in &table.rows {
+            for cell in &row.cells {
+                for child in &cell.children {
+                    if let Some(text) = first_text_v2(child) {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn role_label(role: &core_v2::Role) -> &'static str {
+    match role {
+        core_v2::Role::PageHeader => "Page header",
+        core_v2::Role::PageFooter => "Page footer",
+        core_v2::Role::ReportHeader => "Report header",
+        core_v2::Role::ReportFooter => "Report footer",
+        core_v2::Role::GroupHeader => "Group header",
+        core_v2::Role::GroupFooter => "Group footer",
+        core_v2::Role::Detail => "Detail",
+        core_v2::Role::Other(_) => "Section",
+    }
+}
+
+/// Maps the v2 reader findings to the diagnostic contract (D018 / CE5):
+/// unknown additive properties stay warnings (forward-compatible read);
+/// unknown enum values that drive execution are `enum.unsupported` errors —
+/// the render fails instead of applying a placeholder fallback.
+fn load_diagnostics(template: &RuntimeTemplate) -> Vec<Diagnostic> {
     template
         .warnings
         .iter()
-        .map(|finding| RuntimeWarning {
-            node_id: finding.node_id.clone().unwrap_or_default(),
-            code: if finding.code == "property.unknown" {
-                WarningCode::UnknownProperty
-            } else {
-                WarningCode::UnsupportedValue
-            },
-            message: match &finding.path {
+        .map(|finding| {
+            let message = match &finding.path {
                 Some(path) => format!("{}: {} ({path})", finding.code, finding.message),
                 None => format!("{}: {}", finding.code, finding.message),
-            },
+            };
+            let diagnostic = if finding.code == "property.unknown" {
+                Diagnostic::warning(codes::PROPERTY_UNKNOWN, message)
+            } else if finding.code == "node.unknown-role" || finding.code.starts_with("behavior.") {
+                // Inert provenance/behavior metadata: no execution semantics
+                // (the documented default behavior applies).
+                Diagnostic::warning(codes::ROLE_UNKNOWN, message)
+            } else if finding.code == "chart.empty" {
+                // D018 / CE6: the explicit empty chart renders the bare axes;
+                // the source gap is a warning, not a construct error.
+                Diagnostic::warning(codes::CHART_EMPTY, message)
+            } else if finding.severity == core_v2::Severity::Error {
+                Diagnostic::error(codes::TEMPLATE_INVALID, message)
+            } else {
+                // Every other v2 reader warning is an unknown enum value that
+                // drives execution (barcode symbology, chart kind, condition
+                // operator, field type, format kind, total kind/scope, ...).
+                Diagnostic::error(codes::ENUM_UNSUPPORTED, message)
+            };
+            let diagnostic = match &finding.node_id {
+                Some(node_id) => diagnostic.at_node(node_id.clone()),
+                None => diagnostic,
+            };
+            match &finding.path {
+                Some(path) => diagnostic.at_path(path.clone()),
+                None => diagnostic,
+            }
         })
         .collect()
 }
@@ -287,26 +500,40 @@ impl Adapter<'_> {
             }),
         };
         if let Some(image) = &node.image {
-            out.asset_id = self.image(&image.source);
+            out.asset_id = match (&image.source, &image.path) {
+                (Some(source), _) => self.image(source),
+                (None, Some(path)) => {
+                    Some(format!("{}{path}", rpt_core::v2::IMAGE_DATA_PATH_PREFIX))
+                }
+                (None, None) => None,
+            };
+            // A declared external source with no bytes keeps a marker so the
+            // renderer reports `image.asset` instead of treating it as a
+            // placement without a source (D018 / CE5).
+            if out.asset_id.is_none()
+                && let Some(source) = &image.source
+            {
+                out.asset_id = Some(format!("missing-asset:{source}"));
+            }
         }
         // An unknown additive symbology is warned by the reader; the value is
-        // not bound so the closed v1 renderer draws the honest empty box
+        // not bound so the closed v1 renderer draws the empty box
         // (`barcodeFailed`) instead of guessing Code 128.
         let unsupported_barcode = matches!(
             &node.barcode,
             Some(def) if matches!(def.symbology, core_v2::BarcodeSymbology::Other(_))
         );
-        if let Some(data) = &node.data {
-            if !unsupported_barcode {
-                let field_path = data.field_path.clone().unwrap_or_default();
-                let expr = data.expr.as_ref().and_then(supported_expr);
-                if !field_path.trim().is_empty() || expr.is_some() {
-                    self.bindings.push(Binding {
-                        node_id: out.id.clone(),
-                        field_path,
-                        expr,
-                    });
-                }
+        if let Some(data) = &node.data
+            && !unsupported_barcode
+        {
+            let field_path = data.field_path.clone().unwrap_or_default();
+            let expr = data.expr.as_ref().and_then(supported_expr);
+            if !field_path.trim().is_empty() || expr.is_some() {
+                self.bindings.push(Binding {
+                    node_id: out.id.clone(),
+                    field_path,
+                    expr,
+                });
             }
         }
         if let Some(total_id) = &node.total_id {
@@ -372,8 +599,15 @@ impl Adapter<'_> {
                 .map(|group| GroupDef {
                     id: group.id.clone(),
                     key_path: group.key_path.clone(),
+                    period: group.period,
                     sort_dir: group.sort_dir.clone(),
                     repeat_header: group.repeat_header,
+                    keep_together: group.keep_together,
+                    visible_groups_per_page: group.visible_groups_per_page,
+                    start_new_page: group.start_new_page,
+                    union: group.union,
+                    min_height_to_start_new_page: group.min_height_to_start_new_page.clone(),
+                    reset_page_number: group.reset_page_number,
                     header: group.header.as_ref().map(|band| self.node(band)),
                     footer: group.footer.as_ref().map(|band| self.node(band)),
                 })
@@ -384,7 +618,7 @@ impl Adapter<'_> {
 
     /// Resolves one hybrid `image.source` to an `assets[]` entry (embedded
     /// data URI or external bytes). A missing external file stays `None` — the
-    /// renderer emits the honest empty box + `missingAsset`.
+    /// renderer emits the empty box + `missingAsset`.
     fn image(&mut self, source: &str) -> Option<String> {
         if let Some(id) = self.asset_ids.get(source) {
             return Some(id.clone());
@@ -460,6 +694,8 @@ fn adapt_field(field: &core_v2::Field) -> Field {
             Some(FieldFormat {
                 kind,
                 pattern: format.pattern.clone(),
+                suppress_if_zero: format.suppress_if_zero,
+                reverse_sign: format.reverse_sign,
             })
         }),
         prompt: field.prompt.clone(),
@@ -474,7 +710,7 @@ fn adapt_chart(chart: &core_v2::ChartDef) -> Option<ChartDef> {
         core_v2::ChartKind::Line => ChartKind::Line,
         core_v2::ChartKind::Pie => ChartKind::Pie,
         // Additive kinds are warned by the reader; dropping the def makes the
-        // closed v1 renderer draw its honest empty placeholder + `chartFailed`
+        // closed v1 renderer draw its empty placeholder + `chartFailed`
         // instead of guessing a bar chart.
         core_v2::ChartKind::Other(_) => return None,
     };
@@ -489,6 +725,7 @@ fn adapt_chart(chart: &core_v2::ChartDef) -> Option<ChartDef> {
                 agg: series.agg.clone(),
             })
             .collect(),
+        empty: chart.empty,
     })
 }
 

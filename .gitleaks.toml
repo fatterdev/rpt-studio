@@ -1,0 +1,42 @@
+# Secret-scan policy (PR7). Run:
+#   gitleaks detect --source . --no-git --redact --config .gitleaks.toml
+#
+# Default gitleaks rules stay enabled. The allowlists below cover generated
+# build output (never committed) and the intentional password-redaction
+# fixtures that assert `Password=`/`Pwd=` never reach a serialized surface.
+title = "rpt-studio secret scan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Generated output and local build trees (not source)"
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)target/''',
+  '''(^|/)extension/vendor/''',
+  '''(^|/)extension/runtime/wasm/''',
+  '''(^|/)extension/runtime/dist/''',
+  '''(^|/)extension/webview/dist/''',
+  '''(^|/)extension/dist/''',
+  '''(^|/)\.git/''',
+  '''(^|/)release/''',
+  '''\.vsix$''',
+  '''\.wasm$''',
+]
+
+[[allowlists]]
+description = "Intentional connection-string redaction fixtures"
+condition = "AND"
+paths = [
+  '''^extension/scripts/test-lossLedger\.cjs$''',
+  '''^extension/scripts/test-diagnostics\.mjs$''',
+  '''^extension/scripts/test-redaction\.mjs$''',
+  '''^extension/scripts/test-mcp\.cjs$''',
+  '''^crates/rpt-import-core/tests/fidelity\.rs$''',
+  '''^crates/rpt-import-core/src/v2build\.rs$''',
+  '''^crates/rpt-core/src/redact\.rs$''',
+  '''^samples/''',
+  '''^docs/''',
+]
+regexes = ['''(?i)(password|pwd)\s*=''']

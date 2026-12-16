@@ -72,10 +72,32 @@ fn ir_with_checkboxes() -> ProjectIr {
     ir.document.children = Some(vec![
         Node::checkbox("paidBox").unwrap(),
         Node::checkbox("flagBox").unwrap(),
-        Node::checkbox("unboundBox").unwrap(),
     ]);
     ir.validate().expect("checkbox fixture validates");
     ir
+}
+
+/// D018 / CE5: a checkbox without a binding fails the export.
+#[test]
+fn unbound_checkbox_fails_the_export() {
+    let mut ir = ir_with_checkboxes();
+    ir.document
+        .children
+        .as_mut()
+        .expect("children")
+        .push(Node::checkbox("unboundBox").unwrap());
+    ir.validate().expect("fixture validates");
+    let result = export(&ir, "handlebars", &ExportOptions::default()).expect("request is valid");
+    assert!(!result.ok);
+    assert!(result.files.is_empty());
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|d| d.code == "checkbox.failed" && d.node_id == "unboundBox"),
+        "{:?}",
+        result.errors
+    );
 }
 
 fn templates(target: &str) -> String {
@@ -104,14 +126,6 @@ fn handlebars_emits_the_truthiness_conditional() {
         checkbox_input(&hbs, "flagBox").contains("{{#if (rs-expr \"flagBox\")}}checked{{/if}}"),
         "the script binding speaks the engine call, {hbs}"
     );
-    assert!(
-        hbs.contains("<!-- rpt-studio: checkbox \"unboundBox\" is not bound to a data field -->"),
-        "{hbs}"
-    );
-    assert!(
-        !checkbox_input(&hbs, "unboundBox").contains("checked"),
-        "an unbound box is honest unchecked, {hbs}"
-    );
 }
 
 #[test]
@@ -125,10 +139,6 @@ fn razor_emits_the_truthiness_ternary() {
     assert!(
         checkbox_input(&razor, "flagBox")
             .contains("@(Model.Expressions[\"flagBox\"] is true ? \" checked\" : \"\")"),
-        "{razor}"
-    );
-    assert!(
-        razor.contains("@* rpt-studio: checkbox \"unboundBox\" is not bound to a data field *@"),
         "{razor}"
     );
 }
@@ -145,11 +155,6 @@ fn liquid_emits_the_if_tag() {
             .contains("{% if expressions[\"flagBox\"] %} checked{% endif %}"),
         "{liquid}"
     );
-    assert!(
-        liquid
-            .contains("<!-- rpt-studio: checkbox \"unboundBox\" is not bound to a data field -->"),
-        "{liquid}"
-    );
 }
 
 #[test]
@@ -161,10 +166,6 @@ fn vue_emits_the_checked_binding() {
     );
     assert!(
         checkbox_input(&vue, "flagBox").contains(":checked=\"expressions['flagBox']\""),
-        "{vue}"
-    );
-    assert!(
-        vue.contains("<!-- rpt-studio: checkbox \"unboundBox\" is not bound to a data field -->"),
         "{vue}"
     );
 }

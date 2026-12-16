@@ -1,4 +1,4 @@
-// Paginated WYSIWYG canvas: renders IR → HTML (shared renderer)
+// Paginated WYSIWYG canvas (REWRITE-PLAN d3): renders IR → HTML (shared renderer)
 // → Paged.js page sheets, with a selection/interaction overlay on top.
 //
 // Invariants (§4):
@@ -10,8 +10,26 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Previewer, registerHandlers } from "pagedjs";
-import { CanvasOp, findNode, isContainerNode } from "../../../src/canvasOps";
-import { IrNode, ProjectIR, ROOT_NODE_ID, pageSetupCss } from "../../../src/ir";
+import { CanvasOp, findNode, isContainerNode, locateNode } from "../../../src/canvasOps";
+import {
+  IrFrame,
+  IrNode,
+  ProjectIR,
+  ROOT_NODE_ID,
+  pageContentSizeMm,
+  pageSetupCss,
+} from "../../../src/ir";
+import {
+  MODEL_MIME,
+  ModelDragPayload,
+  ModelSourceTree,
+  defaultAlias,
+  modelSources,
+  parseModelDragPayload,
+  planModelInsertion,
+  relativePathInRepeat,
+  repeatModel,
+} from "../../../src/modelTree";
 import { renderIrToHtml, renderPositionedToHtml, exprEvaluatorReady } from "../shared/renderIr";
 import { ensureExprEvaluator } from "../shared/runtimeClient";
 import { PageTokensHandler } from "../../../runtime/src/pageTokens";
@@ -19,6 +37,7 @@ import { CanvasPrecisionLayer, RULER_STRIP_PX, cssEscape, type PrecisionConfig }
 import { CanvasInteractions, type MenuItem } from "./interactions";
 import { CanvasInsertionBars, type InsertTarget } from "./insertion";
 import { CanvasInlineText } from "./inlineText";
+import { FieldsPanel } from "./fieldsPanel";
 import { ZOOM_STEP, canvasZoom, clampZoom, setCanvasZoom } from "./zoom";
 import { kindName, setDesignerLocale, t } from "./strings";
 import "../shared/tokens.css";
@@ -38,7 +57,16 @@ export interface CanvasProblem {
 }
 
 interface HostMessage {
-  type: "load" | "ir" | "precision" | "mode" | "reveal" | "selectBlock" | "problems";
+  type:
+    | "load"
+    | "ir"
+    | "precision"
+    | "mode"
+    | "reveal"
+    | "selectBlock"
+    | "problems"
+    | "model"
+    | "assets";
   ir?: ProjectIR;
   precision?: unknown;
   mode?: "design" | "data";
@@ -52,6 +80,8 @@ interface HostMessage {
   locale?: string;
   /** Validation findings with a node hint (inline markers). */
   problems?: CanvasProblem[];
+  /** DM3: the declared data model as a designer tree. */
+  model?: ModelSourceTree[];
 }
 
 type CanvasMessage =
@@ -60,9 +90,21 @@ type CanvasMessage =
   | { type: "edit"; op: CanvasOp }
   | { type: "save" }
   | { type: "history"; dir: "undo" | "redo" }
+  | { type: "pickImage"; id: string }
   | { type: "command"; command: string; detail?: string }
   // Insertion gesture (WP25): the gap slot (flow) or the anchor block.
-  | { type: "insertHere"; parentId?: string | null; index?: number | null; anchorId?: string };
+  | { type: "insertHere"; parentId?: string | null; index?: number | null; anchorId?: string }
+  // DM3: a Fields panel keyboard/double-click insert (the host resolves scope).
+  | { type: "insertModel"; kind: "field" | "collection"; path: string }
+  // DM3: a Fields panel drop: the gesture owns the slot and positioned frame.
+  | {
+      type: "insertModelAt";
+      kind: "field" | "collection";
+      path: string;
+      parentId: string | null;
+      index: number | null;
+      frame?: IrFrame;
+    };
 
 const RECHUNK_DEBOUNCE_MS = 150;
 const PENDING_EDIT_TIMEOUT_MS = 1000;
@@ -157,16 +199,38 @@ const SHEET_SCOPE = ".rs-sheets";
 
 function clearSelectionMarkers(): void {
   document.querySelectorAll(`${SHEET_SCOPE} .rs-selected`).forEach((el) => el.classList.remove("rs-selected"));
-  document.querySelectorAll(`${SHEET_SCOPE} .rs-block-badge`).forEach((el) => el.remove());
+  document
+    .querySelectorAll(`${SHEET_SCOPE} .rs-block-badge, ${SHEET_SCOPE} .rs-image-pick`)
+    .forEach((el) => el.remove());
 }
 
-function paintSelection(id: string | null): void {
+function paintSelection(
+  id: string | null,
+  onPickImage?: (id: string) => void
+): void {
   clearSelectionMarkers();
   if (!id) {
     return;
   }
   document.querySelectorAll(`${SHEET_SCOPE} [data-rs-id="${cssEscape(id)}"]`).forEach((el) => {
     el.classList.add("rs-selected");
+    // D020 / WP33: an empty Image block offers the picker in place (the box
+    // is a state, not a dead end). The button stops the pointer gesture so
+    // clicking it never re-selects or drags.
+    if (el.classList.contains("rs-image--empty") && onPickImage) {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "rs-image-pick";
+      pick.textContent = t("chooseImage");
+      pick.addEventListener("pointerdown", (event) => event.stopPropagation());
+      pick.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onPickImage(id);
+      });
+      el.appendChild(pick);
+      return;
+    }
     const badge = document.createElement("span");
     badge.className = "rs-block-badge";
     badge.textContent = el.getAttribute("data-rs-kind") ?? "block";
@@ -218,6 +282,129 @@ function nodeLabel(node: IrNode | undefined, fallback: string): string {
   return fallback;
 }
 
+// ── Fields panel drops (D019 / DM3) ──────────────────────────────────────────
+
+/** The drop-target highlight class (a dashed outline on the hovered block). */
+const MODEL_DROP_CLASS = "rs-drop-target";
+const DROP_FIELD_SIZE = { width: 40, height: 8 };
+const DROP_REPEAT_SIZE = { width: 80, height: 24 };
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function clampMm(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+/** The chunked sheet block under the pointer (never the hidden source tree). */
+function dropTargetAt(clientX: number, clientY: number): HTMLElement | null {
+  const element = document.elementFromPoint(clientX, clientY) as Element | null;
+  const block = element?.closest("[data-rs-id]") as HTMLElement | null;
+  return block && block.closest(SHEET_SCOPE) ? block : null;
+}
+
+/** The flow gap the pointer is over: before/after the hovered block. */
+function flowSlotFor(
+  target: HTMLElement | null,
+  clientY: number
+): { parentId: string | null; index: number | null } {
+  if (!target) {
+    return { parentId: null, index: null };
+  }
+  const rect = target.getBoundingClientRect();
+  const after = clientY > rect.top + rect.height / 2;
+  const parent = target.getAttribute("data-rs-parent");
+  const parentId = !parent || parent === ROOT_NODE_ID ? null : parent;
+  const slot = Number(target.getAttribute("data-rs-index") ?? "0");
+  return {
+    parentId,
+    index: (Number.isFinite(slot) ? slot : 0) + (after ? 1 : 0),
+  };
+}
+
+/** The positioned parent a drop lands in (the container under the pointer). */
+function positionedParentFor(ir: ProjectIR, target: HTMLElement | null): string | null {
+  if (!target) {
+    return null;
+  }
+  const id = target.getAttribute("data-rs-id") ?? "";
+  const kind = target.getAttribute("data-rs-kind");
+  if (kind === "section" || kind === "repeat" || kind === "conditional") {
+    return id;
+  }
+  return locateNode(ir, id)?.parentId ?? null;
+}
+
+/**
+ * The frame of a positioned drop, in the parent content box (docs/FORMAT.md
+ * §Positioned layout): the pointer is the box centre, clamped inside the
+ * parent, at the 3-decimal mm quantum.
+ */
+function positionedDropFrame(
+  ir: ProjectIR,
+  clientX: number,
+  clientY: number,
+  parentId: string | null,
+  size: { width: number; height: number }
+): IrFrame | undefined {
+  if (ir.layout !== "positioned") {
+    return undefined;
+  }
+  const element = document.elementFromPoint(clientX, clientY) as Element | null;
+  const pageEl = element?.closest(".rs-page") as HTMLElement | null;
+  if (!pageEl) {
+    return undefined;
+  }
+  const pageRect = pageEl.getBoundingClientRect();
+  const content = pageContentSizeMm(ir.pageSetup);
+  const margins = ir.pageSetup.margins;
+  const pageWidth = content.width + margins.left + margins.right;
+  const pageHeight = content.height + margins.top + margins.bottom;
+  const scaleX = pageRect.width > 0 ? pageWidth / pageRect.width : 0;
+  const scaleY = pageRect.height > 0 ? pageHeight / pageRect.height : 0;
+  if (!(scaleX > 0) || !(scaleY > 0)) {
+    return undefined;
+  }
+  const pointX = (clientX - pageRect.left) * scaleX;
+  const pointY = (clientY - pageRect.top) * scaleY;
+  let parentWidth = content.width;
+  let parentHeight = content.height;
+  let originX = pointX - margins.left;
+  let originY = pointY - margins.top;
+  if (parentId) {
+    const parentEl = document.querySelector(
+      `${SHEET_SCOPE} [data-rs-id="${cssEscape(parentId)}"]`
+    ) as HTMLElement | null;
+    const parentRect = parentEl?.getBoundingClientRect();
+    const parentNode = findNode(ir, parentId);
+    if (!parentRect || !parentNode?.frame) {
+      return undefined;
+    }
+    const padding = parentNode.styleHints?.padding;
+    const padLeft = padding?.left ?? 0;
+    const padTop = padding?.top ?? 0;
+    parentWidth = Math.max(
+      0,
+      parentNode.frame.width - padLeft - (padding?.right ?? 0)
+    );
+    parentHeight = Math.max(
+      0,
+      parentNode.frame.height - padTop - (padding?.bottom ?? 0)
+    );
+    originX = (clientX - parentRect.left) * scaleX - padLeft;
+    originY = (clientY - parentRect.top) * scaleY - padTop;
+  }
+  const width = Math.min(size.width, parentWidth);
+  const height = Math.min(size.height, parentHeight);
+  return {
+    x: round3(clampMm(originX - width / 2, 0, parentWidth - width)),
+    y: round3(clampMm(originY - height / 2, 0, parentHeight - height)),
+    width: round3(width),
+    height: round3(height),
+  };
+}
+
 // ── app ───────────────────────────────────────────────────────────────────────
 
 function App() {
@@ -235,6 +422,13 @@ function App() {
   const [chunkError, setChunkError] = useState<string | null>(null);
   const [precision, setPrecision] = useState<PrecisionConfig | undefined>(undefined);
   const precisionRef = useRef<PrecisionConfig | undefined>(undefined);
+  // DM3: the declared data model (Fields panel) and its open state. The panel
+  // opens by itself when a model arrives; a user toggle wins afterwards.
+  const [model, setModel] = useState<ModelSourceTree[]>([]);
+  const [fieldsOpen, setFieldsOpen] = useState(false);
+  const fieldsTouched = useRef(false);
+  const dragPayloadRef = useRef<ModelDragPayload | undefined>(undefined);
+  const dropTargetRef = useRef<HTMLElement | null>(null);
   // Zoom (D017 / WP26c2): presentation only. `sheetSize` is the UNSCALED
   // layout size of the sheets (offsetWidth/Height) — the wrapper is sized to
   // `sheetSize * zoom` so the page keeps the right scroll height.
@@ -307,7 +501,7 @@ function App() {
     (id: string | null, announce = true) => {
       selectionRef.current = id;
       setSelection(id);
-      paintSelection(id);
+      paintSelection(id, (nodeId) => post({ type: "pickImage", id: nodeId }));
       layer()?.setSelection(id);
       // The resize grips follow the selection (positioned documents only).
       interactionsRef.current?.refreshHandles();
@@ -604,6 +798,9 @@ function App() {
       if (el.isContentEditable) {
         return true;
       }
+      if (el.closest?.(".rs-fields, .rs-fields-toggle")) {
+        return true; // the Fields panel owns its keyboard (DM3)
+      }
       const tag = el.tagName.toLowerCase();
       return tag === "input" || tag === "textarea" || tag === "select" || tag === "button";
     };
@@ -753,6 +950,174 @@ function App() {
     return inlineTextRef.current;
   }, [edit, insertion]);
 
+  // DM3: a Fields panel drop. Dropping a leaf on a data leaf rebinds it (the
+  // alias-relative path inside a repeat); dropping a collection on the Repeat
+  // it already backs rebinds the repeat. Everything else is one intent: the
+  // gesture owns the slot (and the positioned frame), the host plans the
+  // repeat chain and commits one edit.
+  const handleModelDrop = useCallback(
+    (event: DragEvent, payload: ModelDragPayload): void => {
+      const currentIr = irRef.current;
+      if (!currentIr) {
+        return;
+      }
+      const target = dropTargetAt(event.clientX, event.clientY);
+      const targetId = target?.getAttribute("data-rs-id") ?? undefined;
+      const targetKind = target?.getAttribute("data-rs-kind") ?? undefined;
+      const repeatEl = target?.closest('[data-rs-kind="repeat"]') as HTMLElement | null;
+      const repeatId = repeatEl?.getAttribute("data-rs-id") ?? undefined;
+      if (
+        targetId &&
+        payload.kind === "field" &&
+        (targetKind === "field" || targetKind === "checkbox" || targetKind === "barcode")
+      ) {
+        const relative = repeatId
+          ? relativePathInRepeat(currentIr, repeatId, payload.path)
+          : undefined;
+        edit({
+          op: "setProps",
+          id: targetId,
+          values: { fieldPath: relative ?? payload.path },
+        });
+        return;
+      }
+      if (targetId && targetKind === "repeat" && payload.kind === "collection") {
+        const scope = repeatModel(currentIr, targetId);
+        if (scope?.modelPath === payload.path) {
+          edit({
+            op: "setProps",
+            id: targetId,
+            values: {
+              collectionPath: payload.path,
+              alias: scope.alias || defaultAlias(payload.path),
+            },
+          });
+          return;
+        }
+      }
+      let parentId: string | null;
+      let index: number | null;
+      if (repeatId) {
+        // Inside a repeat, at its end: the host derives the alias-relative path.
+        parentId = repeatId;
+        index = null;
+      } else if (currentIr.layout === "positioned") {
+        parentId = positionedParentFor(currentIr, target);
+        index = null;
+      } else if (
+        targetId &&
+        target &&
+        (targetKind === "section" || targetKind === "conditional")
+      ) {
+        // A flow container's middle band drops inside (at its end); its edges
+        // keep the before/after gap behaviour.
+        const rect = target.getBoundingClientRect();
+        const ratio = (event.clientY - rect.top) / Math.max(1, rect.height);
+        if (ratio > 0.25 && ratio < 0.75) {
+          parentId = targetId;
+          index = null;
+        } else {
+          ({ parentId, index } = flowSlotFor(target, event.clientY));
+        }
+      } else {
+        ({ parentId, index } = flowSlotFor(target, event.clientY));
+      }
+      const plan = planModelInsertion(currentIr, payload.path, payload.kind, {
+        slot: { parentId, index },
+      });
+      const firstIsRepeat = plan.ok
+        ? plan.plan.repeats.length > 0
+        : payload.kind === "collection";
+      const frame = positionedDropFrame(
+        currentIr,
+        event.clientX,
+        event.clientY,
+        parentId,
+        firstIsRepeat ? DROP_REPEAT_SIZE : DROP_FIELD_SIZE
+      );
+      post({
+        type: "insertModelAt",
+        kind: payload.kind,
+        path: payload.path,
+        parentId,
+        index,
+        frame,
+      });
+    },
+    [edit, post]
+  );
+
+  const handleModelDropRef = useRef<
+    ((event: DragEvent, payload: ModelDragPayload) => void) | undefined
+  >(undefined);
+  useEffect(() => {
+    handleModelDropRef.current = handleModelDrop;
+  }, [handleModelDrop]);
+
+  // The panel opens by itself when a model arrives; a user toggle wins.
+  useEffect(() => {
+    if (!fieldsTouched.current && model.length > 0) {
+      setFieldsOpen(true);
+    }
+  }, [model]);
+
+  // Drop surface: the chunked sheets container survives re-chunks, so the
+  // listeners attach once per canvas. Only our MIME is accepted.
+  useEffect(() => {
+    const el = pagesRef.current;
+    if (!el) {
+      return;
+    }
+    const clear = (): void => {
+      dropTargetRef.current?.classList.remove(MODEL_DROP_CLASS);
+      dropTargetRef.current = null;
+    };
+    const onDragOver = (event: DragEvent): void => {
+      const types = Array.from(event.dataTransfer?.types ?? []);
+      if (!dragPayloadRef.current && !types.includes(MODEL_MIME)) {
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+      const target = dropTargetAt(event.clientX, event.clientY);
+      if (dropTargetRef.current !== target) {
+        dropTargetRef.current?.classList.remove(MODEL_DROP_CLASS);
+        target?.classList.add(MODEL_DROP_CLASS);
+        dropTargetRef.current = target;
+      }
+    };
+    const onDragLeave = (event: DragEvent): void => {
+      const related = event.relatedTarget as Node | null;
+      if (related && el.contains(related)) {
+        return;
+      }
+      clear();
+    };
+    const onDrop = (event: DragEvent): void => {
+      const payload =
+        dragPayloadRef.current ??
+        parseModelDragPayload(event.dataTransfer?.getData(MODEL_MIME) ?? "");
+      if (!payload) {
+        return;
+      }
+      event.preventDefault();
+      clear();
+      dragPayloadRef.current = undefined;
+      handleModelDropRef.current?.(event, payload);
+    };
+    el.addEventListener("dragover", onDragOver);
+    el.addEventListener("dragleave", onDragLeave);
+    el.addEventListener("drop", onDrop);
+    return () => {
+      el.removeEventListener("dragover", onDragOver);
+      el.removeEventListener("dragleave", onDragLeave);
+      el.removeEventListener("drop", onDrop);
+      clear();
+    };
+  }, [canvasReady]);
+
   // ── chunking ──────────────────────────────────────────────────────────────
   const revealSelection = useCallback(() => {
     const id = selectionRef.current;
@@ -813,7 +1178,9 @@ function App() {
           const pages = pagesEl.querySelectorAll(".rs-page").length;
           setPageCount(pages);
           window.scrollTo({ top: scrollY });
-          paintSelection(selectionRef.current);
+          paintSelection(selectionRef.current, (nodeId) =>
+            post({ type: "pickImage", id: nodeId })
+          );
           paintIssues(problemsRef.current);
           revealSelection();
           layer()?.refresh(precisionRef.current, currentIr.pageSetup, selectionRef.current);
@@ -857,7 +1224,9 @@ function App() {
       const pages = pagesEl.querySelectorAll(".pagedjs_page").length;
       setPageCount(pages);
       window.scrollTo({ top: scrollY });
-      paintSelection(selectionRef.current);
+      paintSelection(selectionRef.current, (nodeId) =>
+        post({ type: "pickImage", id: nodeId })
+      );
       paintIssues(problemsRef.current);
       revealSelection();
       layer()?.refresh(precisionRef.current, currentIr.pageSetup, selectionRef.current);
@@ -900,6 +1269,7 @@ function App() {
           if (msg.ir) {
             irRef.current = msg.ir;
             setIr(msg.ir);
+            setModel(msg.model ?? modelSources(msg.ir));
             if (msg.mode) {
               modeRef.current = msg.mode;
               setMode(msg.mode);
@@ -934,7 +1304,17 @@ function App() {
             pendingEdit.current = false;
             irRef.current = msg.ir;
             setIr(msg.ir);
+            // The model tree is a projection of the IR: keep the Fields panel
+            // in step even when the host sends only the document.
+            setModel(modelSources(msg.ir));
+            if ("sample" in msg) {
+              sampleRef.current = msg.sample;
+              setSample(msg.sample);
+            }
           }
+          break;
+        case "model":
+          setModel(msg.model ?? []);
           break;
         case "mode":
           if (msg.mode) {
@@ -957,6 +1337,15 @@ function App() {
         case "problems":
           problemsRef.current = msg.problems;
           paintIssues(msg.problems);
+          break;
+        case "assets":
+          // D020 / WP33: the reportset asset map changed (add/remove); the
+          // canvas re-renders so a just-picked image appears immediately.
+          if (msg.assets) {
+            assetsRef.current = msg.assets;
+            needImmediate.current = true;
+            setTick((t) => t + 1);
+          }
           break;
         case "reveal":
         case "selectBlock":
@@ -1013,6 +1402,11 @@ function App() {
   // ── click selection (delegated; the sheet margin deselects) ───────────────
   useEffect(() => {
     const onClick = (event: MouseEvent) => {
+      // The Fields panel owns its own presses: a click there never deselects
+      // the canvas block (the panel is chrome, not the page).
+      if ((event.target as Element | null)?.closest?.(".rs-fields, .rs-fields-toggle")) {
+        return;
+      }
       const target = (event.target as HTMLElement | null)?.closest?.("[data-rs-id]");
       const id = target?.getAttribute("data-rs-id") ?? null;
       if (id !== selectionRef.current) {
@@ -1037,10 +1431,19 @@ function App() {
   // ── keyboard map (§9) ─────────────────────────────────────────────────────
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      // Inline text editing (WP26a) owns the keyboard: every canvas shortcut —
-      // including Ctrl+S and Ctrl+Z — yields to the native editor. Commit with
-      // blur/Tab, then save.
-      if ((event.target as HTMLElement | null)?.isContentEditable) {
+      // Inline text editing (WP26a) and the Fields panel search (DM3) own the
+      // keyboard: every canvas shortcut — including Ctrl+S and Ctrl+Z — yields
+      // to the native editor. Commit with blur/Tab, then save.
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable) {
+        return;
+      }
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button") {
+        return;
+      }
+      // The Fields panel owns its tree keyboard (arrows/Home/End/Enter).
+      if (target?.closest?.(".rs-fields, .rs-fields-toggle")) {
         return;
       }
       const mod = event.ctrlKey || event.metaKey;
@@ -1225,6 +1628,35 @@ function App() {
       <div className="rs-sr-only" role="status" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
+      <button
+        type="button"
+        className="rs-fields-toggle"
+        aria-expanded={fieldsOpen}
+        aria-label={t("fieldsToggle")}
+        title={t("fieldsToggle")}
+        onClick={(event) => {
+          event.stopPropagation();
+          fieldsTouched.current = true;
+          setFieldsOpen((open) => !open);
+        }}
+      >
+        {t("fieldsTitle")}
+      </button>
+      {fieldsOpen ? (
+        <FieldsPanel
+          sources={model}
+          onInsertField={(path) => post({ type: "insertModel", kind: "field", path })}
+          onInsertCollection={(path) =>
+            post({ type: "insertModel", kind: "collection", path })
+          }
+          onDragPayload={(payload) => {
+            dragPayloadRef.current = payload;
+          }}
+          onImport={() =>
+            post({ type: "command", command: "rpt-studio.importDataModel" })
+          }
+        />
+      ) : null}
       <div
         ref={zoomWrapRef}
         className="rs-zoom"

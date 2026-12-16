@@ -4,6 +4,7 @@
 // the re-import decision replay, and the deterministic `loss-ledger.md`
 // projection. Pure module: no vscode, no node:crypto — the host injects the
 // sha256 of an asset's decoded bytes.
+import { redactSecrets } from "./redaction";
 import {
   IrBarcodeSymbology,
   IrChartDef,
@@ -87,9 +88,13 @@ const STYLE_KEYS = new Set([
   "breakBefore",
   "breakAfter",
   "keepWithNext",
+  "canGrow",
+  "textRotation",
+  "dropShadow",
+  "cornerRadius",
 ]);
 
-// The catalog → patch-kind map is the honesty guard: a resolve only lands for
+// The catalog  patch-kind map is the type guard: a resolve only lands for
 // a row whose capability exists, and the patch kind must match the row.
 const CATALOG_PATCH_KIND: Record<string, LossPatch["kind"]> = {
   "loss.formula.compound": "binding",
@@ -349,6 +354,80 @@ function quotedCore(pattern: string): string | undefined {
   return core;
 }
 
+/** The self-describing separator split of a number core (mirror of
+ * `rpt_core::split_number_core`): the later of `.`/`,` is decimal when both
+ * appear; a lone separator followed only by `0`s is decimal. */
+function splitNumberCore(
+  core: string,
+): { intPart: string; decimals: string; groupingSep?: string } | undefined {
+  const dot = core.lastIndexOf(".");
+  const comma = core.lastIndexOf(",");
+  if (dot >= 0 && comma >= 0) {
+    return dot > comma
+      ? { intPart: core.slice(0, dot), decimals: core.slice(dot + 1), groupingSep: "," }
+      : { intPart: core.slice(0, comma), decimals: core.slice(comma + 1), groupingSep: "." };
+  }
+  if (dot >= 0) {
+    const tail = core.slice(dot + 1);
+    if (tail.length > 0 && /^0+$/.test(tail)) {
+      return { intPart: core.slice(0, dot), decimals: tail };
+    }
+    return { intPart: core, decimals: "", groupingSep: "." };
+  }
+  if (comma >= 0) {
+    const tail = core.slice(comma + 1);
+    if (tail.length > 0 && /^0+$/.test(tail)) {
+      return { intPart: core.slice(0, comma), decimals: tail };
+    }
+    return { intPart: core, decimals: "", groupingSep: "," };
+  }
+  return { intPart: core, decimals: "" };
+}
+
+function checkNumberSection(section: string): boolean {
+  const core = quotedCore(section);
+  if (core === undefined || core.length === 0 || core.includes("'")) {
+    return false;
+  }
+  const digits = core.endsWith("%") ? core.slice(0, -1) : core;
+  const split = splitNumberCore(digits);
+  if (!split) {
+    return false;
+  }
+  if (split.decimals && !/^0+$/.test(split.decimals)) {
+    return false;
+  }
+  const groups = split.groupingSep ? split.intPart.split(split.groupingSep) : [split.intPart];
+  const last = groups[groups.length - 1] ?? "";
+  const head = groups.slice(0, -1);
+  if (!last.endsWith("0") || !/^#*$/.test(last.slice(0, -1))) {
+    return false;
+  }
+  return head.every((g) => g.length >= 1 && g.length <= 3 && /^#+$/.test(g));
+}
+
+/** Splits a number pattern at the first `;` outside single-quoted literals. */
+function splitNumberSections(pattern: string): [string, string?] {
+  let inQuote = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "'") {
+      inQuote = !inQuote;
+    } else if (ch === ";" && !inQuote) {
+      return [pattern.slice(0, i), pattern.slice(i + 1)];
+    }
+  }
+  return [pattern];
+}
+
+/** A negative section `(…)` wraps the rendered magnitude (PR4). */
+function checkNegativeSection(section: string): boolean {
+  if (section.startsWith("(") && section.endsWith(")") && section.length >= 2) {
+    return checkNumberSection(section.slice(1, -1));
+  }
+  return checkNumberSection(section);
+}
+
 /** The closed format grammar (docs/FORMAT.md §Formatting) mirrored in TS so a
  * resolve patch never writes a pattern the producer contract rejects. */
 export function checkFormatPattern(kind: string, pattern: string): boolean {
@@ -356,26 +435,14 @@ export function checkFormatPattern(kind: string, pattern: string): boolean {
     return ["trueFalse", "yesNo", "onOff", "oneZero", "tF", "yN"].includes(pattern);
   }
   if (kind === "number") {
-    const core = quotedCore(pattern);
-    if (core === undefined) {
+    const [positive, negative] = splitNumberSections(pattern);
+    if (!checkNumberSection(positive)) {
       return false;
     }
-    const digits = core.endsWith("%") ? core.slice(0, -1) : core;
-    const [intPart, decimals] = digits.split(".", 2) as [string, string | undefined];
-    if (decimals === undefined) {
-      if (digits.includes(".")) {
-        return false;
-      }
-    } else if (!/^0+$/.test(decimals)) {
-      return false;
+    if (negative !== undefined) {
+      return negative.length > 0 && checkNegativeSection(negative);
     }
-    const groups = intPart.split(",");
-    const last = groups[groups.length - 1] ?? "";
-    const head = groups.slice(0, -1);
-    if (!last.endsWith("0") || !/^#*$/.test(last.slice(0, -1))) {
-      return false;
-    }
-    return head.every((g) => g.length >= 1 && g.length <= 3 && /^#+$/.test(g));
+    return true;
   }
   if (kind === "date") {
     const elements = [
@@ -385,6 +452,8 @@ export function checkFormatPattern(kind: string, pattern: string): boolean {
       "MMM",
       "MM",
       "M",
+      "dddd",
+      "ddd",
       "dd",
       "d",
       "HH",
@@ -403,7 +472,9 @@ export function checkFormatPattern(kind: string, pattern: string): boolean {
       if (!element) {
         return false;
       }
-      if (["yyyy", "yy", "MMMM", "MMM", "MM", "M", "dd", "d"].includes(element)) {
+      if (
+        ["yyyy", "yy", "MMMM", "MMM", "MM", "M", "dddd", "ddd", "dd", "d"].includes(element)
+      ) {
         dateElements += 1;
       }
       i += element.length;
@@ -484,8 +555,20 @@ function validateStyleHints(style: IrNodeStyle): string | undefined {
       case "underline":
       case "strike":
       case "keepWithNext":
+      case "canGrow":
+      case "dropShadow":
         if (!isBool(value)) {
           return `styleHints.${key} must be a boolean`;
+        }
+        break;
+      case "textRotation":
+        if (![0, 90, 180, 270].includes(value as number)) {
+          return "styleHints.textRotation is outside 0|90|180|270";
+        }
+        break;
+      case "cornerRadius":
+        if (!isNumber(value) || (value as number) < 0) {
+          return "styleHints.cornerRadius must be a non-negative number (mm)";
         }
         break;
       case "hAlign":
@@ -680,7 +763,19 @@ export function applyLossPatch(
       if (!checkFormatPattern(patch.format.kind, patch.format.pattern)) {
         return fail(`format pattern ${JSON.stringify(patch.format.pattern)} is outside the closed grammar`);
       }
-      field.format = { kind: patch.format.kind, pattern: patch.format.pattern };
+      if (
+        (patch.format.suppressIfZero !== undefined &&
+          typeof patch.format.suppressIfZero !== "boolean") ||
+        (patch.format.reverseSign !== undefined && typeof patch.format.reverseSign !== "boolean")
+      ) {
+        return fail("format presentation flags must be booleans");
+      }
+      field.format = {
+        kind: patch.format.kind,
+        pattern: patch.format.pattern,
+        ...(patch.format.suppressIfZero ? { suppressIfZero: true } : {}),
+        ...(patch.format.reverseSign ? { reverseSign: true } : {}),
+      };
       return { ok: true };
     }
     case "style": {
@@ -987,7 +1082,7 @@ export function reapplyLossDecisions(
     }
     const entry = losses[index];
     if (patchKindForCatalog(entry.catalogId) !== (decision.patch as LossPatch)?.kind) {
-      continue; // pending: the row keeps its honest Open entry
+      continue; // pending: the row keeps its Open entry
     }
     const applied = applyLossPatch(next, decision.patch as LossPatch);
     if (!applied.ok) {
@@ -999,13 +1094,9 @@ export function reapplyLossDecisions(
   return next;
 }
 
-const SECRET_PATTERN = /\b(password|pwd)\s*=\s*(?:"[^"]*"|'[^']*'|[^;\s]*)/gi;
-
-/** The ledger projection never carries a secret: the WP11 password guard is
- * the producer-side test; this is the second line of defence. */
-export function redactSecrets(text: string): string {
-  return String(text ?? "").replace(SECRET_PATTERN, "[redacted]");
-}
+// The ledger projection never carries a secret: the WP11 producer-side guard
+// is the first line, the shared PR8 redaction is the second.
+export { redactSecrets } from "./redaction";
 
 function mdInline(value: string): string {
   const text = redactSecrets(value).replace(/\r?\n/g, " ").trim();

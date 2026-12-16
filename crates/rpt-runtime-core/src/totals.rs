@@ -25,7 +25,7 @@
 //!   `rowNumber` over no rows are `0`; the other kinds have **no value**.
 
 use crate::eval::Scope;
-use crate::render::{RuntimeWarning, WarningCode};
+use crate::render::{Diagnostic, codes};
 use rpt_core::{GroupDef, Node, NodeKind, ProjectIr, Repeat, TotalDef, TotalKind, TotalScope};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -95,7 +95,7 @@ impl Bucket {
         }
     }
 
-    /// The completed bucket value (`None` = no value — the honest placeholder).
+    /// The completed bucket value (`None` = no value - the empty value).
     /// Accumulation rides on `Decimal` (D014 / WP5): money never passes
     /// through binary64 (`loss.numeric.f64` is closed).
     pub(crate) fn finalize(&self, kind: &TotalKind) -> Option<Value> {
@@ -401,7 +401,7 @@ impl<'a> TotalEngine<'a> {
     /// Resolve the displayed value for a total display node.
     ///
     /// `page` is the page the node lands on (positioned backends); `None` in
-    /// consumers without pagination. `Err(message)` is the honest placeholder
+    /// consumers without pagination. `Err(message)` is the empty value
     /// (the caller reports a warning and renders the inert placeholder).
     pub(crate) fn display_value(
         &self,
@@ -409,7 +409,7 @@ impl<'a> TotalEngine<'a> {
         scopes: &[Scope<'a>],
         page: Option<usize>,
     ) -> Result<Value, String> {
-        if self.display_by_node.get(node_id).is_none() {
+        if !self.display_by_node.contains_key(node_id) {
             return Err("not a total display node".to_string());
         }
         self.resolve_total(node_id, scopes, page)
@@ -482,27 +482,24 @@ impl<'a> TotalEngine<'a> {
         // against the collected series); anywhere else the final value.
         if !def.kind.is_final() {
             let series = &self.running[index];
-            if let Some(source) = &self.row_sources[index] {
-                if let Some((_, row)) = scopes
+            if let Some(source) = &self.row_sources[index]
+                && let Some((_, row)) = scopes
                     .iter()
                     .rev()
                     .find(|(alias, _)| alias == &source.alias)
-                {
-                    if let Some(position) = series
-                        .rows
-                        .iter()
-                        .position(|ptr| std::ptr::eq(*ptr, *row as *const Value))
-                    {
-                        return match &series.values[position] {
-                            Some(value) => Ok(value.clone()),
-                            None => Err(format!(
-                                "total \"{}\" has no value as of row {}",
-                                def.id,
-                                position + 1
-                            )),
-                        };
-                    }
-                }
+                && let Some(position) = series
+                    .rows
+                    .iter()
+                    .position(|ptr| std::ptr::eq(*ptr, *row as *const Value))
+            {
+                return match &series.values[position] {
+                    Some(value) => Ok(value.clone()),
+                    None => Err(format!(
+                        "total \"{}\" has no value as of row {}",
+                        def.id,
+                        position + 1
+                    )),
+                };
             }
             return match series.values.iter().rev().find_map(|v| v.as_ref()) {
                 Some(value) => Ok(value.clone()),
@@ -519,7 +516,7 @@ impl<'a> TotalEngine<'a> {
     /// key); final kinds read the completed bucket, running kinds the
     /// per-instance series. Outside a grouped placement (flow — groups are
     /// positioned-only —, exporters, `compute_totals`) this renders the
-    /// honest placeholder.
+    /// empty value.
     fn resolve_group_total(
         &self,
         index: usize,
@@ -810,8 +807,9 @@ fn group_key_value(group: &GroupDef, source: &RowSource, row: &Value, data: &Val
 /// exporter engine calls with it): the report-scope values of every total,
 /// keyed by total id. Page-scope buckets need pagination - the positioned
 /// runtime computes them while rendering, never here; group scope needs the
-/// repeat groups (WP8). Both come back as `UnresolvedTotal` warnings instead
-/// of guessed values.
+/// repeat groups (WP8). Both come back as `total.unresolved` warnings instead
+/// of guessed values (an engine-call limitation, not a render: the runtime
+/// render itself fails such a node with `total.failed`).
 pub fn compute_totals(ir: &ProjectIr, data: &Value) -> ComputeTotalsResult {
     let engine = TotalEngine::build(ir, data);
     let mut values = std::collections::BTreeMap::new();
@@ -822,15 +820,14 @@ pub fn compute_totals(ir: &ProjectIr, data: &Value) -> ComputeTotalsResult {
                 values.insert(def.id.clone(), value);
             }
             Err(message) => {
-                warnings.push(RuntimeWarning {
-                    node_id: def
-                        .node_ids
-                        .first()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| def.id.clone()),
-                    code: WarningCode::UnresolvedTotal,
-                    message,
-                });
+                warnings.push(
+                    Diagnostic::warning(codes::TOTAL_UNRESOLVED, message).at_node(
+                        def.node_ids
+                            .first()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| def.id.clone()),
+                    ),
+                );
             }
         }
     }
@@ -838,10 +835,10 @@ pub fn compute_totals(ir: &ProjectIr, data: &Value) -> ComputeTotalsResult {
 }
 
 /// The `computeTotals` envelope: report-scope values keyed by total id plus
-/// the same honest warnings the renderer reports.
+/// the engine-call limitations the entry point reports.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputeTotalsResult {
     pub values: std::collections::BTreeMap<String, Value>,
-    pub warnings: Vec<RuntimeWarning>,
+    pub warnings: Vec<Diagnostic>,
 }

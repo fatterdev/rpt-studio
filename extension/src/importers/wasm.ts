@@ -23,16 +23,36 @@ export interface RptImportWasm {
   import_mrt(bytes: Uint8Array, sourceName: string): string;
   probe_repx(bytes: Uint8Array): string;
   import_repx(bytes: Uint8Array, sourceName: string): string;
+  /** D019 / DM2: neutral data-model import (json-schema|json-sample|xsd|xml|csv|tsv|dataset). */
+  import_data_model(format: string, bytes: Uint8Array): string;
+  /** D019 / DM2: the deterministic sample of the models a v2 document declares. */
+  model_sample_data(irJson: string): string;
 }
 
 let cached: RptImportWasm | undefined;
 
-export function loadImportWasm(extensionUri: vscode.Uri): RptImportWasm {
-  const mod: RptImportWasm =
+/**
+ * Loads the vendored node wasm once from an extension root (the folder
+ * containing `vendor/rpt-import/`). vscode-free so the MCP server can call it
+ * with its own bundle root; the extension passes `context.extensionUri.fsPath`.
+ */
+export function initImportWasm(baseDir: string): void {
+  cached =
     cached ??
-    createRequire(
-      path.join(extensionUri.fsPath, "vendor", "rpt-import", "package.json")
-    )(".");
-  cached = mod;
-  return mod;
+    (createRequire(
+      path.join(baseDir, "vendor", "rpt-import", "package.json")
+    )(".") as RptImportWasm);
+}
+
+/** The loaded facade; throws when `initImportWasm` has not run. */
+export function importWasm(): RptImportWasm {
+  if (!cached) {
+    throw new Error("the import wasm is not loaded (initImportWasm runs on activation)");
+  }
+  return cached;
+}
+
+export function loadImportWasm(extensionUri: vscode.Uri): RptImportWasm {
+  initImportWasm(extensionUri.fsPath);
+  return importWasm();
 }

@@ -157,27 +157,35 @@ fn imports_2008_shape_end_to_end() {
         Some("Neutral invoice sample")
     );
 
-    // Fields: dataset catalog (incl. System.Byte[] → string) + parameter.
+    // Fields: the dataset catalog projects per dataset (CE2): alias-relative
+    // paths with `sourceId`/`modelPath`, incl. System.Byte[] → string, plus the
+    // parameter declaration.
+    let field = |path: &str| ir.fields.iter().find(|f| f.path == path);
+    let qty = field("items.Qty").expect("dataset column");
+    assert_eq!(qty.kind, FieldType::Number);
+    assert_eq!(qty.source_id.as_deref(), Some("Items"));
+    assert_eq!(qty.model_path.as_deref(), Some("Items.Qty"));
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Qty" && f.kind == FieldType::Number)
+            .any(|f| f.path == "items.OrderedOn" && f.kind == FieldType::Date)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "OrderedOn" && f.kind == FieldType::Date)
+            .any(|f| f.path == "items.Flag" && f.kind == FieldType::Boolean)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Flag" && f.kind == FieldType::Boolean)
+            .any(|f| f.path == "items.Blob" && f.kind == FieldType::String)
     );
-    assert!(
-        ir.fields
-            .iter()
-            .any(|f| f.path == "Blob" && f.kind == FieldType::String)
-    );
+    // The dataset model: array root `Items`, item object with the columns.
+    let model = ir.data_sources[0].model.as_ref().expect("dataset model");
+    assert_eq!(model.root.name, "Items");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
+    let item = model.root.item.as_ref().expect("array item");
+    assert_eq!(item.children.as_ref().expect("columns").len(), 6);
     let title = ir
         .fields
         .iter()
@@ -226,7 +234,7 @@ fn imports_2008_shape_end_to_end() {
     assert_eq!(ir.totals[0].field_path, "Qty");
     assert_eq!(ir.totals[0].scope, rpt_core::TotalScope::Report);
 
-    // Loss ledger honesty.
+    // Loss ledger.
     let connections = losses_of(&out, "loss.data.connections");
     assert!(
         connections.iter().any(|e| e
@@ -329,7 +337,7 @@ fn tablix_groups_corner_and_nested_regions_are_reported() {
     let out = import(&xml);
     common::validate(&out.ir);
     // WP8: groups without GroupExpressions cannot lower — both keep their
-    // honest rows (the row-hierarchy keys lower only from plain field refs).
+    // rows (the row-hierarchy keys lower only from plain field refs).
     let groups = losses_of(&out, "loss.group.key");
     assert!(
         groups.iter().any(|e| e
@@ -397,7 +405,7 @@ fn row_group_keys_lower_into_the_repeat() {
     assert_eq!(repeat.groups[0].sort_dir, rpt_core::SortDir::Desc);
     assert_eq!(repeat.groups[1].key_path, "Product");
     assert_eq!(repeat.groups[1].sort_dir, rpt_core::SortDir::Asc);
-    // The column-hierarchy group keeps its honest row.
+    // The column-hierarchy group keeps its row.
     let groups = losses_of(&out, "loss.group.key");
     assert!(
         groups.iter().any(|e| e
@@ -410,7 +418,7 @@ fn row_group_keys_lower_into_the_repeat() {
 }
 
 #[test]
-fn expressions_map_honestly() {
+fn expressions_lower_to_scripts() {
     // WP5: compounds, fieldless and print-state expressions lower to whole
     // Rhai and compile on the engine; failures keep their family rows.
     let xml = wrap_2008(
@@ -494,6 +502,15 @@ fn expressions_map_honestly() {
     assert_eq!(script.source, "param(\"Hide\")", "{:?}", script.source);
     // The guard's parameter usage joins fields[] (same rule as expressions).
     assert!(out.ir.fields.iter().any(|f| f.path == "?Hide"));
+    // CE2: a usage-derived parameter is a real declaration with its prompt.
+    let hide = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "?Hide")
+        .expect("usage-declared parameter");
+    assert_eq!(hide.prompt.as_deref(), Some("Hide"));
+    assert!(losses_of(&out, "loss.param.inference").is_empty());
 }
 
 #[test]
@@ -512,15 +529,123 @@ fn fields_added_from_usage_when_undeclared() {
         .find(|f| f.path == "Ghost")
         .expect("usage field registered");
     assert_eq!(ghost.kind, FieldType::String);
-    let inference = losses_of(&out, "loss.param.inference");
-    assert!(
-        inference.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("field 'Ghost' is not declared in any dataset")),
-        "{inference:?}"
+    // CE2: the usage is the declaration — no inference row survives.
+    assert!(losses_of(&out, "loss.param.inference").is_empty());
+}
+
+#[test]
+fn duplicate_columns_across_datasets_keep_their_namespace() {
+    // CE2 (D019): field identity is (source, column). The same name in two
+    // datasets stays two declarations with their own types and models — no
+    // first-wins dedupe and no row.
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Lines"><Fields>
+            <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+          </Fields></DataSet>
+          <DataSet Name="Summary"><Fields>
+            <Field Name="Qty"><TypeName>System.String</TypeName></Field>
+          </Fields></DataSet>
+        </DataSets>
+        <Body><ReportItems><Textbox Name="T"><Value>Body</Value></Textbox></ReportItems></Body>"#,
     );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let line = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "lines.Qty")
+        .expect("Lines column");
+    assert_eq!(line.kind, FieldType::Number);
+    assert_eq!(line.source_id.as_deref(), Some("Lines"));
+    let summary = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "summary.Qty")
+        .expect("Summary column");
+    assert_eq!(summary.kind, FieldType::String);
+    assert_eq!(summary.source_id.as_deref(), Some("Summary"));
+    assert!(losses_of(&out, "loss.format.dup-fields").is_empty());
+    assert_eq!(out.ir.data_sources.len(), 2);
+    assert!(out.ir.data_sources.iter().all(|s| s.model.is_some()));
+}
+
+#[test]
+fn tablix_dataset_name_matches_the_model_root() {
+    // D019 / DM4: `DataSetName` is the repeat's `collectionPath` and the model
+    // root name of the declared source — one name, no translation layer.
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Summary"><Fields>
+            <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+          </Fields></DataSet>
+        </DataSets>
+        <Body><ReportItems>
+          <Tablix Name="T">
+            <DataSetName>Summary</DataSetName>
+            <TablixBody>
+              <TablixColumns><TablixColumn><Width>2in</Width></TablixColumn></TablixColumns>
+              <TablixRows><TablixRow><Height>0.25in</Height><TablixCells>
+                <TablixCell><CellContents><Textbox Name="Q"><Value>=Fields!Qty.Value</Value></Textbox></CellContents></TablixCell>
+              </TablixCells></TablixRow></TablixRows>
+            </TablixBody>
+          </Tablix>
+        </ReportItems></Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("tablix repeat");
+    assert_eq!(repeat.collection_path, "Summary");
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Summary")
+        .expect("dataset source");
+    let model = source.model.as_ref().expect("dataset model");
+    assert_eq!(model.root.name, "Summary");
+    assert_eq!(model.root.kind, rpt_core::v2::ModelKind::Array);
+}
+
+#[test]
+fn duplicate_columns_inside_one_dataset_merge_to_mixed() {
+    // A repeated declaration inside one dataset is the same column declared
+    // twice; the model keeps one leaf and a kind conflict is the explicit
+    // `mixed` kind (the field binds as string). Namespacing across datasets is
+    // CE2's row; this is the single-source merge.
+    let xml = wrap_2008(
+        r#"<DataSets><DataSet Name="D"><Fields>
+          <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+          <Field Name="Qty"><TypeName>System.String</TypeName></Field>
+        </Fields></DataSet></DataSets>
+        <Body><ReportItems><Textbox Name="T"><Value>=Fields!Qty.Value</Value></Textbox></ReportItems></Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dataset model");
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].name, "Qty");
+    assert_eq!(columns[0].kind, rpt_core::v2::ModelKind::Mixed);
+    let field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "d.Qty")
+        .expect("merged column");
+    assert_eq!(field.kind, FieldType::String);
 }
 
 #[test]
@@ -696,8 +821,16 @@ fn page_band_drops_page_numbers_in_body_but_sets_flag_in_bands() {
             .any(has_pages_token)
     );
     // WP6: the footer token node counts as mapped content — the document is
-    // not empty, so the empty-body note does not fire.
-    assert!(losses_of(&out2, "loss.meta.empty-body").is_empty());
+    // not empty, so the import does not fail with `import.empty-body`
+    // (D018 / CE4) and no decode row is emitted.
+    assert!(
+        out2.ir
+            .losses
+            .iter()
+            .all(|l| !l.catalog_id.starts_with("loss.decode")),
+        "{:?}",
+        out2.ir.losses
+    );
 }
 
 #[test]
@@ -782,7 +915,7 @@ fn literal_paragraph_runs_lower_to_runs() {
 
 // WP9 (docs/FORMAT.md §Images): `<EmbeddedImages>` payloads join `assets[]`
 // and the `Image` item referencing one carries the assetId; a payload that is
-// not an image keeps its honest row.
+// not an image keeps its row.
 #[test]
 fn embedded_images_lower_to_assets() {
     let tiny_png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABywt0IAAAAAklEQVR4nGP8z8DwnwEApM4G8muMmKUAAAAASUVORK5CYII=";
@@ -807,7 +940,13 @@ fn embedded_images_lower_to_assets() {
     assert_eq!(children.len(), 3);
     assert!(children.iter().all(|n| n.kind == NodeKind::Image));
     assert_eq!(
-        children[0].image.as_ref().unwrap().source,
+        children[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .source
+            .as_deref()
+            .unwrap(),
         common::image_sources(&out.ir)[0]
     );
     assert!(children[1].image.is_none());
@@ -823,7 +962,7 @@ fn custom_page_units_parse() {
         <PageHeight>5cm</PageHeight>
         <PageMargins><Top>2mm</Top><Left>72pt</Left><Bottom>2mm</Bottom><Right>6pc</Right></PageMargins>
       </Page>
-      <Body/>"#,
+      <Body><ReportItems><Textbox Name="T"><Value>Body</Value></Textbox></ReportItems></Body>"#,
     );
     let out = import(&xml);
     common::validate(&out.ir);
@@ -841,48 +980,36 @@ fn custom_page_units_parse() {
 }
 
 #[test]
-fn unparseable_page_size_falls_back_with_decode_note() {
+fn unparseable_page_size_fails_the_import() {
     let xml = wrap_2008(
         r#"<Page><PageWidth>wide</PageWidth><PageHeight>29.7cm</PageHeight></Page>
         <Body><ReportItems><Textbox Name="T"><Value>x</Value></Textbox></ReportItems></Body>"#,
     );
-    let out = import(&xml);
-    common::validate(&out.ir);
-    let fallback = losses_of(&out, "loss.decode.fallback");
-    assert!(
-        fallback.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("PageWidth 'wide' unparseable")),
-        "{fallback:?}"
-    );
+    let error = import_rdl(xml.as_bytes(), &opts()).expect_err("a present value must parse");
+    assert_eq!(error.code, "decode.value-unparseable");
+    assert_eq!(error.source_ref, "Page.PageWidth");
+    assert!(error.to_string().contains("PageWidth 'wide' unparseable"));
 }
 
 #[test]
-fn missing_body_is_reported() {
+fn missing_body_fails_the_import() {
     let xml = wrap_2008("<Page><PageWidth>21cm</PageWidth><PageHeight>29.7cm</PageHeight></Page>");
-    let out = import(&xml);
-    common::validate(&out.ir);
-    let no_body = losses_of(&out, "loss.decode.no-body");
-    assert!(
-        no_body.iter().any(|e| e
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("no <Body> found")),
-        "{no_body:?}"
-    );
-    assert!(out.ir.document.children.is_none());
+    let error = import_rdl(xml.as_bytes(), &opts()).expect_err("no <Body> is not a report");
+    assert_eq!(error.code, "import.no-body");
+    assert!(error.to_string().contains("no <Body> found"));
 }
 
 #[test]
 fn invalid_xml_and_encoding_fail_with_reason() {
-    let err = import_rdl(b"<Report><Body>", &opts()).unwrap_err();
+    let err = import_rdl(b"<Report><Body>", &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("XML parse error"), "err: {err}");
-    let err = import_rdl(&[0xFE, 0xFF, 0x00], &opts()).unwrap_err();
+    let err = import_rdl(&[0xFE, 0xFF, 0x00], &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("UTF-16"), "err: {err}");
-    let err = import_rdl(&[0x80], &opts()).unwrap_err();
+    let err = import_rdl(&[0x80], &opts()).unwrap_err().to_string();
     assert!(err.contains("unsupported encoding"), "err: {err}");
 }
 
@@ -891,7 +1018,7 @@ fn chart_lowers_the_defined_shape_and_shells_stay_open() {
     // A `<Chart>` carrying the closed shape (Column type, one category group
     // over a plain field, one series whose value aggregates one field)
     // lowers to a chart leaf; the empty shell (the corpus carries one) and
-    // the stacked variant keep their honest Open rows with the payload.
+    // the stacked variant keep their Open rows with the payload.
     let xml = wrap_2008(&format!(
         "<Body><ReportItems>\
          <Chart Name=\"Qty\">\
@@ -967,18 +1094,26 @@ fn chart_lowers_the_defined_shape_and_shells_stay_open() {
     for path in ["Name", "Qty"] {
         assert!(ir.fields.iter().any(|f| f.path == path), "{path}");
     }
-    // The shell, the stacked variant and the multi-series pie keep their Open
-    // rows (the defined chart has none).
+    // The stacked variant and the multi-series pie keep their Open rows (the
+    // defined chart has none); the empty shell lowers to the explicit empty
+    // chart (D018 / CE6), so it carries no ledger row.
     let charts = losses_of(&out, "loss.kind.chart");
-    assert_eq!(charts.len(), 3, "{charts:?}");
+    assert_eq!(charts.len(), 2, "{charts:?}");
     assert!(charts.iter().all(|e| e.source_ref != "Qty"), "{charts:?}");
+    assert!(charts.iter().all(|e| e.source_ref != "Shell"), "{charts:?}");
+    let shell = ir
+        .document
+        .children
+        .as_ref()
+        .expect("children")
+        .iter()
+        .find(|n| n.id.as_str() == "Shell")
+        .expect("the empty shell lowers");
+    assert_eq!(shell.kind, NodeKind::Chart);
     assert!(
-        charts.iter().any(|e| e.source_ref == "Shell"
-            && e.message
-                .as_deref()
-                .unwrap_or("")
-                .contains("no type the closed set lowers")),
-        "{charts:?}"
+        shell.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        shell.chart
     );
     assert!(
         charts.iter().any(|e| e.source_ref == "Stacked"
@@ -995,5 +1130,67 @@ fn chart_lowers_the_defined_shape_and_shells_stay_open() {
                 .unwrap_or("")
                 .contains("pie with 2 series")),
         "{charts:?}"
+    );
+}
+
+#[test]
+fn ce3_variables_gauge_and_custom_item_disposition() {
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Items">
+            <Fields>
+              <Field Name="Region"><DataField>Region</DataField><TypeName>System.String</TypeName></Field>
+              <Field Name="Score"><DataField>Score</DataField><TypeName>System.Int32</TypeName></Field>
+            </Fields>
+          </DataSet>
+        </DataSets>
+        <Variables>
+          <Variable Name="Title"><Value>=Fields!Region.Value</Value></Variable>
+          <Variable Name="Unused"><Value>=42</Value></Variable>
+        </Variables>
+        <Body>
+          <ReportItems>
+            <GaugePanel Name="G1">
+              <GaugeMember>
+                <Gauge>
+                  <GaugeType>Radial</GaugeType>
+                  <Scales><Scale><Minimum>0</Minimum><Maximum>100</Maximum></Scale></Scales>
+                  <Pointers><Pointer><PointerValue>=Fields!Score.Value</PointerValue></Pointer></Pointers>
+                </Gauge>
+              </GaugeMember>
+            </GaugePanel>
+            <CustomReportItem Name="Custom1"><Type>ThirdParty.Control</Type></CustomReportItem>
+          </ReportItems>
+          <Height>100pt</Height>
+        </Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(out.ir.variables.len(), 2, "{:?}", out.ir.variables);
+    let mut kinds = Vec::new();
+    out.ir
+        .document
+        .for_each_node(&mut |node| kinds.push(node.kind));
+    assert!(kinds.contains(&NodeKind::Gauge), "{kinds:?}");
+    assert!(
+        losses_of(&out, "loss.formula.variables").is_empty(),
+        "{:?}",
+        out.ir.losses
+    );
+    let custom = out
+        .ir
+        .losses
+        .iter()
+        .find(|loss| loss.source_ref.contains("Custom1"))
+        .expect("the custom report item carries a ledger row");
+    assert_eq!(custom.status, rpt_core::LossStatus::OutOfScope);
+    assert!(
+        custom
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("foreignRuntime:"),
+        "{:?}",
+        custom.message
     );
 }

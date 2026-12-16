@@ -69,6 +69,46 @@ fn probe_decodes_bom() {
     assert!(probe_birt(bom.as_bytes()).is_ok());
 }
 
+/// PR11 regression (mutation fuzz): a non-`Chart` `extensionName` used to land
+/// in the ledger as an `Open` `loss.kind.chart` row — a capability gap for a
+/// construct the source never carried. D018 / CE4: an unknown extension is a
+/// typed decode failure, in the body walk and inside a table cell alike.
+#[test]
+fn unknown_extended_item_extension_is_a_typed_error() {
+    let body = wrap(
+        r#"<body><extended-item extensionName="QuteChart" name="QtyChart"><property name="height">3in</property></extended-item></body>"#,
+    );
+    let error = import_birt(body.as_bytes(), &opts()).expect_err("unknown extension is loud");
+    assert_eq!(error.code, "decode.construct-unknown");
+    assert_eq!(error.source_ref, "QtyChart");
+    assert!(error.message.contains("QuteChart"), "{}", error.message);
+
+    let cell = wrap(&format!(
+        r#"<data-sets>
+          <oda-data-set extensionID="x" name="Lines" id="3">
+            {result_set}
+          </oda-data-set>
+        </data-sets>
+        <body>
+          <table name="LineTable">
+            <property name="dataSet">Lines</property>
+            <list-property name="columnBindings">
+              <structure><property name="columnName">Name</property><expression name="expression" type="javascript">dataSetRow["Name"]</expression></structure>
+            </list-property>
+            <column id="10"/>
+            <detail>
+              <row id="20"><cell id="21"><extended-item extensionName="Mystery" name="Mystery1"/></cell></row>
+            </detail>
+          </table>
+        </body>"#,
+        result_set = result_set()
+    ));
+    let error = import_birt(cell.as_bytes(), &opts()).expect_err("unknown cell extension is loud");
+    assert_eq!(error.code, "decode.construct-unknown");
+    assert_eq!(error.source_ref, "Mystery1");
+    assert!(error.message.contains("Mystery"), "{}", error.message);
+}
+
 #[test]
 fn imports_end_to_end() {
     let xml = wrap(&format!(
@@ -165,22 +205,22 @@ fn imports_end_to_end() {
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Qty" && f.kind == FieldType::Number)
+            .any(|f| f.path == "lines.Qty" && f.kind == FieldType::Number)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "OrderedOn" && f.kind == FieldType::Date)
+            .any(|f| f.path == "lines.OrderedOn" && f.kind == FieldType::Date)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Flag" && f.kind == FieldType::Boolean)
+            .any(|f| f.path == "lines.Flag" && f.kind == FieldType::Boolean)
     );
     assert!(
         ir.fields
             .iter()
-            .any(|f| f.path == "Blob" && f.kind == FieldType::String)
+            .any(|f| f.path == "lines.Blob" && f.kind == FieldType::String)
     );
     let title = ir
         .fields
@@ -221,9 +261,10 @@ fn imports_end_to_end() {
     let footer_cells = children[4].children.as_ref().unwrap();
     assert_eq!(footer_cells[0].kind, NodeKind::Text); // "Total" label
     assert_eq!(footer_cells[1].kind, NodeKind::Field); // aggregate → Qty
-    assert_eq!(children[5].kind, NodeKind::Text); // html block
-    assert_eq!(children[5].text.as_deref(), Some("Notes here"));
-    assert_eq!(children[6].role, Some(rpt_core::v2::Role::PageFooter));
+    assert_eq!(children[5].kind, NodeKind::Chart); // empty chart shell (CE6)
+    assert_eq!(children[6].kind, NodeKind::Text); // html block
+    assert_eq!(children[6].text.as_deref(), Some("Notes here"));
+    assert_eq!(children[7].role, Some(rpt_core::v2::Role::PageFooter));
 
     // Repeat binds the data set.
     let repeat = common::first_repeat(ir).unwrap();
@@ -242,7 +283,7 @@ fn imports_end_to_end() {
         1
     );
 
-    // Loss ledger honesty.
+    // Loss ledger.
     let connections = losses_of(&out, "loss.data.connections");
     assert!(
         messages(&connections)
@@ -290,11 +331,13 @@ fn imports_end_to_end() {
         Some("lines.Category")
     );
     let charts = losses_of(&out, "loss.kind.chart");
+    assert!(charts.is_empty(), "{charts:?}");
+    let shell = common::node_by_id(&out.ir, "Chart1").expect("the empty shell lowers");
+    assert_eq!(shell.kind, NodeKind::Chart);
     assert!(
-        messages(&charts).iter().any(|m| {
-            m.contains("chart 'Chart1' carries no chart model (no xmlRepresentation); nothing renders without inventing one")
-        }),
-        "{charts:?}"
+        shell.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        shell.chart
     );
     // Header/footer rows → static content is the final flow mapping (LOSS-MAP
     // loss.band.static, closure flow): no ledger entry.
@@ -332,9 +375,22 @@ fn imports_end_to_end() {
 #[test]
 fn page_setup_types_and_fallbacks() {
     let a4 = import(&wrap(
-        r#"<page-setup><simple-master-page><property name="type">a4</property></simple-master-page></page-setup><body/>"#,
+        r#"<page-setup><simple-master-page><property name="type">a4</property></simple-master-page></page-setup><body><label name="L"><property name="text">Body</property></label></body>"#,
     ));
     assert_eq!(a4.ir.page_setup.size, PageSize::Preset(PresetSize::A4));
+
+    // A3 is a supported paper size (D018 / CE4: the closed table, never a
+    // silent A4).
+    let a3 = import(&wrap(
+        r#"<page-setup><simple-master-page><property name="type">a3</property></simple-master-page></page-setup><body><label name="L"><property name="text">Body</property></label></body>"#,
+    ));
+    match &a3.ir.page_setup.size {
+        PageSize::Custom(c) => {
+            assert_eq!(c.width.as_f64(), 297.0);
+            assert_eq!(c.height.as_f64(), 420.0);
+        }
+        other => panic!("expected custom size, got {other:?}"),
+    }
 
     let custom = import(&wrap(
         r#"<page-setup><simple-master-page>
@@ -342,7 +398,7 @@ fn page_setup_types_and_fallbacks() {
             <property name="height">5in</property>
             <property name="width">7in</property>
             <property name="columns">2</property>
-        </simple-master-page></page-setup><body/>"#,
+        </simple-master-page></page-setup><body><label name="L"><property name="text">Body</property></label></body>"#,
     ));
     match &custom.ir.page_setup.size {
         PageSize::Custom(c) => {
@@ -354,35 +410,51 @@ fn page_setup_types_and_fallbacks() {
     // Columns > 1 closes into pageSetup.columns (down-then-across).
     assert_eq!(custom.ir.page_setup.columns, Some(2));
 
-    let missing = import(&wrap("<body/>"));
-    let missing_fallback = losses_of(&missing, "loss.decode.fallback");
+    // A missing page setup is an optional element: a typed warning records
+    // the documented importer default, never a coverage row.
+    let missing = import(&wrap(
+        r#"<body><label name="L"><property name="text">Body</property></label></body>"#,
+    ));
     assert!(
-        messages(&missing_fallback)
+        missing
+            .diagnostics
             .iter()
-            .any(|m| m.contains("no page setup found; letter (BIRT default) assumed")),
-        "{missing_fallback:?}"
+            .any(|d| d.code == "decode.page-default"
+                && d.message
+                    .contains("no page setup found; letter (BIRT default) assumed")),
+        "{:?}",
+        missing.diagnostics
+    );
+    assert!(
+        !missing
+            .ir
+            .losses
+            .iter()
+            .any(|l| l.catalog_id.starts_with("loss.decode")),
+        "{:?}",
+        missing.ir.losses
     );
     assert_eq!(
         missing.ir.page_setup.size,
         PageSize::Preset(PresetSize::Letter)
     );
 
-    let bad_type = import(&wrap(
-        r#"<page-setup><simple-master-page><property name="type">a3</property></simple-master-page></page-setup><body/>"#,
-    ));
-    let bad_fallback = losses_of(&bad_type, "loss.decode.fallback");
-    assert!(
-        messages(&bad_fallback)
-            .iter()
-            .any(|m| m.contains("page type 'a3' unsupported; letter assumed")),
-        "{bad_fallback:?}"
-    );
+    // A present but unknown page type is malformed: the import fails loudly.
+    let bad_type = import_birt(
+        wrap(
+            r#"<page-setup><simple-master-page><property name="type">wide</property></simple-master-page></page-setup><body><label name="L"><property name="text">Body</property></label></body>"#,
+        )
+        .as_bytes(),
+        &opts(),
+    )
+    .expect_err("an unknown page type fails the import");
+    assert_eq!(bad_type.code, "decode.value-unsupported");
 
     let extra_masters = import(&wrap(
         r#"<page-setup>
             <simple-master-page name="First"><property name="type">a4</property></simple-master-page>
             <simple-master-page name="Second"><property name="type">legal</property></simple-master-page>
-        </page-setup><body/>"#,
+        </page-setup><body><label name="L"><property name="text">Body</property></label></body>"#,
     ));
     let extras = losses_of(&extra_masters, "loss.geometry.extra-pages");
     assert!(
@@ -394,7 +466,7 @@ fn page_setup_types_and_fallbacks() {
 }
 
 #[test]
-fn expressions_map_honestly() {
+fn expressions_lower_to_scripts() {
     let xml = wrap(&format!(
         r#"<data-sets>
           <oda-data-set name="Lines" id="3">{result_set}</oda-data-set>
@@ -594,7 +666,58 @@ fn nested_table_becomes_nested_repeat() {
 }
 
 #[test]
-fn missing_data_set_binds_placeholder() {
+fn result_set_alias_names_the_model_column() {
+    // D019 / DM4: a BIRT result-set column's alias is the row property the
+    // report binds (`dataSetRow["Customer"]`), so it names the model segment
+    // and keeps the declared type.
+    let xml = wrap(
+        r#"<data-sets><oda-data-set name="Lines" id="3">
+          <list-property name="resultSet">
+            <structure>
+              <property name="columnName">CUSTOMERNAME</property>
+              <property name="alias">Customer</property>
+              <property name="dataType">string</property>
+            </structure>
+            <structure>
+              <property name="columnName">TOTAL</property>
+              <property name="alias">Amount</property>
+              <property name="dataType">decimal</property>
+            </structure>
+          </list-property>
+        </oda-data-set></data-sets>
+        <body><table name="T"><property name="dataSet">Lines</property>
+          <detail><row><cell><data name="V"><property name="resultSetColumn">Customer</property></data></cell></row></detail>
+        </table></body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dataset model");
+    let columns = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns");
+    assert_eq!(columns[0].name, "Customer");
+    assert_eq!(columns[0].kind, rpt_core::v2::ModelKind::String);
+    assert_eq!(columns[1].name, "Amount");
+    assert_eq!(columns[1].kind, rpt_core::v2::ModelKind::Number);
+    let customer = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "lines.Customer")
+        .expect("aliased column");
+    assert_eq!(customer.model_path.as_deref(), Some("Lines.Customer"));
+}
+
+#[test]
+fn missing_data_set_binds_the_region_source() {
     let xml = wrap(
         r#"<body>
           <table name="T">
@@ -606,17 +729,15 @@ fn missing_data_set_binds_placeholder() {
     );
     let out = import(&xml);
     common::validate(&out.ir);
+    // CE2: a region without a dataSet declares its own source (`region-rows`)
+    // from the columns it reads — never a placeholder collection.
     assert_eq!(
         common::first_repeat(&out.ir).unwrap().collection_path,
-        "data"
+        "region-rows"
     );
-    let inference = losses_of(&out, "loss.data.inference");
-    assert!(
-        messages(&inference)
-            .iter()
-            .any(|m| m.contains("data region 'T' has no dataSet")),
-        "{inference:?}"
-    );
+    assert!(losses_of(&out, "loss.data.inference").is_empty());
+    let model = out.ir.data_sources[0].model.as_ref().expect("region model");
+    assert_eq!(model.root.name, "region-rows");
 }
 
 #[test]
@@ -697,7 +818,6 @@ fn grid_free_form_and_unknown_items() {
           </grid>
           <free-form name="FF"><label name="F"><property name="text">Free text</property></label></free-form>
           <image name="Logo"/>
-          <mystery name="M"/>
         </body>"#,
     );
     let out = import(&xml);
@@ -707,17 +827,33 @@ fn grid_free_form_and_unknown_items() {
     assert_eq!(children[1].kind, NodeKind::Section);
     // WP9 (docs/FORMAT.md §Images): the `<image>` item lowers to an image
     // node; the source carries no bytes, so it is a placement without data
-    // (honest empty box, no row).
+    // (empty box, no row).
     assert_eq!(children[2].kind, NodeKind::Image);
     assert!(children[2].image.is_none());
     assert!(losses_of(&out, "loss.kind.image").is_empty());
-    let fallback = losses_of(&out, "loss.decode.fallback");
+    // The fixture has no page setup, so the documented default warns; no
+    // decode diagnostic ever becomes a coverage row.
     assert!(
-        messages(&fallback)
+        out.diagnostics
             .iter()
-            .any(|m| m.contains("object 'M' (unsupported item 'mystery') dropped")),
-        "{fallback:?}"
+            .all(|d| d.code == "decode.page-default"),
+        "{:?}",
+        out.diagnostics
     );
+
+    // D018 / CE4: an unknown item type is a malformed construct — the import
+    // fails with a precise code, never a silent drop.
+    let unknown = wrap(
+        r#"<body>
+          <grid name="Layout">
+            <row><cell><label name="G"><property name="text">Grid text</property></label></cell></row>
+          </grid>
+          <mystery name="M"/>
+        </body>"#,
+    );
+    let error = import_birt(unknown.as_bytes(), &opts()).expect_err("an unknown item fails");
+    assert_eq!(error.code, "decode.construct-unknown");
+    assert!(error.to_string().contains("unsupported item 'mystery'"));
 }
 
 #[test]
@@ -728,7 +864,6 @@ fn style_name_resolution_and_missing_style() {
         </styles>
         <body>
           <label name="L1"><property name="text">One</property><property name="styleName">Base</property><property name="text-align">left</property></label>
-          <label name="L2"><property name="text">Two</property><property name="styleName">Ghost</property></label>
         </body>"#,
     );
     let out = import(&xml);
@@ -737,23 +872,58 @@ fn style_name_resolution_and_missing_style() {
     let hints = children[0].style_hints.as_ref().unwrap();
     assert_eq!(hints.font_family.as_deref(), Some("Arial"));
     assert_eq!(
-        hints
-            .h_align
-            .map(|a| match a {
-                rpt_core::HAlign::Left => "left",
-                rpt_core::HAlign::Center => "center",
-                rpt_core::HAlign::Right => "right",
-                rpt_core::HAlign::Justify => "justify",
-            })
-            .as_deref(),
+        hints.h_align.map(|a| match a {
+            rpt_core::HAlign::Left => "left",
+            rpt_core::HAlign::Center => "center",
+            rpt_core::HAlign::Right => "right",
+            rpt_core::HAlign::Justify => "justify",
+        }),
         Some("left")
     );
-    let refs = losses_of(&out, "loss.style.refs");
+
+    // D018 / CE4: a dangling style reference with no external provider fails
+    // the import; a theme reference downgrades it to a typed warning.
+    let dangling = wrap(
+        r#"<body>
+          <label name="L2"><property name="text">Two</property><property name="styleName">Ghost</property></label>
+        </body>"#,
+    );
+    let error = import_birt(dangling.as_bytes(), &opts()).expect_err("a dangling style fails");
+    assert_eq!(error.code, "style.reference-unknown");
+    assert_eq!(error.source_ref, "Ghost");
+
+    let themed = wrap(
+        r#"<theme href="neutral.css"/>
+        <body>
+          <label name="L2"><property name="text">Two</property><property name="styleName">Ghost</property></label>
+        </body>"#,
+    );
+    let themed_out = import(&themed);
     assert!(
-        messages(&refs)
+        themed_out
+            .diagnostics
             .iter()
-            .any(|m| m.contains("style 'Ghost' is not declared")),
-        "{refs:?}"
+            .any(|d| d.code == "style.external" && d.source_ref == "Ghost"),
+        "{:?}",
+        themed_out.diagnostics
+    );
+
+    // Duplicate declarations dedupe to the first one with a typed warning.
+    let duplicate = wrap(
+        r#"<styles>
+          <style name="Base"><property name="font-family">Arial</property></style>
+          <style name="Base"><property name="font-family">Times</property></style>
+        </styles>
+        <body><label name="L1"><property name="text">One</property><property name="styleName">Base</property></label></body>"#,
+    );
+    let duplicate_out = import(&duplicate);
+    assert!(
+        duplicate_out
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "style.duplicate" && d.source_ref == "Base"),
+        "{:?}",
+        duplicate_out.diagnostics
     );
 }
 
@@ -793,28 +963,28 @@ fn mixed_page_band_maps_to_role_section() {
 
 #[test]
 fn invalid_xml_and_encoding_fail_with_reason() {
-    let err = import_birt(b"<report>", &opts()).unwrap_err();
+    let err = import_birt(b"<report>", &opts()).unwrap_err().to_string();
     assert!(err.contains("XML parse error"), "err: {err}");
-    let err = import_birt(&[0x80], &opts()).unwrap_err();
+    let err = import_birt(&[0x80], &opts()).unwrap_err().to_string();
     assert!(err.contains("unsupported encoding"), "err: {err}");
-    let err = import_birt("<foo/>".as_bytes(), &opts()).unwrap_err();
+    let err = import_birt("<foo/>".as_bytes(), &opts())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("expected 'report'"), "err: {err}");
 }
 
 #[test]
-fn missing_body_is_reported() {
-    let out = import(&wrap(
-        r#"<page-setup><simple-master-page><property name="type">a4</property></simple-master-page></page-setup>"#,
-    ));
-    common::validate(&out.ir);
-    let no_body = losses_of(&out, "loss.decode.no-body");
-    assert!(
-        messages(&no_body)
-            .iter()
-            .any(|m| m.contains("no <body> found")),
-        "{no_body:?}"
-    );
-    assert!(out.ir.document.children.is_none());
+fn missing_body_fails_the_import() {
+    let error = import_birt(
+        wrap(
+            r#"<page-setup><simple-master-page><property name="type">a4</property></simple-master-page></page-setup>"#,
+        )
+        .as_bytes(),
+        &opts(),
+    )
+    .expect_err("no <body> is not a report");
+    assert_eq!(error.code, "import.no-body");
+    assert!(error.to_string().contains("no <body> found"));
 }
 
 #[test]
@@ -823,7 +993,7 @@ fn chart_model_lowers_the_closed_shape_and_shells_stay_open() {
     // parses to the closed shape (ChartWithAxes/Bar: the first Text axis is
     // the category over one plain row field, the Linear axis carries one
     // series aggregating one field) lowers; the corpus's shell (no
-    // xmlRepresentation at all) keeps its honest Open row.
+    // xmlRepresentation at all) keeps its Open row.
     let model = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model:ChartWithAxes xmlns:model="http://www.eclipse.org/birt/2005/chart/model">
   <Type>Bar</Type>
@@ -893,11 +1063,14 @@ fn chart_model_lowers_the_closed_shape_and_shells_stay_open() {
     for path in ["Category", "Qty"] {
         assert!(ir.fields.iter().any(|f| f.path == path), "{path}");
     }
-    // The shell keeps its honest Open row.
+    // The shell lowers to the explicit empty chart (D018 / CE6): no ledger row.
     let charts = losses_of(&out, "loss.kind.chart");
-    assert_eq!(charts.len(), 1, "{charts:?}");
+    assert!(charts.is_empty(), "{charts:?}");
+    let shell = common::node_by_id(&out.ir, "Shell").expect("the empty shell lowers");
+    assert_eq!(shell.kind, NodeKind::Chart);
     assert!(
-        messages(&charts)[0].contains("chart 'Shell' carries no chart model"),
-        "{charts:?}"
+        shell.chart.as_ref().is_some_and(|def| def.empty),
+        "{:?}",
+        shell.chart
     );
 }

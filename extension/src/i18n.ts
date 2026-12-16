@@ -5,7 +5,8 @@
 // Policy (U5): every UI string lives in a per-app catalog with both languages
 // present. `en` is the fallback; an unknown locale resolves to English. Content
 // dictionaries owned by the host (block field labels/help, loss catalog
-// descriptions, guided-form copy) are localized in a separate content pass.
+// descriptions, guided-form copy) are localized in a separate content pass -
+// see docs/UX-ROADMAP.md WP31.
 
 export type Locale = "en" | "it";
 

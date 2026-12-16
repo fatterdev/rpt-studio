@@ -9,17 +9,21 @@
 // grid helpers shared by the host and the canvas.
 export type IrFieldType = "string" | "number" | "date" | "boolean";
 
-// The value class a format applies to: number, date,
+// The value class a format applies to (WP6, EXECUTIVE-PLAN §3.5): number, date,
 // boolean — strings have no formatting.
 export type IrFormatKind = "number" | "date" | "boolean";
 
 // Display format of a field value over the closed token grammar
 // (docs/FORMAT.md §Formatting): number patterns like `#,##0.00` with optional
-// `'literal'` prefix/suffix and `%`; date tokens yyyy/yy/MMMM/MM/dd/HH/hh/mm/ss/a;
-// boolean tokens trueFalse|yesNo|onOff|oneZero|tF|yN.
+// `'literal'` prefix/suffix, `%` and a `;negative` section; date tokens
+// yyyy/yy/MMMM/MMM/MM/M/dddd/ddd/dd/d/HH/hh/mm/m/ss/s/a; boolean tokens
+// trueFalse|yesNo|onOff|oneZero|tF|yN. `suppressIfZero` renders the empty
+// string for a zero magnitude; `reverseSign` flips the displayed sign (PR4).
 export interface IrFieldFormat {
   kind: IrFormatKind;
   pattern: string;
+  suppressIfZero?: boolean;
+  reverseSign?: boolean;
 }
 
 export interface IrField {
@@ -30,7 +34,10 @@ export interface IrField {
   description?: string;
   /** References a `dataSources[].id` (validated by the core). */
   sourceId?: string;
-  /** Display format; absent = the raw value renders. */
+  /** Absolute leaf path inside the source's model (D019, §9.1):
+   * dot-separated segments, `@attr`/`#text` included. Requires `sourceId`. */
+  modelPath?: string;
+  /** Display format (WP6, EXECUTIVE-PLAN §3.5); absent = the raw value renders. */
   format?: IrFieldFormat;
   /** Parameter prompt text (the string a host shows when asking for a value). */
   prompt?: string;
@@ -40,12 +47,52 @@ export interface IrField {
   multi?: boolean;
 }
 
+/** The closed model-kind set (D019, §9.1): an unknown value is a hard read
+ * error, never a silent fallback. */
+export type IrModelKind =
+  | "object"
+  | "array"
+  | "string"
+  | "number"
+  | "date"
+  | "boolean"
+  | "mixed";
+
+/** One declarative model segment (D019, §9.1): `object` carries non-empty
+ * `children`, `array` carries `item`, leaves carry neither; sibling names are
+ * unique; depth <= 32. */
+export interface IrModelNode {
+  /** Segment name (no dots); `@attr`/`#text` are the XML segments. */
+  name: string;
+  kind: IrModelKind;
+  label?: string;
+  description?: string;
+  /** Leaf value may be null/absent (leaves only). */
+  nullable?: boolean;
+  /** Free-form provenance (JSON Pointer or XPath). */
+  sourcePath?: string;
+  /** object only: the named members. */
+  children?: IrModelNode[];
+  /** array only: the element shape. */
+  item?: IrModelNode;
+}
+
+/** The neutral, inert data model of one source (D019, §9.1): shape only,
+ * never values; opens no connection and executes no query (D006/D010). */
+export interface IrDataModel {
+  /** Model contract version (this version writes 1). */
+  version: number;
+  root: IrModelNode;
+}
+
 /** A declarative data source (v2 §9): documentation only, never executed. */
 export interface IrDataSource {
   id: string;
   kind: string;
   description?: string;
   query?: string;
+  /** The neutral data model (D019, §9.1); absent = no model. */
+  model?: IrDataModel;
 }
 
 export interface IrMargins {
@@ -108,23 +155,55 @@ export interface IrBehavior {
   anchor?: IrAnchor;
 }
 
-// Rich runs (D014, docs/FORMAT.md §Runs): the
-// alternative content shape of a text node — `text` (plain) or non-empty
-// `runs`, never both. A run whose text is exactly "\n" is the line break.
-// The closed run-style grammar: fontFamily, fontSize (pt), bold, italic,
-// underline, color — nothing else rides a run.
+// Rich runs (D014 / WP9 + PR2, docs/FORMAT.md §Runs): the alternative content
+// shape of a text node — `text` (plain) or non-empty `runs`, never both. A run
+// whose text is exactly "\n" is the line break. A run is literal xor dynamic
+// (`fieldPath`/`expr` resolved inline); `paragraph` starts a paragraph. The
+// closed run-style grammar: fontFamily, fontSize (pt), bold, italic,
+// underline, strike, color, letterSpacing (mm).
 export interface IrRunStyle {
   fontFamily?: string;
   fontSize?: number; // pt
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
+  /** Strikethrough (PR2: the Crystal run grammar). */
+  strike?: boolean;
   color?: string;
+  /** Extra tracking in mm (PR2: the Crystal character spacing). */
+  letterSpacing?: number;
 }
 
+/** Paragraph line spacing (PR2): exactly one of `multiple` (a ratio of the
+ * natural line height) or `exact` (a fixed pitch in mm). */
+export interface IrLineSpacing {
+  multiple?: number;
+  exact?: number; // mm
+}
+
+/** Paragraph indents (PR2), mm; `firstLine` may be negative (hanging). */
+export interface IrParagraphIndent {
+  left?: number;
+  right?: number;
+  firstLine?: number;
+}
+
+/** The paragraph attributes that start at one run (PR2, docs/FORMAT.md §Runs):
+ * line spacing and indents. */
+export interface IrParagraphStyle {
+  lineSpacing?: IrLineSpacing;
+  indent?: IrParagraphIndent;
+}
+
+/** One rich run: literal text xor an inline `fieldPath`/`expr` binding, plus
+ * the closed run style and the optional paragraph attributes that start at
+ * this run (the first run after a `"\n"` break). */
 export interface IrTextRun {
-  text: string;
+  text?: string;
   style?: IrRunStyle;
+  fieldPath?: string;
+  expr?: IrExpr;
+  paragraph?: IrParagraphStyle;
 }
 
 // Table grid (D014 / WP9, docs/FORMAT.md §Tables): columns in mm, rows of
@@ -153,7 +232,7 @@ export interface IrBorderSide {
   color?: string;
 }
 
-// The closed style struct on every node - never a
+// The closed style struct on every node (WP6, EXECUTIVE-PLAN §3.5) - never a
 // free map: unknown keys fail the read, and the retired sinks (`margin*`,
 // `width`, `display`) are hard errors (docs/FORMAT.md §styleHints). Lengths:
 // fontSize and border widths in pt; letterSpacing and padding in mm. Colors are
@@ -182,6 +261,15 @@ export interface IrNodeStyle {
   breakBefore?: "page" | "avoid";
   breakAfter?: "page" | "avoid";
   keepWithNext?: boolean;
+  /** PR3 grow-to-fit (positioned): the runtime measures the content and grows
+   * the frame downward; following body siblings/rows shift. */
+  canGrow?: boolean;
+  /** PR3 rotated text (positioned text/field leaves): 0 | 90 | 180 | 270. */
+  textRotation?: 0 | 90 | 180 | 270;
+  /** PR3 drop-shadow preset (positioned): 1.5 mm offset, 35% black. */
+  dropShadow?: boolean;
+  /** PR3 corner radius in mm (positioned). */
+  cornerRadius?: number;
 }
 
 export type IrCheckboxDef = Record<string, never>;
@@ -220,6 +308,50 @@ export type IrCrosstabDef = {
   grid?: boolean;
   suppressEmptyRows?: boolean;
   suppressEmptyColumns?: boolean;
+  /** Multi-level row keys (D018 / CE3): the complete level list; the first
+   * entry equals `rowKeyPath`. Absent = the single `rowKeyPath` level. */
+  rowKeys?: string[];
+  /** Multi-level column keys, same rule as `rowKeys`. */
+  colKeys?: string[];
+};
+
+/** The closed gauge kind set (D018 / CE3, docs/FORMAT.md §Gauge). */
+export type IrGaugeKind = "arc" | "linear";
+
+export type IrGaugeBand = { from: number; to: number; color: string };
+
+/** The closed gauge def: one value path on a declared scale. The value
+ * resolves per placement; the scale and bands are authoring constants. */
+export type IrGaugeDef = {
+  kind: IrGaugeKind;
+  valuePath: string;
+  min: number;
+  max: number;
+  bands?: IrGaugeBand[];
+  label?: string;
+};
+
+/** The closed sparkline kind set (D018 / CE3, docs/FORMAT.md §Sparkline). */
+export type IrSparklineKind = "line" | "bar";
+
+/** The closed sparkline def: one compact series over the row source. */
+export type IrSparklineDef = {
+  kind: IrSparklineKind;
+  categoryPath: string;
+  valuePath: string;
+  agg: IrCrosstabAgg;
+  markers?: boolean;
+};
+
+/** The closed map def (D018 / CE3, docs/FORMAT.md §Map): a choropleth over a
+ * host-supplied GeoJSON feature collection (the geometry is host data). */
+export type IrMapDef = {
+  regionsPath: string;
+  namePath: string;
+  valuePath: string;
+  geometryPath: string;
+  palette?: string[];
+  legend?: boolean;
 };
 
 /** The closed chart kind set (D014 / WP10, docs/FORMAT.md §Chart) — a source
@@ -238,6 +370,8 @@ export type IrChartDef = {
   kind: IrChartKind;
   categoryPath: string;
   series: IrChartSeries[];
+  /** Explicit empty chart (D018 / CE6): the source carried no definition. */
+  empty?: boolean;
 };
 
 export interface IrExpr {
@@ -256,15 +390,35 @@ export interface IrNodeData {
 
 export type IrSortDir = "asc" | "desc" | "none" | (string & {});
 
+/** The group union rule (D018 / CE3, docs/FORMAT.md §Groups). */
+export type IrGroupUnion = "none" | "withFirstDetail" | "onEveryPage";
+
+/** Calendar-period bucketing of a group key (PR5, docs/FORMAT.md §Groups). */
+export type IrGroupPeriod = "day" | "week" | "month" | "quarter" | "year";
+
 export interface IrGroupDef {
   /** Unique within the repeat (`^[A-Za-z0-9_-]+$`). */
   id: string;
   /** Row-relative key path (same head rules as totals[].fieldPath). */
   keyPath: string;
+  /** Bucket the key value by a calendar period before sorting/breaking. */
+  period?: IrGroupPeriod;
   /** Row ordering the paginator applies before breaking (default asc). */
   sortDir: IrSortDir;
   /** Re-print the header when the group continues on the next page. */
   repeatHeader?: boolean;
+  /** The whole instance stays on one page where it fits (D018 / CE3). */
+  keepTogether?: boolean;
+  /** At most this many instances of the group per page (absent = unlimited). */
+  visibleGroupsPerPage?: number;
+  /** Every instance starts on a new page. */
+  startNewPage?: boolean;
+  /** The group union rule. */
+  union?: IrGroupUnion;
+  /** Minimum remaining page body (mm) required to open the instance. */
+  minHeightToStartNewPage?: number;
+  /** Restart the displayed page number at each instance. */
+  resetPageNumber?: boolean;
   /** Band printed when the group opens (section node, repeat-box-relative). */
   header?: IrNode;
   /** Band printed when the group closes. */
@@ -281,7 +435,7 @@ export interface IrRepeatSpec {
 
 // The `(string & {})` arm keeps completion for the known operators while tolerating
 // operators written by newer producers (additive enum values, same schemaVersion):
-// consumers degrade honestly, never hard-fail on same-version files.
+// consumers apply the documented fallback, never hard-fail on same-version files.
 export type IrConditionOperator = "truthy" | "falsy" | "equals" | "notEquals" | (string & {});
 
 /** `node.condition` (v2 §5.2): the declarative conditional guard. */
@@ -295,8 +449,20 @@ export interface IrConditionSpec {
 export type IrImageFit = "contain" | "cover" | "fill" | (string & {});
 
 export interface IrImageSpec {
-  source: string;
+  /** Static source: a relative path or a `data:` URI. Exactly one of
+   * `source`/`path`. */
+  source?: string;
+  /** Data-bound source (D018 / CE3): the data path resolving to the image
+   * value per row (a blob field). */
+  path?: string;
   fit?: IrImageFit;
+}
+
+/** One conditional-style rule (PR5, docs/FORMAT.md §Conditional styles): where
+ * `condition` evaluates truthy, `style` overlays the node's `styleHints`. */
+export interface IrStyleWhenRule {
+  condition: IrExpr;
+  style: IrNodeStyle;
 }
 
 export type IrNode = {
@@ -312,7 +478,10 @@ export type IrNode = {
     | "checkbox"
     | "barcode"
     | "crosstab"
-    | "chart";
+    | "chart"
+    | "gauge"
+    | "sparkline"
+    | "map";
   /** Human/AI-facing display name (outline, props, semantic views). */
   label?: string;
   /** Free annotation channel (typically AI-to-AI editing guidance). */
@@ -335,8 +504,15 @@ export type IrNode = {
   /** Chart definition (D014 / WP10, docs/FORMAT.md §Chart) — chart nodes
    * only; the closed shape, points aggregated at render time. */
   chart?: IrChartDef;
+  /** Gauge definition (D018 / CE3, docs/FORMAT.md §Gauge) — gauge nodes only. */
+  gauge?: IrGaugeDef;
+  /** Sparkline definition (D018 / CE3, docs/FORMAT.md §Sparkline) — sparkline
+   * nodes only. */
+  sparkline?: IrSparklineDef;
+  /** Map definition (D018 / CE3, docs/FORMAT.md §Map) — map nodes only. */
+  map?: IrMapDef;
   children?: IrNode[];
-  /** Closed style struct — never a free map. */
+  /** Closed style struct (WP6, EXECUTIVE-PLAN §3.5) — never a free map. */
   styleHints?: IrNodeStyle;
   /** Positioned layout only: the placement box in mm (the rendering truth). */
   frame?: IrFrame;
@@ -349,6 +525,9 @@ export type IrNode = {
   /** Visibility guard (v2 §5.3): absent = visible, `null` = unlowered guard
    * (hidden), `{lang, source}` = suppress-truthy evaluation. */
   hideWhen?: IrExpr | null;
+  /** Conditional styles (PR5, docs/FORMAT.md §Conditional styles): ordered
+   * `{condition, style}` rules; the first truthy rule overlays `styleHints`. */
+  styleWhen?: IrStyleWhenRule[];
   /** The node's data source (field/checkbox/barcode). */
   data?: IrNodeData;
   /** Field only: this node displays the named total (and carries no data). */
@@ -383,7 +562,7 @@ export interface IrLossDecision {
 // Totals (D014 / WP4, docs/FORMAT.md §Totals): computed aggregates displayed on
 // field nodes via their own `totalId` (v2 §5.1 — the v1 `nodeIds` registry is
 // gone). The kind list is fixed; unknown kinds are tolerated as additive enum
-// values (honest degradation, never a hard failure).
+// values (documented fallback, never a hard failure).
 export type IrTotalKind =
   | "sum"
   | "count"
@@ -431,8 +610,24 @@ export interface ProjectIR {
   fields: IrField[];
   document: IrNode;
   totals: IrTotal[];
+  /** First-class variables (D018 / CE3, docs/FORMAT.md §Variables). */
+  variables?: IrVariable[];
   losses: IrLossEntry[];
   decisions: IrLossDecision[];
+}
+
+/** One first-class variable (D018 / CE3): a named, executable value with an
+ * explicit instance scope. Every declaration executes, used or not. */
+export type IrVariableScope = "report" | "group" | "row";
+
+export interface IrVariable {
+  id: string;
+  name: string;
+  expr: IrExpr;
+  scope: IrVariableScope;
+  initial?: unknown;
+  /** group: a groups[].keyPath; row: a repeat alias or collection head. */
+  resetOn?: string;
 }
 
 export const SCHEMA_VERSION = "2";
@@ -647,7 +842,7 @@ export function nodeContentWidthMm(node: IrNode): number | undefined {
  * the page content box for the document root, `parent.frame.width` minus
  * padding for nested nodes, and the exact cell content width (columns minus
  * cell padding) for table-cell children. `undefined` when the parent has no
- * frame/valid cell placement — grid edits then fail honestly. */
+ * frame/valid cell placement - grid edits then fail validation. */
 export function parentContentWidthUm(ir: ProjectIR, nodeId: string): number | undefined {
   const walk = (node: IrNode, parentWidthUm: number | undefined): number | undefined => {
     if (node.id === nodeId) {

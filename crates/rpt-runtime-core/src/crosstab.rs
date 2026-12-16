@@ -6,12 +6,12 @@
 use rpt_core::{CrosstabDef, CrosstabTotals, FieldFormat, ProjectIr};
 use serde_json::Value;
 
-use crate::render::{format_or_raw, value_to_string, RuntimeWarning, WarningCode};
-use crate::totals::{primary_repeat, source_of, walk_value, Bucket, RowSource};
+use crate::render::{Diagnostic, codes, format_or_raw};
+use crate::totals::{Bucket, RowSource, primary_repeat, source_of, walk_value};
 
 /// The aggregated matrix: keys keep first-seen arrival order (the same
 /// deterministic convention the totals walk uses for group instances); a
-/// row×column combination never observed stays `None` — the honest empty
+/// row×column combination never observed stays `None` — the empty
 /// cell, never a zero.
 pub struct CrosstabMatrix {
     pub row_keys: Vec<Value>,
@@ -102,16 +102,50 @@ pub(crate) fn crosstab_path<'a>(
     walk_value(row, &key_parts).or_else(|| walk_value(data, &parts))
 }
 
+/// The composite key of one row for a level list (D018 / CE3): a single level
+/// keeps the plain value (the pre-CE3 shape); multiple levels become one array
+/// so the matrix keeps the exact level tuple. A missing level is `null` — the
+/// gap stays visible.
+fn crosstab_key(levels: &[&str], source: &RowSource, row: &Value, data: &Value) -> Value {
+    if levels.len() == 1 {
+        return crosstab_path(levels[0], source, row, data)
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    Value::Array(
+        levels
+            .iter()
+            .map(|path| {
+                crosstab_path(path, source, row, data)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect(),
+    )
+}
+
+/// A matrix key label: a composite level tuple joins with " / ".
+fn key_label(value: &Value) -> String {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(crate::render::value_to_string)
+            .collect::<Vec<_>>()
+            .join(" / "),
+        other => crate::render::value_to_string(other),
+    }
+}
+
 /// Aggregate the def over the row source (docs/FORMAT.md §Crosstab). A row
 /// source that is missing or not an array warns `crosstabFailed` and yields
-/// the honest empty matrix; zero rows yield the empty matrix without a
+/// the empty matrix; zero rows yield the empty matrix without a
 /// warning (the gap is visible, nothing failed).
 pub fn crosstab_matrix(
     ir: &ProjectIr,
     data: &Value,
     def: &CrosstabDef,
     node_id: &str,
-    warnings: &mut Vec<RuntimeWarning>,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> CrosstabMatrix {
     let totals = def.totals.unwrap_or_default();
     let empty = CrosstabMatrix {
@@ -124,24 +158,28 @@ pub fn crosstab_matrix(
         totals,
     };
     let Some(source) = crosstab_row_source(ir, def) else {
-        warnings.push(RuntimeWarning {
-            node_id: node_id.to_string(),
-            code: WarningCode::CrosstabFailed,
-            message: format!(
-                "crosstab \"{node_id}\" has no row source (no repeat matches its measure path and the document has no primary repeat); renders empty"
-            ),
-        });
+        diagnostics.push(
+            Diagnostic::error(
+                codes::CROSSTAB_FAILED,
+                format!(
+                    "crosstab \"{node_id}\" has no row source (no repeat matches its measure path and the document has no primary repeat)"
+                ),
+            )
+            .at_node(node_id),
+        );
         return empty;
     };
     let Some(Value::Array(rows)) = data.get(&source.collection_path) else {
-        warnings.push(RuntimeWarning {
-            node_id: node_id.to_string(),
-            code: WarningCode::CrosstabFailed,
-            message: format!(
-                "crosstab \"{node_id}\" row source {:?} is missing or not an array in the data; renders empty",
-                source.collection_path
-            ),
-        });
+        diagnostics.push(
+            Diagnostic::error(
+                codes::CROSSTAB_FAILED,
+                format!(
+                    "crosstab \"{node_id}\" row source {:?} is missing or not an array in the data",
+                    source.collection_path
+                ),
+            )
+            .at_node(node_id),
+        );
         return empty;
     };
     // The repeat's row filter (D014 / WP11, docs/FORMAT.md §Filters): the row
@@ -154,7 +192,7 @@ pub fn crosstab_matrix(
             script,
             &source.alias,
             rows,
-            warnings,
+            diagnostics,
         ),
         None => (0..rows.len()).collect(),
     };
@@ -166,14 +204,21 @@ pub fn crosstab_matrix(
     let mut col_buckets: Vec<Bucket> = Vec::new();
     let mut grand = Bucket::default();
 
+    let row_levels: Vec<&str> = if def.row_keys.is_empty() {
+        vec![def.row_key_path.as_str()]
+    } else {
+        def.row_keys.iter().map(String::as_str).collect()
+    };
+    let col_levels: Vec<&str> = if def.col_keys.is_empty() {
+        vec![def.col_key_path.as_str()]
+    } else {
+        def.col_keys.iter().map(String::as_str).collect()
+    };
+
     for &index in &kept {
         let row = &rows[index];
-        let row_key = crosstab_path(&def.row_key_path, &source, row, data)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let col_key = crosstab_path(&def.col_key_path, &source, row, data)
-            .cloned()
-            .unwrap_or(Value::Null);
+        let row_key = crosstab_key(&row_levels, &source, row, data);
+        let col_key = crosstab_key(&col_levels, &source, row, data);
         let measure = crosstab_path(&def.measure_path, &source, row, data);
         let row_index = match row_keys.iter().position(|k| *k == row_key) {
             Some(index) => index,
@@ -210,13 +255,13 @@ pub fn crosstab_matrix(
         }
     }
 
-    let mut cells: Vec<Vec<Option<Value>>> = buckets
+    let cells: Vec<Vec<Option<Value>>> = buckets
         .iter()
         .map(|row| {
             row.iter()
                 .map(|bucket| {
                     // A combination never observed has no bucket semantics —
-                    // the honest empty cell (a zero would be a guessed
+                    // the empty cell (a zero would be a guessed
                     // value; an observed bucket whose values were all null
                     // finalizes like any total bucket does).
                     (bucket.rows > 0)
@@ -312,20 +357,20 @@ pub fn crosstab_render(
     };
     CrosstabRender {
         corner: String::new(),
-        cols: matrix.col_keys.iter().map(value_to_string).collect(),
-        rows: matrix.row_keys.iter().map(value_to_string).collect(),
+        cols: matrix.col_keys.iter().map(key_label).collect(),
+        rows: matrix.row_keys.iter().map(key_label).collect(),
         cells: matrix
             .cells
             .iter()
-            .map(|row| row.iter().map(|cell| cell_text(cell)).collect())
+            .map(|row| row.iter().map(&cell_text).collect())
             .collect(),
         row_totals: if matrix.totals.per_row {
-            matrix.row_totals.iter().map(|v| cell_text(v)).collect()
+            matrix.row_totals.iter().map(&cell_text).collect()
         } else {
             Vec::new()
         },
         col_totals: if matrix.totals.per_column {
-            matrix.col_totals.iter().map(|v| cell_text(v)).collect()
+            matrix.col_totals.iter().map(&cell_text).collect()
         } else {
             Vec::new()
         },
@@ -359,7 +404,7 @@ fn mm_of(value: f64) -> rpt_core::Mm {
 /// surfaces correspond). `None` (a crosstab inside a table cell, where no
 /// width is pinned) omits the `colgroup` — the browser auto-layouts, the
 /// documented degradation of the cell case. Missing combinations render the
-/// honest empty cell. `grid` (def.grid, WP10 D3) pins the cell border
+/// empty cell. `grid` (def.grid, WP10 D3) pins the cell border
 /// geometry: 0.5pt solid #999999 on every cell with `border-collapse`.
 pub fn crosstab_table_html(
     id: &str,
@@ -485,6 +530,7 @@ pub(crate) fn crosstab_synth_table(
                 frame: None,
                 role: None,
                 visibility: None,
+                style_when: Vec::new(),
             }],
             col_span: None,
             row_span: None,

@@ -200,7 +200,7 @@ fn totals_emit_the_engine_call_in_every_target() {
         );
         // The node is a display node: no data expression, no unbound note.
         let span = content
-            .split(&format!("data-node-id=\"grandTotal\""))
+            .split("data-node-id=\"grandTotal\"")
             .nth(1)
             .expect("the display node is exported")
             .to_string();
@@ -256,11 +256,15 @@ fn nested_section_ir() -> ProjectIr {
         height: Mm::from_i64(120).unwrap(),
     });
     ir.document.frame = Some(frame(0.0, 0.0, 90.0, 110.0));
-    ir.document.children = Some(vec![node("posBody", NodeKind::Section)
-        .framed(frame(20.0, 80.0, 60.0, 20.0))
-        .with_children(vec![node("posNote", NodeKind::Text)
-            .framed(frame(0.0, 0.0, 40.0, 6.0))
-            .with_text("Nested")])]);
+    ir.document.children = Some(vec![
+        node("posBody", NodeKind::Section)
+            .framed(frame(20.0, 80.0, 60.0, 20.0))
+            .with_children(vec![
+                node("posNote", NodeKind::Text)
+                    .framed(frame(0.0, 0.0, 40.0, 6.0))
+                    .with_text("Nested"),
+            ]),
+    ]);
     ir.repeats.clear();
     ir.bindings.clear();
     ir.fields.clear();
@@ -369,10 +373,7 @@ fn formatted_ir() -> ProjectIr {
         path: "item.qty".to_string(),
         kind: FieldType::Number,
         label: None,
-        format: Some(FieldFormat {
-            kind: FormatKind::Number,
-            pattern: "#,##0.00".to_string(),
-        }),
+        format: Some(FieldFormat::new(FormatKind::Number, "#,##0.00")),
         prompt: None,
         default: None,
         multi: None,

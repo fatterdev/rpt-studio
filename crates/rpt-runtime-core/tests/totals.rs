@@ -1,10 +1,10 @@
-// Totals goldens: the totals engine executes the same
+// WP4 goldens (EXECUTIVE-PLAN §5): the totals engine executes the same
 // semantics in every backend — flow HTML, positioned HTML and PDF. The goldens
 // pinned here (docs/FORMAT.md §Totals):
 // - report-scope final kinds display the completed bucket (grand total);
 // - running kinds display the accumulator as of the current row;
 // - an empty bucket is not invented data (sum/count are 0, avg/min have no
-//   value → honest placeholder + warning);
+//   value  empty value + warning);
 // - page scope is evaluated by the positioned runtime only (flow renders the
 //   placeholder + warning);
 // - the same value lands in the PDF.
@@ -12,7 +12,7 @@ use rpt_core::{
     Binding, CustomSize, Field, FieldType, Frame, Layout, Margins, Meta, Mm, MmSigned, Node,
     NodeId, NodeKind, PageSetup, PageSize, ProjectIr, Repeat, TotalDef, TotalKind, TotalScope,
 };
-use rpt_runtime_core::{render_to_html, render_to_pdf, RenderOptions, WarningCode};
+use rpt_runtime_core::{RenderOptions, render_to_html, render_to_pdf};
 use serde_json::json;
 
 fn frame(x: f64, y: f64, w: f64, h: f64) -> Frame {
@@ -40,7 +40,6 @@ fn node(id: &str, kind: NodeKind) -> Node {
         barcode: None,
         crosstab: None,
         chart: None,
-        
     }
 }
 
@@ -120,22 +119,6 @@ fn positioned_ir() -> ProjectIr {
     ir.document.children = Some(vec![
         framed(node("title", NodeKind::Text), frame(0.0, 0.0, 80.0, 5.0)),
         repeat,
-        framed(
-            node("reportTotal", NodeKind::Field),
-            frame(40.0, 20.0, 30.0, 5.0),
-        ),
-        framed(
-            node("avgTotal", NodeKind::Field),
-            frame(40.0, 30.0, 30.0, 5.0),
-        ),
-        framed(
-            node("emptySum", NodeKind::Field),
-            frame(40.0, 40.0, 30.0, 5.0),
-        ),
-        framed(
-            node("emptyAvg", NodeKind::Field),
-            frame(0.0, 40.0, 30.0, 5.0),
-        ),
     ]);
     ir.bindings.push(Binding {
         node_id: NodeId::new("rowQty").unwrap(),
@@ -179,9 +162,19 @@ fn add_total(
     });
 }
 
+fn add_display(ir: &mut ProjectIr, id: &str, x: f64, y: f64) {
+    ir.document
+        .children
+        .as_mut()
+        .unwrap()
+        .push(framed(node(id, NodeKind::Field), frame(x, y, 30.0, 5.0)));
+}
+
 #[test]
 fn report_scope_sum_displays_the_grand_total_everywhere() {
     let mut ir = positioned_ir();
+    add_display(&mut ir, "reportTotal", 40.0, 20.0);
+    add_display(&mut ir, "avgTotal", 40.0, 30.0);
     // `grand` sits INSIDE the repeat row and still shows the completed bucket;
     // `reportTotal` sits in the body: same value.
     add_total(
@@ -216,18 +209,10 @@ fn report_scope_sum_displays_the_grand_total_everywhere() {
     assert!(html.contains(">16</span>"), "{html}");
     assert!(html.contains(">8</span>"), "{html}");
     let pdf = render_to_pdf(&ir, &data(), &RenderOptions::default()).expect("pdf");
+    assert!(pdf.ok, "{:?}", pdf.errors);
     assert!(pdf.bytes.starts_with(b"%PDF"));
-    // The only warnings are the two plain unbound fields of the fixture
-    // (emptySum/emptyAvg carry no total in this test): the totals themselves
-    // resolve cleanly.
-    assert!(
-        pdf.warnings
-            .iter()
-            .all(|w| w.code == WarningCode::UnboundField
-                && (w.node_id == "emptySum" || w.node_id == "emptyAvg")),
-        "{:?}",
-        pdf.warnings
-    );
+    // The totals resolve cleanly; no field warnings remain in the fixture.
+    assert!(pdf.warnings.is_empty(), "{:?}", pdf.warnings);
 }
 
 #[test]
@@ -268,6 +253,8 @@ fn running_kinds_show_the_accumulator_per_row() {
 #[test]
 fn empty_buckets_are_not_invented() {
     let mut ir = positioned_ir();
+    add_display(&mut ir, "emptySum", 40.0, 40.0);
+    add_display(&mut ir, "emptyAvg", 0.0, 40.0);
     // Both totals aggregate a collection absent from the data.
     add_total(
         &mut ir,
@@ -287,17 +274,28 @@ fn empty_buckets_are_not_invented() {
     );
     ir.validate().unwrap();
     let out = render_to_html(&ir, &data(), &RenderOptions::default()).expect("renders");
-    // Sum over no rows = 0 (determined); avg over no rows = no value.
-    assert!(out.html.contains(">0</span>"), "{}", out.html);
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnresolvedTotal && w.message.contains("no value")));
+    // Sum over no rows = 0 (determined); avg over no rows = no value → error.
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::TOTAL_FAILED
+                && w.message.contains("no value"))
+    );
 }
 
 #[test]
 fn page_scope_is_the_positioned_runtimes_job() {
     let mut ir = positioned_ir();
+    add_display(&mut ir, "reportTotal", 40.0, 20.0);
+    add_total(
+        &mut ir,
+        "tGrand",
+        "grand",
+        TotalKind::Sum,
+        "orderlines.qty",
+        TotalScope::Report,
+    );
     add_total(
         &mut ir,
         "tPage",
@@ -308,27 +306,31 @@ fn page_scope_is_the_positioned_runtimes_job() {
     );
     ir.validate().unwrap();
     // Positioned: the bucket for page 1 is the whole body = 16.
-    let html = render_to_html(&ir, &data(), &RenderOptions::default())
-        .expect("renders")
-        .html;
+    let html = render_to_html(&ir, &data(), &RenderOptions::default()).expect("renders");
+    assert!(html.ok, "{:?}", html.errors);
+    let html = html.html;
     assert!(html.contains(">16</span>"), "{html}");
-    // Flow: no pagination → honest placeholder + warning.
+    // Flow: no pagination  empty value + warning.
     ir.layout = Layout::Flow;
     ir.schema_version = "0".to_string();
     for child in ir.document.children.as_mut().unwrap() {
         child.frame = None;
     }
     let out = render_to_html(&ir, &data(), &RenderOptions::default()).expect("renders");
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnresolvedTotal
-            && w.message.contains("only the positioned runtime paginates")));
+    assert!(!out.ok);
+    assert!(
+        out.errors
+            .iter()
+            .any(|w| w.code == rpt_runtime_core::codes::TOTAL_FAILED
+                && w.message.contains("only the positioned runtime paginates"))
+    );
 }
 
 #[test]
-fn unknown_kinds_and_group_scope_degrade_honestly() {
+fn unknown_kinds_and_group_scope_degrade_to_the_documented_fallback() {
     let mut ir = positioned_ir();
+    add_display(&mut ir, "reportTotal", 40.0, 20.0);
+    add_display(&mut ir, "avgTotal", 40.0, 30.0);
     add_total(
         &mut ir,
         "tMedian",
@@ -348,14 +350,15 @@ fn unknown_kinds_and_group_scope_degrade_honestly() {
     ir.totals[1].reset_on = Some("orderlines.label".to_string());
     ir.validate().unwrap();
     let out = render_to_html(&ir, &data(), &RenderOptions::default()).expect("renders");
+    assert!(!out.ok);
     assert_eq!(
-        out.warnings
+        out.errors
             .iter()
-            .filter(|w| w.code == WarningCode::UnresolvedTotal)
+            .filter(|w| w.code == rpt_runtime_core::codes::TOTAL_FAILED)
             .count(),
         2,
         "{:?}",
-        out.warnings
+        out.errors
     );
 }
 
@@ -363,6 +366,9 @@ fn unknown_kinds_and_group_scope_degrade_honestly() {
 fn compute_totals_exposes_report_scope_values_by_id() {
     use rpt_runtime_core::compute_totals;
     let mut ir = positioned_ir();
+    add_display(&mut ir, "reportTotal", 40.0, 20.0);
+    add_display(&mut ir, "avgTotal", 40.0, 30.0);
+    add_display(&mut ir, "emptySum", 40.0, 40.0);
     add_total(
         &mut ir,
         "tSum",
@@ -392,9 +398,8 @@ fn compute_totals_exposes_report_scope_values_by_id() {
     assert_eq!(out.values.get("tSum").and_then(|v| v.as_f64()), Some(16.0));
     assert_eq!(out.values.get("tAvg").and_then(|v| v.as_f64()), Some(8.0));
     // Page scope needs the paginator: a warning, never a guessed value.
-    assert!(out.values.get("tPage").is_none());
-    assert!(out
-        .warnings
-        .iter()
-        .any(|w| w.code == WarningCode::UnresolvedTotal && w.message.contains("tPage")));
+    assert!(!out.values.contains_key("tPage"));
+    assert!(out.warnings.iter().any(
+        |w| w.code == rpt_runtime_core::codes::TOTAL_UNRESOLVED && w.message.contains("tPage")
+    ));
 }

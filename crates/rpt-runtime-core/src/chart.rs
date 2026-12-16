@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::afm;
 use crate::crosstab::{crosstab_path, def_row_source};
 use crate::pdf::{self, Op, Rgb};
-use crate::render::{value_to_string, RuntimeWarning, WarningCode};
+use crate::render::{Diagnostic, codes, value_to_string};
 use crate::totals::Bucket;
 
 /// The pinned series palette (docs/FORMAT.md §Chart): the hex rides the SVG,
@@ -33,7 +33,7 @@ const LINE_WIDTH_MM: f64 = 0.6;
 
 /// The aggregated points (docs/FORMAT.md §Chart): categories keep first-seen
 /// arrival order (the same convention the crosstab walk uses); a category a
-/// series never observed stays `None` — the honest gap, never an invented
+/// series never observed stays `None` — the gap, never an invented
 /// zero.
 pub struct ChartPoints {
     pub kind: ChartKind,
@@ -57,17 +57,24 @@ fn empty_points(kind: ChartKind) -> ChartPoints {
 
 /// Aggregate the def over the row source (docs/FORMAT.md §Chart). The row
 /// source is the repeat the category path names (alias head, then collection
-/// head), else the primary repeat — the same rules a crosstab's row source
+/// head), else the primary repeat - the same rules a crosstab's row source
 /// applies. A row source that is missing or not an array warns `chartFailed`
-/// and yields the honest empty points; zero rows yield the empty points
-/// without a warning (the gap is visible, nothing failed).
+/// and yields the empty points; zero rows yield the empty points without a
+/// warning (the gap is visible, nothing failed). An explicit empty chart
+/// (`def.empty`, D018 / CE6) draws the bare axes: the source carried no
+/// definition, so there is nothing to aggregate. The `chart.empty` warning
+/// rides the reader/validation findings (it is a source fact, not a render
+/// failure).
 pub fn chart_points(
     ir: &ProjectIr,
     data: &Value,
     def: &ChartDef,
     node_id: &str,
-    warnings: &mut Vec<RuntimeWarning>,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> ChartPoints {
+    if def.empty {
+        return empty_points(def.kind);
+    }
     let head = def
         .category_path
         .split('.')
@@ -76,24 +83,28 @@ pub fn chart_points(
         .trim()
         .to_string();
     let Some(source) = def_row_source(ir, &head) else {
-        warnings.push(RuntimeWarning {
-            node_id: node_id.to_string(),
-            code: WarningCode::ChartFailed,
-            message: format!(
-                "chart \"{node_id}\" has no row source (no repeat matches its category path and the document has no primary repeat); renders empty"
-            ),
-        });
+        diagnostics.push(
+            Diagnostic::error(
+                codes::CHART_FAILED,
+                format!(
+                    "chart \"{node_id}\" has no row source (no repeat matches its category path and the document has no primary repeat)"
+                ),
+            )
+            .at_node(node_id),
+        );
         return empty_points(def.kind);
     };
     let Some(Value::Array(rows)) = data.get(&source.collection_path) else {
-        warnings.push(RuntimeWarning {
-            node_id: node_id.to_string(),
-            code: WarningCode::ChartFailed,
-            message: format!(
-                "chart \"{node_id}\" row source {:?} is missing or not an array in the data; renders empty",
-                source.collection_path
-            ),
-        });
+        diagnostics.push(
+            Diagnostic::error(
+                codes::CHART_FAILED,
+                format!(
+                    "chart \"{node_id}\" row source {:?} is missing or not an array in the data",
+                    source.collection_path
+                ),
+            )
+            .at_node(node_id),
+        );
         return empty_points(def.kind);
     };
     // The repeat's row filter (D014 / WP11, docs/FORMAT.md §Filters): the row
@@ -106,7 +117,7 @@ pub fn chart_points(
             script,
             &source.alias,
             rows,
-            warnings,
+            diagnostics,
         ),
         None => (0..rows.len()).collect(),
     };
@@ -322,7 +333,7 @@ fn chart_shapes_bar_line(
         }
     }
     if hi <= lo {
-        // A degenerate span (all zero / no values) still draws honest axes.
+        // A degenerate span (all zero / no values) still draws bare axes.
         hi = lo + 1.0;
     }
     let y_of = |v: f64| plot_bottom - (v - lo) / (hi - lo) * plot_h;
@@ -393,7 +404,7 @@ fn chart_shapes_bar_line(
         ChartKind::Line => {
             for (si, series) in points.series.iter().enumerate() {
                 // A category the series never observed breaks the polyline —
-                // the honest gap, never an invented zero.
+                // the gap, never an invented zero.
                 let mut run: Vec<(f64, f64)> = Vec::new();
                 for (ci, value) in series.values.iter().enumerate() {
                     if let Some(v) = value.as_ref().and_then(numeric_f64) {

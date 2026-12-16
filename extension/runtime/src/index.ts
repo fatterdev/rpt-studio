@@ -13,33 +13,66 @@ export interface RenderOptions {
   /**
    * External image assets for v2 `image.source` paths (rpts-v2 §5.6): a
    * reportset-relative path -> bytes (Uint8Array) or an already base64-encoded
-   * string. Embedded `data:` sources need no entry; a missing path degrades to
-   * the honest empty box + `missingAsset` warning.
+   * string. Embedded `data:` sources need no entry; a declared source that
+   * does not resolve is an `image.asset` error.
    */
   assets?: Record<string, string | Uint8Array>;
 }
 
 // `(string & {})` tolerates codes from newer runtimes instead of lying about the union.
-export type WarningCode =
-  | "unboundField"
-  | "repeatWithoutCollection"
-  | "unboundConditional"
-  | "unknownOperator"
-  | "unsupportedGlyphs"
-  | "unresolvedTotal"
-  | "unknownProperty"
-  | "unsupportedValue"
+export type DiagnosticCode =
+  | "value.missing"
+  | "value.required"
+  | "field.unbound"
+  | "condition.unbound"
+  | "condition.operator"
+  | "repeat.collection"
+  | "repeat.source"
+  | "checkbox.failed"
+  | "barcode.failed"
+  | "crosstab.failed"
+  | "chart.failed"
+  | "gauge.failed"
+  | "sparkline.failed"
+  | "map.failed"
+  | "image.asset"
+  | "image.encoding"
+  | "image.data"
+  | "visibility.failed"
+  | "expr.failed"
+  | "filter.failed"
+  | "variable.failed"
+  | "total.failed"
+  | "groups.unsupported"
+  | "table.cell"
+  | "enum.unsupported"
+  | "property.unknown"
+  | "role.unknown"
+  | "pdf.glyphs"
+  | "layout.overflow"
+  | "table.overflow"
+  | "total.unresolved"
   | (string & {});
 
-export interface RuntimeWarning {
-  nodeId: string;
-  code: WarningCode;
+/** One structured runtime diagnostic (D018 / CE5). */
+export interface RuntimeDiagnostic {
+  code: DiagnosticCode;
+  severity: "error" | "warning";
+  nodeId?: string;
+  path?: string;
+  fieldPath?: string;
   message: string;
 }
 
+/** Compatibility alias: the warning list uses the same shape. */
+export type RuntimeWarning = RuntimeDiagnostic;
+
 export interface RenderResult {
+  /** `false` means a construct error stopped the render; `html` is empty. */
+  ok: boolean;
   html: string;
-  warnings: RuntimeWarning[];
+  warnings: RuntimeDiagnostic[];
+  errors: RuntimeDiagnostic[];
 }
 
 /** Report-scope totals keyed by total id (docs/FORMAT.md §Totals). */
@@ -47,7 +80,7 @@ export type ComputedTotals = Record<string, number | string | boolean>;
 
 export interface ComputeTotalsResult {
   values: ComputedTotals;
-  warnings: RuntimeWarning[];
+  warnings: RuntimeDiagnostic[];
 }
 
 /** One active loop scope of a script evaluation (docs/RUNTIME.md). */
@@ -74,10 +107,13 @@ export type ExprValue = string | number | boolean | null;
 /** The closed barcode symbology set (docs/FORMAT.md §Barcode). */
 export type BarcodeSymbology = "code128" | "code39" | "ean13" | "qr";
 
-/** Byte-direct PDF result (v2): the PDF file plus the same honest warnings. */
+/** Byte-direct PDF result (v2): the PDF file plus the same structured diagnostics. */
 export interface PdfRenderResult {
+  /** `false` means a construct error stopped the render; `bytes` is empty. */
+  ok: boolean;
   bytes: Uint8Array;
-  warnings: RuntimeWarning[];
+  warnings: RuntimeDiagnostic[];
+  errors: RuntimeDiagnostic[];
 }
 
 /** The frame extents for a positioned barcode SVG (mm). */
@@ -140,14 +176,14 @@ export interface TemplateRuntime {
    * Encode one value to the barcode SVG (docs/FORMAT.md §Barcode) — the same
    * encoder the runtime renders with (`code128 | code39 | ean13 | qr`). Empty
    * frame = natural size; with a frame the SVG carries the explicit mm extents.
-   * Throws the encoder's message when the value cannot be encoded honestly.
+   * Throws the encoder's message when the value cannot be encoded.
    */
   barcodeSvg(value: string, symbology: BarcodeSymbology, frame?: BarcodeFrame): string;
   /**
    * Resolve one `barcode` node to its SVG by node id (the exported templates'
    * `rs-barcode "nodeId"` / `Model.Barcodes["nodeId"]` engine calls): symbology
    * from the IR, value from the binding with the active loop scopes. Throws
-   * the honest message when the node is not a bound barcode or the value
+   * an error when the node is not a bound barcode or the value
    * cannot be encoded.
    */
   barcodeSvgByNode(
@@ -162,19 +198,37 @@ export interface TemplateRuntime {
    * FORMAT.md §Crosstab — the exported templates' `rs-crosstab "nodeId"` /
    * `Model.Crosstabs["nodeId"]` engine calls): the def rides the IR, the
    * matrix aggregates over the row source against the data. Throws the
-   * honest message when the node is not a crosstab; a failed walk renders
-   * the honest empty table.
+   * an error when the node is not a crosstab or the walk fails (no empty
+   * table fallback).
    */
   crosstabHtmlByNode(template: RptsTemplate, data: unknown, nodeId: string): string;
   /**
    * Resolve one `chart` node to its rendered SVG by node id (docs/FORMAT.md
    * §Chart — the exported templates' `rs-chart "nodeId"` /
    * `Model.Charts["nodeId"]` engine calls): the def rides the IR, the points
-   * aggregate over the row source against the data. Throws the honest
-   * message when the node is not a chart; a failed walk renders the honest
-   * empty chart.
+   * aggregate over the row source against the data. Throws an error
+   * when the node is not a chart or the walk fails (no empty
+   * chart fallback).
    */
   chartSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string;
+  /**
+   * Resolve one `gauge` node to its rendered SVG by node id (docs/FORMAT.md
+   * §Gauge, D018 / CE3): the def rides the IR, the value resolves against the
+   * data. A missing value renders the scale without a needle.
+   */
+  gaugeSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string;
+  /**
+   * Resolve one `sparkline` node to its rendered SVG by node id (docs/FORMAT.md
+   * §Sparkline): the def rides the IR, the points aggregate over the row
+   * source.
+   */
+  sparklineSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string;
+  /**
+   * Resolve one `map` node to its rendered SVG by node id (docs/FORMAT.md
+   * §Map): the def rides the IR, the host feature collection supplies the
+   * GeoJSON geometry.
+   */
+  mapSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string;
 }
 
 // wasm-bindgen web glue (bundled at build time; the .wasm is a sibling asset).
@@ -185,7 +239,10 @@ import init, {
   compute_totals,
   crosstab_html_by_node,
   eval_expr,
+  gauge_svg_by_node,
   load_bytes,
+  map_svg_by_node,
+  sparkline_svg_by_node,
   render_to_html,
   render_to_pdf,
   sample_data,
@@ -267,8 +324,10 @@ export async function createRuntime(
         encodeOptions(options)
       );
       return {
+        ok: result.ok,
         bytes: result.bytes,
-        warnings: JSON.parse(result.warnings) as RuntimeWarning[],
+        warnings: JSON.parse(result.warnings) as RuntimeDiagnostic[],
+        errors: JSON.parse(result.errors) as RuntimeDiagnostic[],
       };
     },
     sampleData(template: RptsTemplate): unknown {
@@ -305,8 +364,10 @@ export async function createRuntime(
             encodeOptions(withAssets(options))
           );
           return {
+            ok: result.ok,
             bytes: result.bytes,
-            warnings: JSON.parse(result.warnings) as RuntimeWarning[],
+            warnings: JSON.parse(result.warnings) as RuntimeDiagnostic[],
+            errors: JSON.parse(result.errors) as RuntimeDiagnostic[],
           };
         },
       };
@@ -361,6 +422,27 @@ export async function createRuntime(
     },
     chartSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string {
       return chart_svg_by_node(
+        JSON.stringify(template),
+        JSON.stringify(data ?? null),
+        nodeId
+      );
+    },
+    gaugeSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string {
+      return gauge_svg_by_node(
+        JSON.stringify(template),
+        JSON.stringify(data ?? null),
+        nodeId
+      );
+    },
+    sparklineSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string {
+      return sparkline_svg_by_node(
+        JSON.stringify(template),
+        JSON.stringify(data ?? null),
+        nodeId
+      );
+    },
+    mapSvgByNode(template: RptsTemplate, data: unknown, nodeId: string): string {
+      return map_svg_by_node(
         JSON.stringify(template),
         JSON.stringify(data ?? null),
         nodeId

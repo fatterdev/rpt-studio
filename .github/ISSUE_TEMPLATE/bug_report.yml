@@ -1,0 +1,92 @@
+name: Bug report
+description: Something failed, crashed or produced the wrong output.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please run **rpt-studio: Diagnostics** first and
+        paste the redacted block below. It contains versions, paths and counts
+        only — never report contents, sample data or secrets.
+
+        Do not attach proprietary reports, customer data or connection strings.
+        A neutral reproduction with generic field names is enough.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics block
+      description: Run `rpt-studio: Diagnostics` (command palette or the pulse icon in the Actions/Problems view titles), copy the block and paste it here.
+      render: markdown
+      placeholder: |
+        # rpt-studio diagnostics
+        Generated: ...
+        ## Versions
+        ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands and the smallest sequence that shows the problem.
+      placeholder: |
+        1. Open a folder and run rpt-studio: New Reportset
+        2. Insert a Field block
+        3. Run rpt-studio: Export As… → Handlebars
+        4. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include the notification text, the error code and the Problems entry if there is one.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Install / activation
+        - Designer canvas
+        - Import (Crystal, SSRS, Jasper, BIRT, FastReport, Stimulsoft, DevExpress)
+        - Data model / bindings
+        - Export / runtime bundle
+        - Print / PDF
+        - MCP server
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: source-format
+    attributes:
+      label: Source format (import only)
+      description: The extension and the producer/version, if known.
+      placeholder: "Crystal .rpt, SSRS .rdl, Jasper .jrxml, BIRT .rptdesign, FRX, MRT, REPX"
+  - type: dropdown
+    id: reportset-form
+    attributes:
+      label: Reportset form
+      options:
+        - Single file (.rpts)
+        - Folder (.rpts folder)
+        - Packed (.rptz)
+        - Not applicable
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: The diagnostics block is redacted and contains no report contents, sample data or secrets.
+          required: true
+        - label: I did not attach a proprietary report or customer data.
+          required: true

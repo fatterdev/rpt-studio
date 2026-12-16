@@ -31,19 +31,11 @@ export function nodeReportsetFs(): ReportsetFs {
       }
     },
     async rename(from, to) {
-      try {
-        await fsp.rename(from, to);
-      } catch (err) {
-        // Windows refuses rename-over-existing (EPERM/EEXIST). Overwrite the
-        // target in place and drop the temp; the old bytes stay until the
-        // copy starts, unlike a delete-then-rename window.
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST" && code !== "EPERM") {
-          throw err;
-        }
-        await fsp.copyFile(from, to);
-        await fsp.rm(from, { force: true });
-      }
+      // `fs.rename` replaces an existing target atomically on Windows
+      // (`MoveFileEx`) and POSIX. The temp is always a sibling of the target,
+      // so a cross-device rename cannot happen; a locked target fails loudly
+      // instead of falling back to a non-atomic copy (PR11: no partial write).
+      await fsp.rename(from, to);
     },
     async delete(path, options) {
       await fsp.rm(path, { recursive: options.recursive, force: true });

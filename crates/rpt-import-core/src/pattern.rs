@@ -1,9 +1,9 @@
 //! Source display-format translation into the closed WP6 token grammar
-//! (docs/FORMAT.md §Formatting).
+//! (docs/EXECUTIVE-PLAN §3.5 Formato, docs/FORMAT.md §Formatting).
 //!
 //! A source pattern either maps **exactly** to a canonical token of
 //! `rpt_core::check_format_pattern` or it does not translate: the caller then
-//! emits the honest `Open` ledger row (`loss.format.patterns`) and no format
+//! emits the `Open` ledger row (`loss.format.patterns`) and no format
 //! is attached — the raw value stays visible. No approximation, ever.
 
 use rpt_core::{FieldFormat, FormatKind, check_format_pattern};
@@ -60,7 +60,7 @@ pub fn translate_date(raw: &str) -> Option<FieldFormat> {
 
 /// .NET entry point: the single-letter standard date/time specifiers
 /// (`d`/`D`/`t`/`T`/`f`/`F`/`g`/`G`) resolve from the host locale, so they
-/// never translate (the caller keeps the honest `Open` row); custom cores and
+/// never translate (the caller keeps the `Open` row); custom cores and
 /// letter-based patterns do.
 pub fn translate_dotnet(raw: &str) -> Option<FieldFormat> {
     let s = raw.trim();
@@ -104,7 +104,7 @@ pub fn translate(raw: &str) -> Option<FieldFormat> {
 fn checked(kind: FormatKind, pattern: String) -> Option<FieldFormat> {
     check_format_pattern(kind, &pattern)
         .ok()
-        .map(|_| FieldFormat { kind, pattern })
+        .map(|_| FieldFormat::new(kind, pattern))
 }
 
 #[cfg(test)]
@@ -133,10 +133,7 @@ mod tests {
         assert!(translate("0.0#").is_none());
         assert_eq!(
             translate("dd/MM/yyyy").unwrap(),
-            FieldFormat {
-                kind: FormatKind::Date,
-                pattern: "dd/MM/yyyy".to_string()
-            }
+            FieldFormat::new(FormatKind::Date, "dd/MM/yyyy")
         );
         assert!(translate("yyyy-MM-dd HH:mm").is_some());
         assert!(translate_dotnet("d").is_none());

@@ -16,10 +16,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rpt_core::v2::{ChartKind, ChartSeries, Field, GroupDef, Node, PageSetup, Role, TotalDef};
+use rpt_core::v2::{
+    ChartKind, ChartSeries, Field, GroupDef, GroupPeriod, Node, PageSetup, Role, StyleWhenRule,
+    TotalDef,
+};
 use rpt_core::{
-    BorderLineStyle, BorderSide, Expr, FieldFormat, FieldType, HAlign, Margins, Mm, NodeId,
-    NodeKind, NodeStyle, RunStyle, SortDir, TextRun, TotalKind, TotalScope, VAlign, units,
+    BorderLineStyle, BorderSide, Expr, FieldFormat, FieldType, HAlign, LineSpacing, Margins, Mm,
+    MmSigned, NodeId, NodeKind, NodeStyle, ParagraphIndent, ParagraphStyle, RunStyle, SortDir,
+    TextRun, TotalKind, TotalScope, VAlign, units,
 };
 use rpt_model::{
     Area, AreaSectionKind, BooleanOutputType, CurrencySymbolFormat, DateOrder,
@@ -30,13 +34,14 @@ use rpt_model::{
 };
 
 use crate::expr;
+use crate::source::Sources;
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_role_section, band_section, content_box_mm, frame_um, framed_section, mm,
     non_empty, page_size, round1, sanitize_alias,
 };
 use crate::v2build;
-use crate::{ImportedProject, LossLedger, out_of_scope};
+use crate::{ImportError, ImportedProject, LossLedger, out_of_scope};
 
 pub struct CrystalImportOptions {
     pub source_name: String,
@@ -69,8 +74,34 @@ struct LinkParam {
     main: MainRef,
 }
 
-pub fn import_crystal(report: &Report, options: &CrystalImportOptions) -> ImportedProject {
-    import_at_depth(report, &options.source_name, &options.decode_notes, 0, &[])
+/// The style context an object lowers with: the model font color and the
+/// running font, both feeding `style_hints`.
+struct StyleContext<'a> {
+    font_color: &'a rpt_model::FontColor,
+    run_font: Option<&'a rpt_model::Font>,
+}
+
+/// One conditional color formula: the object attribute name, its formula body
+/// and the style slot it drives.
+struct ColorFormula<'a> {
+    name: &'a str,
+    body: &'a str,
+    target: ColorTarget,
+}
+
+pub fn import_crystal(
+    report: &Report,
+    options: &CrystalImportOptions,
+) -> Result<ImportedProject, ImportError> {
+    import_at_depth(
+        report,
+        &options.source_name,
+        &options.decode_notes,
+        0,
+        &[],
+        true,
+        None,
+    )
 }
 
 fn import_at_depth(
@@ -79,11 +110,15 @@ fn import_at_depth(
     decode_notes: &[String],
     depth: usize,
     links: &[LinkParam],
-) -> ImportedProject {
+    top_level: bool,
+    parent_page: Option<&PageSetup>,
+) -> Result<ImportedProject, ImportError> {
     let mut ledger = LossLedger::new();
     for (i, note) in decode_notes.iter().enumerate() {
-        ledger.decode(
-            "loss.decode.stage",
+        // Reader-stage notes are typed diagnostics: they describe what the
+        // decode library did, never a coverage state (D018 / CE4).
+        ledger.diagnostic(
+            "decode.stage",
             format!("decoder-note-{}", i + 1),
             note.clone(),
         );
@@ -99,8 +134,17 @@ fn import_at_depth(
         );
     }
 
-    let page = page_setup(&report.print_options);
-    let catalog = FieldCatalog::build(report, &mut ledger);
+    let mut data_sources = v2build::DataSources::default();
+    let catalog = FieldCatalog::build(report, &mut ledger, &mut data_sources);
+
+    // An inline subreport inherits the parent page when it stores no page
+    // setup of its own (typed DataSet-era files leave the subdocument's print
+    // options at the driver default): its frames are rendered inside the
+    // parent sheet, so the parent content box is the correct reference.
+    let page = match parent_page {
+        Some(parent) if print_options_unset(&report.print_options) => parent.clone(),
+        _ => page_setup(&report.print_options),
+    };
     let (content_w_mm, content_h_mm) = content_box_mm(&page);
 
     let mut ctx = Ctx {
@@ -109,39 +153,18 @@ fn import_at_depth(
         catalog,
         totals: TotalRegistry::new(),
         asset_index: std::collections::HashMap::new(),
-        data_sources: v2build::DataSources::default(),
+        data_sources,
         content_w_um: units::mm_to_um(content_w_mm),
         content_h_um: units::mm_to_um(content_h_mm),
-        flat_text_noted: false,
+        page: page.clone(),
         mapping_detail: false,
         mapping_group_level: None,
         style_map_noted: HashSet::new(),
         ids: IdAlloc::default(),
         depth,
         links: links.to_vec(),
+        errors: Vec::new(),
     };
-
-    // The report's command tables carry the SQL text: declare it inert in
-    // `dataSources[]` (rpts-v2 §9); execution stays with the host (D010).
-    for table in &report.database.tables {
-        let Some(command) = table
-            .command_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|command| !command.is_empty())
-        else {
-            continue;
-        };
-        let hint = non_empty(&table.alias)
-            .or_else(|| non_empty(&table.name))
-            .unwrap_or("command");
-        ctx.data_sources.declare(
-            hint,
-            "sql",
-            Some(format!("Crystal command table '{hint}'")),
-            Some(command.to_string()),
-        );
-    }
 
     let document_children = ctx.areas();
 
@@ -168,24 +191,37 @@ fn import_at_depth(
         non_empty(&report.summary_info.subject).map(str::to_string),
     );
 
-    let mut ledger = ctx.ledger;
-    if document.children.is_none() {
-        ledger.decode(
-            "loss.meta.empty-body",
-            "document",
-            "no body content was mapped; check the page-band roles or the open-loss notes",
-        );
+    let ledger = ctx.ledger;
+    if let Some(first) = ctx.errors.into_iter().next() {
+        return Err(first);
     }
+    if document.children.is_none() && top_level {
+        return Err(ImportError::new(
+            "import.empty-body",
+            "document",
+            "the report body mapped no content; the source carries no printable body",
+        ));
+    }
+    // A nested subreport with no body is reported by the parent as
+    // `loss.kind.subreport` (the inlining decision), not as a failure.
 
-    let ir = v2build::project(
+    // CE2 (D019): the table sources project into the IR — one model per table
+    // (columns and usage-added relation columns included).
+    ctx.catalog.sources.finish(&mut ctx.data_sources);
+    ctx.catalog
+        .sources
+        .stamp_model_paths(&mut ctx.catalog.fields);
+
+    let ir = v2build::project(v2build::ProjectParts {
         meta,
         page_setup,
-        ctx.catalog.fields,
+        fields: ctx.catalog.fields,
         document,
-        ctx.totals.finish(),
-        ctx.data_sources.into_vec(),
-        Vec::new(),
-    );
+        totals: ctx.totals.finish(),
+        data_sources: ctx.data_sources.into_vec(),
+        variables: Vec::new(),
+        decisions: Vec::new(),
+    });
     v2build::finish(ir, ledger, source_name)
 }
 
@@ -205,7 +241,9 @@ struct Ctx<'a> {
     /// Page content box in µm (frames are relative to it; band width = its width).
     content_w_um: i64,
     content_h_um: i64,
-    flat_text_noted: bool,
+    /// The page setup this report's frames are measured against. An inline
+    /// subreport with no stored page setup inherits it from the parent.
+    page: PageSetup,
     /// `true` while the detail band maps: summaries placed there keep their
     /// evaluation-time semantics (they print the running value per record) and
     /// stay `Open` instead of lowering to a report-scope total.
@@ -223,6 +261,9 @@ struct Ctx<'a> {
     /// references matching a link read the parent field path (the link's
     /// value flows into the inlined subtree).
     links: Vec<LinkParam>,
+    /// Structured failures collected during the walk (D018 / CE4): the import
+    /// aborts after the walk and produces nothing.
+    errors: Vec<ImportError>,
 }
 
 // The positioned frame of a report object: its twip bounding box relative to
@@ -315,36 +356,39 @@ impl Ctx<'_> {
         // convention) when the names do not pair cleanly.
         let pairings = self.pair_group_areas();
         let group_count = self.report.data_definition.groups.len();
-        // A group lowers when its key is a plain field value: period
-        // (date/time/boolean condition) and specified/hierarchical grouping
-        // stay `Open` — the key buckets by more than a field value.
+        // A group lowers when its key is a plain field value or a closed
+        // calendar period (PR5): hierarchical/specified-order grouping and
+        // periods outside `day|week|month|quarter|year` stay `Open` — the key
+        // buckets by more than the IR can execute.
         let lowerable: Vec<bool> = self
             .report
             .data_definition
             .groups
             .iter()
             .map(|g| {
-                g.date_condition.is_none()
-                    && g.hierarchical.is_empty()
+                g.hierarchical.is_empty()
                     && g.hierarchical_options.is_none()
+                    && lower_group_period(g.date_condition).is_ok()
             })
             .collect();
         for (level, group) in self.report.data_definition.groups.iter().enumerate() {
             if lowerable[level] {
                 continue;
             }
-            let reason = if group.date_condition.is_some() {
-                "period grouping (date/time/boolean condition)"
+            let reason = if let Err(condition) = lower_group_period(group.date_condition) {
+                format!(
+                    "period grouping ({condition:?}) does not lower to the closed day|week|month|quarter|year set"
+                )
             } else if !group.hierarchical.is_empty() {
-                "specified-order grouping"
+                "specified-order grouping does not lower to a field-value key".to_string()
             } else {
-                "hierarchical grouping"
+                "hierarchical grouping does not lower to a field-value key".to_string()
             };
             self.ledger
                 .open(
                     "loss.group.key",
                     format!("group[{level}]"),
-                    format!("group {level}: {reason} does not lower to a field-value key"),
+                    format!("group {level}: {reason}"),
                 )
                 .with_payload(group.condition_field.clone());
         }
@@ -352,6 +396,8 @@ impl Ctx<'_> {
         // Group bands collected per level: (children, band height in µm).
         let mut header_bands: Vec<Option<(Vec<Node>, i64)>> = vec![None; group_count];
         let mut footer_bands: Vec<Option<(Vec<Node>, i64)>> = vec![None; group_count];
+        // The header area's `newPageBefore` flag per level (D018 / CE3).
+        let mut header_new_page: Vec<bool> = vec![false; group_count];
 
         for (area_index, area) in self.report.report_definition.areas.iter().enumerate() {
             if area.format.base.suppress {
@@ -395,7 +441,7 @@ impl Ctx<'_> {
                     // (WP8): it prints at the group boundaries the paginator
                     // emits, never as a static body section. An area without a
                     // matching group definition (or an unlowerable group) keeps
-                    // its honest row.
+                    // its row.
                     let is_header = matches!(area.kind, AreaSectionKind::GroupHeader);
                     let Some(level) = pairings.get(&area_index).copied() else {
                         self.ledger.open(
@@ -440,6 +486,9 @@ impl Ctx<'_> {
                         continue;
                     }
                     *slot = Some((children, height));
+                    if is_header {
+                        header_new_page[level] = area.format.base.new_page_before;
+                    }
                 }
                 other => {
                     self.ledger.open(
@@ -451,7 +500,7 @@ impl Ctx<'_> {
             }
         }
 
-        let groups = self.build_groups(&mut header_bands, &mut footer_bands);
+        let groups = self.build_groups(&mut header_bands, &mut footer_bands, &header_new_page);
         let any_pending_bands = header_bands
             .iter()
             .chain(footer_bands.iter())
@@ -468,17 +517,23 @@ impl Ctx<'_> {
                 .with_frame(frame_um(0, 0, self.content_w_um, detail_height))
                 .with_repeat(v2build::repeat(collection, alias, groups, record_filter));
             out.push(node);
-        } else if !groups.is_empty() || any_pending_bands || record_filter.is_some() {
-            // Groups (or their bands), or a lowered record selection without a
-            // detail repeat cannot attach: every lowered construct keeps an
-            // honest row.
-            for group in &groups {
-                self.ledger.open(
-                    "loss.group.key",
-                    format!("group {}", group.id),
-                    "group lowered but the report has no detail repeat; dropped",
-                );
-            }
+        } else if !groups.is_empty() {
+            // PR5 (docs/FORMAT.md §Groups): a report with no detail band but
+            // group bands is a **group-only repeat** — the repeat iterates the
+            // source rows with an empty child list, so the group headers and
+            // footers still print at every key change (the runtime paginator,
+            // the exporters and the designer all execute that shape). The row
+            // stride is 0: there is no detail content.
+            let (collection, alias) = self.choose_collection(&[]);
+            let id = self.ids.alloc("detail");
+            let node = v2build::node(id, NodeKind::Repeat)
+                .with_children(Vec::new())
+                .with_frame(frame_um(0, 0, self.content_w_um, 0))
+                .with_repeat(v2build::repeat(collection, alias, groups, record_filter));
+            out.push(node);
+        } else if any_pending_bands || record_filter.is_some() {
+            // A pending band or a lowered record selection without a repeat
+            // cannot attach: every lowered construct keeps a row.
             if record_filter.is_some() {
                 self.ledger.open(
                     "loss.filter.expression",
@@ -541,41 +596,56 @@ impl Ctx<'_> {
     }
 
     /// The IR groups (WP8): key, sort direction, repeat flag and bands per
-    /// level; unmappable sort/options keep their honest rows. Bands pending
+    /// level; unmappable sort/options keep their rows. Bands pending
     /// for an unlowerable group stay in the slots and keep their rows.
     fn build_groups(
         &mut self,
         header_bands: &mut [Option<(Vec<Node>, i64)>],
         footer_bands: &mut [Option<(Vec<Node>, i64)>],
+        header_new_page: &[bool],
     ) -> Vec<GroupDef> {
         use rpt_model::SortDirection;
         let mut out = Vec::new();
         let groups = &self.report.data_definition.groups;
         for (level, group) in groups.iter().enumerate() {
-            if group.date_condition.is_some()
-                || !group.hierarchical.is_empty()
-                || group.hierarchical_options.is_some()
-            {
+            if !group.hierarchical.is_empty() || group.hierarchical_options.is_some() {
                 continue;
             }
-            // Unmapped pagination options stay visible (WP8 scope: bands and
-            // ordering; keep-together / per-page caps are not represented).
-            if group.area_format.keep_group_together {
-                self.ledger.open(
-                    "loss.group.options",
-                    format!("group[{}]", level + 1),
-                    "group keep-together is not represented; the paginator breaks whole rows",
-                );
-            }
-            if group.area_format.visible_groups_per_page != 0 {
-                self.ledger.open(
-                    "loss.group.options",
-                    format!("group[{}]", level + 1),
-                    format!(
-                        "group visible-groups-per-page cap {} is not represented",
-                        group.area_format.visible_groups_per_page
-                    ),
-                );
+            // PR5 (docs/FORMAT.md §Groups): the closed period set lowers; the
+            // unsupported variants keep their row (emitted in `areas`).
+            let period = match lower_group_period(group.date_condition) {
+                Ok(period) => period,
+                Err(_) => continue,
+            };
+            let key_path = normalize_ref(&group.condition_field);
+            if period.is_some() {
+                // A period group needs a date value: the source field's
+                // declared type is the import-time gate (a non-date key would
+                // bucket by an arbitrary string). A missing declaration is the
+                // same defect — never a guessed type.
+                match self.catalog.type_of(&key_path) {
+                    Some(FieldType::Date) => {}
+                    Some(other) => {
+                        self.errors.push(ImportError::new(
+                            "import.group-period",
+                            format!("group[{}]", level + 1),
+                            format!(
+                                "group {level}: period grouping needs a date key; field '{key_path}' is {other:?}"
+                            ),
+                        ));
+                        continue;
+                    }
+                    None => {
+                        self.errors.push(ImportError::new(
+                            "import.group-period",
+                            format!("group[{}]", level + 1),
+                            format!(
+                                "group {level}: period grouping needs a declared date field; '{key_path}' is not in the field catalog"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
             }
             let sort_dir = match group.sort.direction {
                 SortDirection::AscendingOrder => SortDir::Asc,
@@ -584,7 +654,7 @@ impl Ctx<'_> {
                 rpt_model::SortDirection::TopNOrder | rpt_model::SortDirection::BottomNOrder => {
                     // The Top/Bottom-N order rides the summary-based group sort
                     // (sort.topn): the key order the IR can express stays
-                    // unsorted, the row keeps the honest note.
+                    // unsorted, the row keeps the note.
                     SortDir::None
                 }
                 rpt_model::SortDirection::Other(_) => {
@@ -606,7 +676,6 @@ impl Ctx<'_> {
                     "Top-N/Bottom-N group sort is not mapped; rows keep the data order",
                 );
             }
-            let key_path = normalize_ref(&group.condition_field);
             let header = header_bands[level].take().map(|(children, height)| {
                 let id = self.ids.alloc(&format!("group{}-header", level + 1));
                 band_section(id, children, height, self.content_w_um)
@@ -618,8 +687,16 @@ impl Ctx<'_> {
             out.push(GroupDef {
                 id: crate::totals::sanitize_total_id(&format!("group{}", level + 1)),
                 key_path,
+                period,
                 sort_dir,
                 repeat_header: group.area_format.repeat_group_header,
+                keep_together: Some(group.area_format.keep_group_together),
+                visible_groups_per_page: (group.area_format.visible_groups_per_page > 0)
+                    .then_some(group.area_format.visible_groups_per_page as u32),
+                start_new_page: Some(header_new_page.get(level).copied().unwrap_or(false)),
+                union: None,
+                min_height_to_start_new_page: None,
+                reset_page_number: None,
                 header,
                 footer,
             });
@@ -688,10 +765,64 @@ impl Ctx<'_> {
                         out.push(node);
                     }
                 }
+                ReportObjectKind::BlobField(blob) => {
+                    // D018 / CE3 (docs/FORMAT.md §Images): a blob database
+                    // field is an image bound to its data path — the runtime
+                    // resolves the bytes per row (HTML and PDF).
+                    let path = normalize_ref(&blob.data_source);
+                    if path.trim().is_empty() {
+                        self.ledger.out_of_scope(
+                            "loss.kind.image",
+                            object.name.clone(),
+                            crate::out_of_scope::HOST_DATA,
+                            "blob field without a decoded data source; the host supplies the image bytes",
+                        );
+                    } else {
+                        let id = self.ids.alloc(&object.name);
+                        let mut node = v2build::node(id, NodeKind::Image).with_frame(frame);
+                        node.image = Some(rpt_core::v2::ImageSpec::bound(path));
+                        node.style_hints =
+                            self.style_hints(object, &rpt_model::FontColor::default(), None);
+                        self.apply_grow(&mut node, object);
+                        out.push(node);
+                    }
+                }
+                ReportObjectKind::Map => {
+                    // D018 / CE3: the map object's geographic layers are host
+                    // data (the decode model exposes a typed marker only); the
+                    // IR `map` node is the adapter contract, but the .rpt
+                    // carries no layer/region binding to lower.
+                    self.ledger.out_of_scope(
+                        "loss.meta.exotic-kind",
+                        object.name.clone(),
+                        crate::out_of_scope::HOST_DATA,
+                        "map object: geographic layers are host data and the decode model carries a typed marker only",
+                    );
+                }
+                ReportObjectKind::Flash => {
+                    // D018 / CE3: SWF execution needs the Flash runtime.
+                    self.ledger.out_of_scope(
+                        "loss.meta.exotic-kind",
+                        object.name.clone(),
+                        crate::out_of_scope::FOREIGN_RUNTIME,
+                        "flash object: SWF requires the Flash runtime",
+                    );
+                }
+                ReportObjectKind::OlapGrid => {
+                    // D018 / CE3: the OLAP cube is host data; the decode model
+                    // exposes a typed marker only.
+                    self.ledger.out_of_scope(
+                        "loss.meta.exotic-kind",
+                        object.name.clone(),
+                        crate::out_of_scope::HOST_DATA,
+                        "OLAP grid: the cube is host data and the decode model carries a typed marker only",
+                    );
+                }
                 ReportObjectKind::FieldHeading(heading) => {
                     let id = self.ids.alloc(&object.name);
                     let mut node = v2build::text(id, heading.text.clone(), frame);
                     node.style_hints = self.style_hints(object, &heading.font_color, None);
+                    self.apply_grow(&mut node, object);
                     out.push(node);
                 }
                 ReportObjectKind::Subreport(sub) => {
@@ -701,7 +832,10 @@ impl Ctx<'_> {
                         &sub.links,
                         frame.clone(),
                     ) {
-                        Some(node) => out.push(node),
+                        Some(mut node) => {
+                            self.apply_grow(&mut node, object);
+                            out.push(node)
+                        }
                         None => out.push(placeholder_node(
                             &mut self.ids,
                             &object.name,
@@ -711,16 +845,22 @@ impl Ctx<'_> {
                     }
                 }
                 ReportObjectKind::CrossTab(ct) => {
-                    match self.crosstab_node(&object.name, &ct, &frame, refs) {
-                        Some(node) => out.push(node),
+                    match self.crosstab_node(&object.name, ct, &frame, refs) {
+                        Some(mut node) => {
+                            self.apply_grow(&mut node, object);
+                            out.push(node)
+                        }
                         None => {
                             self.drop_object(&object.name, &ReportObjectKind::CrossTab(ct.clone()))
                         }
                     }
                 }
                 ReportObjectKind::Chart(chart) => {
-                    match self.chart_node(&object.name, &chart, &frame, refs) {
-                        Some(node) => out.push(node),
+                    match self.chart_node(&object.name, chart, &frame, refs) {
+                        Some(mut node) => {
+                            self.apply_grow(&mut node, object);
+                            out.push(node)
+                        }
                         None => {
                             self.drop_object(&object.name, &ReportObjectKind::Chart(chart.clone()))
                         }
@@ -729,7 +869,7 @@ impl Ctx<'_> {
                 ReportObjectKind::Line(line) => {
                     // A diagonal line has no bordered-frame representation
                     // (the plan's WP3 closure is line/rect as axis-aligned
-                    // borders): keep the honest Open row with the geometry.
+                    // borders): keep the Open row with the geometry.
                     let diagonal = frame.width.as_f64() > 0.5 && frame.height.as_f64() > 0.5;
                     if diagonal {
                         self.ledger
@@ -747,27 +887,7 @@ impl Ctx<'_> {
                     }
                 }
                 ReportObjectKind::Box(shape) => {
-                    let node = self.box_shape_node(object, &shape.shape, frame);
-                    let node_id = node.id.clone();
-                    out.push(node);
-                    // Rounded corners are not part of the bordered frame: the
-                    // box lowers square and the rounding keeps an honest row.
-                    if shape.corner_ellipse_width.0 > 0 || shape.corner_ellipse_height.0 > 0 {
-                        self.ledger
-                            .open(
-                                "loss.geometry.shapes",
-                                object.name.clone(),
-                                format!(
-                                    "object '{}' (box) has rounded corners; the bordered frame is square",
-                                    object.name
-                                ),
-                            )
-                            .with_payload(format!(
-                                "corner ellipse {}x{} twips",
-                                shape.corner_ellipse_width.0, shape.corner_ellipse_height.0
-                            ))
-                            .with_node_ids(vec![node_id.to_string()]);
-                    }
+                    out.push(self.box_shape_node(object, shape, frame));
                 }
                 other => {
                     self.drop_object(&object.name, other);
@@ -785,6 +905,11 @@ impl Ctx<'_> {
                     node.hide_when = Some(guard.clone());
                 }
             }
+            // Conditional formats (PR5, docs/FORMAT.md §Conditional styles):
+            // the object's `Display_String` formula lowers to the node's value
+            // expression; color/style formulas lower to `styleWhen` rules; an
+            // unsupported formula keeps its `loss.style.conditional` row.
+            self.apply_condition_formulas(object, &mut out[emitted_from..], refs);
         }
         out
     }
@@ -834,9 +959,10 @@ impl Ctx<'_> {
     fn box_shape_node(
         &mut self,
         object: &ReportObject,
-        shape: &rpt_model::DrawingShape,
+        box_shape: &rpt_model::BoxShape,
         frame: rpt_core::Frame,
     ) -> Node {
+        let shape = &box_shape.shape;
         let mut style = self
             .style_hints(object, &rpt_model::FontColor::default(), None)
             .unwrap_or_default();
@@ -866,7 +992,32 @@ impl Ctx<'_> {
                 }
             }
         }
-        self.shape_text_node(object, frame, style)
+        // PR3 (docs/FORMAT.md §Layout behavior tokens): a rounded box lowers to
+        // the closed corner radius (mm). Crystal stores an ellipse pair; a
+        // square ellipse is the closed radius, an elliptical one keeps its
+        // Open row with the payload (never a silent snap).
+        let corner_w = i64::from(box_shape.corner_ellipse_width.0);
+        let corner_h = i64::from(box_shape.corner_ellipse_height.0);
+        let mut node = self.shape_text_node(object, frame, style);
+        if corner_w > 0 || corner_h > 0 {
+            if corner_w == corner_h {
+                let hints = node.style_hints.get_or_insert_with(NodeStyle::default);
+                hints.corner_radius = Some(round1(twips_to_mm(corner_w)));
+            } else {
+                self.ledger
+                    .open(
+                        "loss.geometry.shapes",
+                        object.name.clone(),
+                        format!(
+                            "object '{}' (box) has elliptical corners; the closed radius is square",
+                            object.name
+                        ),
+                    )
+                    .with_payload(format!("corner ellipse {corner_w}x{corner_h} twips"))
+                    .with_node_ids(vec![node.id.to_string()]);
+            }
+        }
+        node
     }
 
     fn shape_text_node(
@@ -875,6 +1026,12 @@ impl Ctx<'_> {
         frame: rpt_core::Frame,
         style: NodeStyle,
     ) -> Node {
+        if object.format.can_grow {
+            self.note_style_map(
+                "canGrow",
+                "grow-to-fit has no content height on a drawing shape".to_string(),
+            );
+        }
         let id = self.ids.alloc(&object.name);
         let mut node = v2build::text(id, String::new(), frame);
         node.style_hints = Some(style);
@@ -906,7 +1063,7 @@ impl Ctx<'_> {
     /// report carries one summary definition, over a database field) and one
     /// aggregation from the total kind list — Crystal's `Count` counts
     /// non-null values while the IR `count` counts rows, so it keeps its
-    /// honest `Open` row like every placed summary. The grand-total levels
+    /// `Open` row like every placed summary. The grand-total levels
     /// drive the optional totals flags (the suppress-grand-total flags are
     /// honored: the flags simply stay off, no row); `showGrid` and the
     /// empty-row/column suppression close into the def, and the grid options
@@ -1001,7 +1158,7 @@ impl Ctx<'_> {
         // column suppression close into the def (the grid draws the pinned
         // cell border; the suppressions drop all-empty rows/columns after
         // finalize — Crystal semantics). The options the closed shape does
-        // not execute keep ONE consolidated honest row — never one row per
+        // not execute keep ONE consolidated row — never one row per
         // option, never a silent divergence: the payload lists every option
         // the matrix renders without. The grand-total suppress flags are
         // honored (the totals flags simply stay off), so they emit nothing.
@@ -1083,6 +1240,8 @@ impl Ctx<'_> {
             grid: options.show_grid,
             suppress_empty_rows: options.suppress_empty_rows,
             suppress_empty_columns: options.suppress_empty_columns,
+            row_keys: Vec::new(),
+            col_keys: Vec::new(),
         });
         Some(node)
     }
@@ -1096,7 +1255,7 @@ impl Ctx<'_> {
     /// definition over that field (Crystal's `Count` keeps the placed-summary
     /// rationale). The visual shape maps from the decoded graph type (bar,
     /// line, pie, doughnut→pie); every other shape (area, 3-D, radar, …)
-    /// keeps its honest `Open` row. Category period bucketing, formula
+    /// keeps its `Open` row. Category period bucketing, formula
     /// axes and ambiguous measures stay Open with the payload.
     fn chart_node(
         &mut self,
@@ -1122,6 +1281,29 @@ impl Ctx<'_> {
                 return None;
             }
         };
+        let has_refs = chart
+            .category_refs
+            .iter()
+            .chain(chart.data_refs.iter())
+            .any(|r| !r.trim().is_empty());
+        if !has_refs {
+            // An object with no category and no value reference is the
+            // explicit empty chart (D018 / CE6): the placement renders the
+            // bare axes and warns `chart.empty`, and a typed diagnostic names
+            // the source gap. A graph type outside the closed set keeps its
+            // `Open` row above (a declared shape is never silently empty).
+            self.ledger.diagnostic(
+                "decode.chart-empty",
+                object_name.to_string(),
+                format!(
+                    "chart '{object_name}' binds no category or value field; lowered as an explicit empty chart"
+                ),
+            );
+            let id = self.ids.alloc(object_name);
+            let mut node = v2build::node(id, NodeKind::Chart).with_frame(frame.clone());
+            node.chart = Some(v2build::chart_empty());
+            return Some(node);
+        }
         let mut open = |reason: String, payload: String| -> Option<Node> {
             self.ledger
                 .open("loss.kind.chart", object_name.to_string(), reason)
@@ -1247,7 +1429,7 @@ impl Ctx<'_> {
     /// object; hand-built models may carry them on the `Subreport` entry only,
     /// so the entry is the fallback. A link the decode could not wire (no
     /// parameter name, a non-lowering formula, or a running-total/SQL main
-    /// side) keeps its honest `Open` row — never dropped silently. Duplicate
+    /// side) keeps its `Open` row — never dropped silently. Duplicate
     /// links on one parameter resolve first-wins (`link_param_for`), the
     /// second stays ignored (permanent convention, LOSS-MAP §4).
     fn link_params(
@@ -1293,7 +1475,7 @@ impl Ctx<'_> {
                         // applies. The parent formula's field refs already
                         // joined the catalog during this lowering (they emerge
                         // at the parent level); a formula that does not lower
-                        // keeps its honest Open row.
+                        // keeps its Open row.
                         self.formula_script(&main_path, 0)
                             .ok()
                             .map(|(script, _)| LinkParam {
@@ -1354,7 +1536,7 @@ impl Ctx<'_> {
     /// A picture object → an image leaf (docs/FORMAT.md §Images): the OLE
     /// embedding lowers into an asset (a bare DIB reconstructs the BM header
     /// through `rpt_model::PictureObject::to_bmp`); an empty payload is a
-    /// placement without data (honest empty box, no row); a non-image payload
+    /// placement without data (empty box, no row); a non-image payload
     /// (metafile/object) keeps its `Open` row with the hash as the payload.
     fn picture_node(
         &mut self,
@@ -1362,18 +1544,18 @@ impl Ctx<'_> {
         picture: &rpt_model::PictureObject,
         frame: rpt_core::Frame,
     ) -> Option<Node> {
-        // The runtime graphic-swap formula swaps the picture per row — a data
-        // dependency the static asset shape cannot carry: the row stays Open.
-        if let Some(formula) = &picture.location_formula {
-            self.ledger
-                .open(
-                    "loss.kind.image",
-                    object.name.clone(),
-                    "the picture swaps at runtime through a graphic-location formula; the static asset shape cannot carry it",
-                )
-                .with_payload(formula.0.clone());
-        }
-        // Cropping lives outside the image shape: one honest row when set.
+        // A runtime graphic-location formula swaps the picture per row. The
+        // documented closure (docs/LOSS-MAP.md §19) is a **data-less
+        // placement**: the static bytes (when present) are overridden by the
+        // formula, the runtime renders the empty box + warning, and the
+        // placement itself carries no ledger row.
+        let data_less = picture.location_formula.is_some()
+            || object
+                .format
+                .condition_formulas
+                .iter()
+                .any(|(name, _)| name == "Graphic_Location");
+        // Cropping lives outside the image shape: one row when set.
         for (side, value) in [
             ("cropTop", picture.crop_top.0),
             ("cropBottom", picture.crop_bottom.0),
@@ -1391,106 +1573,112 @@ impl Ctx<'_> {
             }
         }
         let id = self.ids.alloc(&object.name);
-        if picture.data.is_empty() {
-            // A placement whose bytes the source does not carry: the IR
-            // represents exactly that (an image box without data).
-            return Some(v2build::image(id, None, frame));
-        }
-        let mime = picture.image_format().mime_type();
-        if !mime.starts_with("image/") {
-            let hash = rpt_core::sha256_hex(&picture.data);
-            self.ledger
-                .open(
-                    "loss.kind.image",
-                    object.name.clone(),
-                    format!("picture payload is a {mime} object, not an embeddable image"),
-                )
-                .with_payload(hash);
-            return None;
-        }
-        let bytes = picture.to_bmp().map(|cow| cow.into_owned());
-        let Some(bytes) = bytes else {
-            return Some(v2build::image(id, None, frame));
+        let mut node = if data_less || picture.data.is_empty() {
+            // A placement whose bytes the source does not carry (or whose
+            // bytes the runtime formula overrides): the IR represents exactly
+            // that (an image box without data).
+            v2build::image(id, None, frame)
+        } else {
+            let mime = picture.image_format().mime_type();
+            if !mime.starts_with("image/") {
+                let hash = rpt_core::sha256_hex(&picture.data);
+                self.ledger
+                    .open(
+                        "loss.kind.image",
+                        object.name.clone(),
+                        format!("picture payload is a {mime} object, not an embeddable image"),
+                    )
+                    .with_payload(hash);
+                return None;
+            }
+            let bytes = picture.to_bmp().map(|cow| cow.into_owned());
+            match bytes {
+                Some(bytes) => {
+                    let source = self.asset_for(&bytes, mime);
+                    v2build::image(id, Some(source), frame)
+                }
+                None => v2build::image(id, None, frame),
+            }
         };
-        let source = self.asset_for(&bytes, mime);
-        Some(v2build::image(id, Some(source), frame))
+        self.apply_grow(&mut node, object);
+        Some(node)
     }
 
     // -- rich runs (D014 / WP9, docs/FORMAT.md §Runs) ------------------------
 
     /// One run's style overrides over the object font (the closed grammar —
-    /// `strikethrough` and the character spacing stay `Open` on the run).
+    /// font family/size, bold/italic/underline/strike, color and the mm
+    /// character spacing; PR2 closed the Crystal run grammar).
     fn run_style_for(
         &mut self,
-        object: &ReportObject,
+        _object: &ReportObject,
         run: &rpt_model::TextRun,
     ) -> Option<RunStyle> {
-        let font = run.font.as_ref()?;
         let mut style = RunStyle::default();
-        if !font.name.is_empty() {
-            style.font_family = Some(font.name.clone());
-        }
-        if font.size_pt > 0.0 {
-            style.font_size = Some(round1(f64::from(font.size_pt)));
-        }
-        if font.bold {
-            style.bold = Some(true);
-        }
-        if font.italic {
-            style.italic = Some(true);
-        }
-        if font.underline {
-            style.underline = Some(true);
-        }
-        if font.strikethrough {
-            self.ledger
-                .open(
-                    "loss.kind.rich-text",
-                    object.name.clone(),
-                    "run strikethrough stays outside the closed run-style grammar",
-                )
-                .with_payload("strikethrough");
+        if let Some(font) = run.font.as_ref() {
+            if !font.name.is_empty() {
+                style.font_family = Some(font.name.clone());
+            }
+            if font.size_pt > 0.0 {
+                style.font_size = Some(round1(f64::from(font.size_pt)));
+            }
+            if font.bold {
+                style.bold = Some(true);
+            }
+            if font.italic {
+                style.italic = Some(true);
+            }
+            if font.underline {
+                style.underline = Some(true);
+            }
+            if font.strikethrough {
+                style.strike = Some(true);
+            }
         }
         if run.character_spacing.0 != 0 {
-            self.ledger
-                .open(
-                    "loss.kind.rich-text",
-                    object.name.clone(),
-                    "run character spacing stays outside the closed run-style grammar",
-                )
-                .with_payload(format!("characterSpacing={}", run.character_spacing.0));
+            style.letter_spacing = Some(round1(twips_to_mm(i64::from(run.character_spacing.0))));
         }
         Some(style).filter(|s| !s.is_empty())
     }
 
-    /// Paragraph attributes outside the run shape (indent, line spacing) keep
-    /// their honest rows.
-    fn note_paragraph_attributes(
-        &mut self,
-        object: &ReportObject,
-        paragraph: &rpt_model::Paragraph,
-    ) {
-        if paragraph.indent.left_indent.0 != 0 {
-            self.ledger
-                .open(
-                    "loss.kind.rich-text",
-                    object.name.clone(),
-                    "paragraph indent stays outside the run shape; the paragraph renders flush",
-                )
-                .with_payload(format!("leftIndent={}", paragraph.indent.left_indent.0));
-        }
+    /// The IR paragraph object of one source paragraph (PR2, docs/FORMAT.md
+    /// §Runs): the line spacing (multiple or exact pitch) and the left/right/
+    /// first-line indents, converted from twips. `None` = the paragraph keeps
+    /// the node's style (the natural line height, no indent).
+    fn paragraph_style_for(&mut self, paragraph: &rpt_model::Paragraph) -> Option<ParagraphStyle> {
+        let mut style = ParagraphStyle::default();
         match paragraph.indent.line_spacing.multiple() {
-            Some(1.0) | None => {}
-            Some(ratio) => {
-                self.ledger
-                    .open(
-                        "loss.kind.rich-text",
-                        object.name.clone(),
-                        "paragraph line spacing stays outside the run shape; the natural line height renders",
-                    )
-                    .with_payload(format!("lineSpacing={ratio}"));
+            Some(multiple) if multiple > 0.0 && (multiple - 1.0).abs() > f64::EPSILON => {
+                style.line_spacing = Some(LineSpacing {
+                    multiple: Some(round1(multiple).max(0.1)),
+                    exact: None,
+                });
+            }
+            Some(_) => {}
+            None => {
+                if let Some(twips) = paragraph.indent.line_spacing.exact_twips() {
+                    let exact = round1(twips_to_mm(i64::from(twips)));
+                    if exact > 0.0 {
+                        style.line_spacing = Some(LineSpacing {
+                            multiple: None,
+                            exact: Some(mm(exact)),
+                        });
+                    }
+                }
             }
         }
+        let left = twips_to_mm(i64::from(paragraph.indent.left_indent.0));
+        let right = twips_to_mm(i64::from(paragraph.indent.right_indent.0));
+        let first = round1(twips_to_mm(i64::from(paragraph.indent.first_line_indent.0)));
+        if left > 0.0 || right > 0.0 || first != 0.0 {
+            style.indent = Some(ParagraphIndent {
+                left: (left > 0.0).then(|| mm(left)),
+                right: (right > 0.0).then(|| mm(right)),
+                first_line: (first != 0.0)
+                    .then(|| MmSigned::from_f64(first).expect("finite first-line indent")),
+            });
+        }
+        if style.is_empty() { None } else { Some(style) }
     }
 
     fn field_object(
@@ -1502,14 +1690,11 @@ impl Ctx<'_> {
     ) -> Option<Node> {
         let raw = strip_braces(&field.data_source);
         if raw.is_empty() {
-            self.ledger.decode(
-                "loss.decode.fallback",
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
                 object.name.clone(),
-                format!(
-                    "field object '{}' with empty data source dropped",
-                    object.name
-                ),
-            );
+                format!("field object '{}' has an empty data source", object.name),
+            ));
             return None;
         }
         if field.ref_kind == FieldRefKind::Special {
@@ -1562,8 +1747,10 @@ impl Ctx<'_> {
                         NodeKind::Field,
                         &path,
                         field.format.as_ref(),
-                        &field.font_color,
-                        None,
+                        StyleContext {
+                            font_color: &field.font_color,
+                            run_font: None,
+                        },
                         frame,
                     ))
                 }
@@ -1582,8 +1769,10 @@ impl Ctx<'_> {
             NodeKind::Field,
             &path,
             field.format.as_ref(),
-            &field.font_color,
-            None,
+            StyleContext {
+                font_color: &field.font_color,
+                run_font: None,
+            },
             frame,
         ))
     }
@@ -1621,8 +1810,10 @@ impl Ctx<'_> {
                 NodeKind::Field,
                 &path,
                 field.format.as_ref(),
-                &field.font_color,
-                None,
+                StyleContext {
+                    font_color: &field.font_color,
+                    run_font: None,
+                },
                 frame,
             ));
         }
@@ -1671,8 +1862,10 @@ impl Ctx<'_> {
             NodeKind::Field,
             &path,
             field.format.as_ref(),
-            &field.font_color,
-            None,
+            StyleContext {
+                font_color: &field.font_color,
+                run_font: None,
+            },
             frame,
         ))
     }
@@ -1685,10 +1878,11 @@ impl Ctx<'_> {
             let defs: Vec<_> = self.report.data_definition.summary_fields().collect();
             if let Some((_, def)) = defs.get(usize::from(code)) {
                 let field_path = normalize_ref(&def.summarized_field);
-                if !field_path.is_empty() && def.secondary_summarized_field.trim().is_empty() {
-                    if let Some(kind) = summary_kind(&def.operation) {
-                        return Some((kind, field_path));
-                    }
+                if !field_path.is_empty()
+                    && def.secondary_summarized_field.trim().is_empty()
+                    && let Some(kind) = summary_kind(&def.operation)
+                {
+                    return Some((kind, field_path));
                 }
                 return None;
             }
@@ -1766,17 +1960,15 @@ impl Ctx<'_> {
         error: &expr::LowerError,
         context: &str,
     ) {
-        if let expr::LowerError::Open(message) = error {
-            if message.starts_with("EMPTY-BODY") {
-                self.ledger.decode(
-                    "loss.decode.fallback",
-                    object_name.to_string(),
-                    format!(
-                        "formula '{raw}' {context} has an empty body; the node renders the honest placeholder"
-                    ),
-                );
-                return;
-            }
+        if let expr::LowerError::Open(message) = error
+            && message.starts_with("EMPTY-BODY")
+        {
+            self.errors.push(ImportError::new(
+                "decode.construct-incomplete",
+                object_name.to_string(),
+                format!("formula '{raw}' {context} has an empty body"),
+            ));
+            return;
         }
         match error {
             expr::LowerError::OutOfScope { reason, detail } => {
@@ -1808,6 +2000,17 @@ impl Ctx<'_> {
     /// `ObjectFormat` slot carries no syntax flag); aggregates inside register
     /// their `totals[]` entry and roll back on failure, like any formula.
     fn suppress_script(
+        &mut self,
+        raw: &str,
+        owner: &str,
+    ) -> Result<(String, Vec<String>), expr::LowerError> {
+        self.inline_script(raw, owner)
+    }
+
+    /// Lowers one inline Crystal formula body (a suppress formula or a
+    /// conditional-format formula) to Rhai. `owner` names the construct in the
+    /// empty-body error; aggregates roll back on failure.
+    fn inline_script(
         &mut self,
         raw: &str,
         owner: &str,
@@ -1877,7 +2080,7 @@ impl Ctx<'_> {
     /// source condition **is** the keep condition). Crystal syntax (the
     /// `DataDefinition` slot carries no syntax flag); aggregates inside
     /// register their `totals[]` entry and roll back on failure. A formula
-    /// that does not lower keeps the honest `loss.filter.expression` Open row
+    /// that does not lower keeps the `loss.filter.expression` Open row
     /// with the payload — the repeat renders the full collection, never a
     /// truncated condition.
     fn record_selection_filter(&mut self) -> Option<rpt_core::Expr> {
@@ -1955,6 +2158,7 @@ impl Ctx<'_> {
             .with_data_expr(expr::expr_binding(script))
             .with_frame(frame);
         node.style_hints = self.style_hints(object, font_color, run_font);
+        self.apply_grow(&mut node, object);
         node
     }
 
@@ -2045,28 +2249,27 @@ impl Ctx<'_> {
                 && def.evaluation == rpt_model::EvaluationConditionType::NoCondition
                 && def.reset == rpt_model::ResetConditionType::OnChangeOfField
                 && !field_path.is_empty()
-            {
-                if let Some(reset_on) = self.group_level_by_key(&def.on_change_field).map(|level| {
+                && let Some(reset_on) = self.group_level_by_key(&def.on_change_field).map(|level| {
                     normalize_ref(&self.report.data_definition.groups[level].condition_field)
-                }) {
-                    self.catalog
-                        .ensure_path(&field_path, field, &mut self.ledger);
-                    // Inference refs keep the source-qualified head (see above).
-                    refs.push(field_path.clone());
-                    let node_id = self.ids.alloc(&object.name);
-                    let shape = format!("runningValue|{}|group|{reset_on}|", field_path);
-                    let total_id = self.totals.ensure(
-                        &shape,
-                        Some(&object.name),
-                        TotalKind::RunningValue,
-                        &field_path,
-                        TotalScope::Group,
-                        Some(&reset_on),
-                    );
-                    let mut node = self.display_node(node_id, object, &field.font_color, frame);
-                    node.total_id = Some(total_id);
-                    return Some(node);
-                }
+                })
+            {
+                self.catalog
+                    .ensure_path(&field_path, field, &mut self.ledger);
+                // Inference refs keep the source-qualified head (see above).
+                refs.push(field_path.clone());
+                let node_id = self.ids.alloc(&object.name);
+                let shape = format!("runningValue|{}|group|{reset_on}|", field_path);
+                let total_id = self.totals.ensure(
+                    &shape,
+                    Some(&object.name),
+                    TotalKind::RunningValue,
+                    &field_path,
+                    TotalScope::Group,
+                    Some(&reset_on),
+                );
+                let mut node = self.display_node(node_id, object, &field.font_color, frame);
+                node.total_id = Some(total_id);
+                return Some(node);
             }
             self.ledger
                 .open(
@@ -2097,8 +2300,10 @@ impl Ctx<'_> {
             NodeKind::Field,
             &path,
             field.format.as_ref(),
-            &field.font_color,
-            None,
+            StyleContext {
+                font_color: &field.font_color,
+                run_font: None,
+            },
             frame,
         ))
     }
@@ -2114,6 +2319,7 @@ impl Ctx<'_> {
     ) -> Node {
         let mut node = v2build::node(node_id, NodeKind::Field).with_frame(frame);
         node.style_hints = self.style_hints(object, font_color, None);
+        self.apply_grow(&mut node, object);
         node
     }
 
@@ -2160,119 +2366,72 @@ impl Ctx<'_> {
         refs: &mut Vec<String>,
         frame: rpt_core::Frame,
     ) -> Vec<Node> {
-        // D014 / WP9 (docs/FORMAT.md §Runs): a text object whose paragraphs
-        // carry only literal runs lowers to ONE rich text node — the run tree
-        // is the content shape, per-run styles ride the closed grammar, and
-        // paragraph attributes outside it keep their honest rows. A mixed
-        // object (field refs between the runs) keeps the flatten path: field
-        // runs become field/script nodes, the `Open` row stays.
-        let has_field_refs = text
-            .paragraphs
-            .iter()
-            .any(|p| p.runs.iter().any(|r| r.field_ref.is_some()));
-        if !has_field_refs && !text.paragraphs.is_empty() {
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut pending_break = false;
-            for paragraph in &text.paragraphs {
-                self.note_paragraph_attributes(object, paragraph);
-                for run in &paragraph.runs {
-                    if run.text.is_empty() {
-                        continue;
-                    }
-                    if pending_break {
-                        pending_break = false;
-                        runs.push(TextRun::plain("\n"));
-                    }
-                    let style = self.run_style_for(object, run);
-                    runs.push(match style {
-                        Some(style) => TextRun::styled(run.text.clone(), style),
-                        None => TextRun::plain(run.text.clone()),
-                    });
-                }
-                pending_break = true;
-            }
-            if !runs.is_empty() {
-                let id = self.ids.alloc(&object.name);
-                let mut node = v2build::node(id, NodeKind::Text)
-                    .with_runs(runs)
-                    .with_frame(frame);
-                node.style_hints = self.style_hints(object, &text.font_color, None);
-                return vec![node];
-            }
+        // D014 / WP9 + PR2 (docs/FORMAT.md §Runs): the run tree is the content
+        // shape — literal runs, inline field/formula references and the
+        // paragraph line spacing/indents all ride ONE rich text node. A `"\n"`
+        // marker separates paragraphs; the first emitted run of a paragraph
+        // carries its paragraph object. No flatten, no placeholder.
+        if text.paragraphs.is_empty() {
+            return Vec::new();
         }
-        if !text.paragraphs.is_empty() && !self.flat_text_noted {
-            self.flat_text_noted = true;
-            self.ledger.open(
-                "loss.kind.rich-text",
-                object.name.clone(),
-                "rich text objects with embedded field references flatten to a text/field node sequence",
-            );
-        }
-        let mut out: Vec<Node> = Vec::new();
-        let mut pending_break = false;
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut emitted_any = false;
         for paragraph in &text.paragraphs {
+            let paragraph_style = self.paragraph_style_for(paragraph);
+            let before = runs.len();
+            if emitted_any {
+                runs.push(TextRun::plain("\n"));
+            }
+            let content_start = runs.len();
+            let mut paragraph_started = false;
             for run in &paragraph.runs {
-                match &run.field_ref {
+                let mut run_style = self.run_style_for(object, run);
+                let paragraph = if paragraph_started {
+                    None
+                } else {
+                    paragraph_style.clone()
+                };
+                let mut rich = match &run.field_ref {
+                    Some(raw) => match self.text_field_ref(object, raw, refs) {
+                        Some(TextFieldRef::Field(path)) => TextRun::field(path),
+                        Some(TextFieldRef::Script(script)) => {
+                            TextRun::script(expr::expr_binding(&script))
+                        }
+                        Some(TextFieldRef::PageToken(template)) => TextRun::plain(template),
+                        // An unsupported reference keeps its own ledger row
+                        // (`loss.formula.print-state`) and no run.
+                        None => continue,
+                    },
                     None => {
                         if run.text.is_empty() {
                             continue;
                         }
-                        let content = if pending_break {
-                            pending_break = false;
-                            format!("\n{}", run.text)
-                        } else {
-                            run.text.clone()
-                        };
-                        let mut node =
-                            v2build::text(self.ids.alloc(&object.name), content, frame.clone());
-                        node.style_hints =
-                            self.style_hints(object, &text.font_color, run.font.as_ref());
-                        out.push(node);
+                        TextRun::plain(run.text.clone())
                     }
-                    Some(raw) => {
-                        if pending_break {
-                            pending_break = false;
-                            out.push(v2build::text(self.ids.alloc("text"), "\n", frame.clone()));
-                        }
-                        if let Some(reference) = self.text_field_ref(object, raw, refs) {
-                            match reference {
-                                TextFieldRef::Field(path) => out.push(self.bound_node(
-                                    object,
-                                    NodeKind::Field,
-                                    &path,
-                                    None,
-                                    &text.font_color,
-                                    run.font.as_ref(),
-                                    frame.clone(),
-                                )),
-                                TextFieldRef::Script(script) => out.push(self.script_node(
-                                    object,
-                                    &script,
-                                    &text.font_color,
-                                    run.font.as_ref(),
-                                    frame.clone(),
-                                )),
-                                TextFieldRef::PageToken(template) => {
-                                    let mut node = v2build::text(
-                                        self.ids.alloc(&object.name),
-                                        template,
-                                        frame.clone(),
-                                    );
-                                    node.style_hints = self.style_hints(
-                                        object,
-                                        &text.font_color,
-                                        run.font.as_ref(),
-                                    );
-                                    out.push(node);
-                                }
-                            }
-                        }
-                    }
-                }
+                };
+                rich.style = run_style.take();
+                rich.paragraph = paragraph;
+                runs.push(rich);
+                paragraph_started = true;
             }
-            pending_break = true;
+            if runs.len() == content_start {
+                // The paragraph emitted nothing: drop the separator it opened
+                // (empty paragraphs collapse, like the historical flatten).
+                runs.truncate(before);
+            } else {
+                emitted_any = true;
+            }
         }
-        out
+        if runs.is_empty() {
+            return Vec::new();
+        }
+        let id = self.ids.alloc(&object.name);
+        let mut node = v2build::node(id, NodeKind::Text)
+            .with_runs(runs)
+            .with_frame(frame);
+        node.style_hints = self.style_hints(object, &text.font_color, None);
+        self.apply_grow(&mut node, object);
+        vec![node]
     }
 
     fn text_field_ref(
@@ -2324,10 +2483,11 @@ impl Ctx<'_> {
         }
         let synthetic = FieldObject {
             data_source: raw.to_string(),
-            ref_kind: raw
-                .starts_with('@')
-                .then_some(FieldRefKind::Formula)
-                .unwrap_or(FieldRefKind::Unknown),
+            ref_kind: if raw.starts_with('@') {
+                FieldRefKind::Formula
+            } else {
+                FieldRefKind::Unknown
+            },
             ..FieldObject::default()
         };
         let path = self.catalog.ensure_path(raw, &synthetic, &mut self.ledger);
@@ -2376,7 +2536,21 @@ impl Ctx<'_> {
         };
 
         let links = self.link_params(object_links, subreport_name);
-        let nested = import_at_depth(nested_report, subreport_name, &[], self.depth + 1, &links);
+        let nested = match import_at_depth(
+            nested_report,
+            subreport_name,
+            &[],
+            self.depth + 1,
+            &links,
+            false,
+            Some(&self.page),
+        ) {
+            Ok(nested) => nested,
+            Err(error) => {
+                self.errors.push(error);
+                return None;
+            }
+        };
         let section_id = self.ids.alloc(object_name);
         // Nested totals adopt with prefixed ids; a same-shape entry already in
         // the parent keeps its id, so the re-id pass rewrites the nested
@@ -2400,14 +2574,29 @@ impl Ctx<'_> {
             source_ids.insert(old, source.id.clone());
             self.data_sources.adopt(source);
         }
-        let children: Vec<Node> = nested
-            .ir
-            .document
-            .children
-            .iter()
-            .flatten()
-            .map(|child| reid_node(child, section_id.as_str(), &total_ids))
-            .collect();
+        let mut children: Vec<Node> = Vec::new();
+        for child in nested.ir.document.children.iter().flatten() {
+            let mut node = reid_node(child, section_id.as_str(), &total_ids);
+            match node.role {
+                // A subreport's report header/footer print once at its start
+                // and end: inlined as plain sections they keep that semantics,
+                // while a page role would tell the paginator to repeat them on
+                // every parent page - not what an inline subreport does.
+                Some(Role::ReportHeader | Role::ReportFooter) => node.role = None,
+                // Page-level bands cannot be inlined inside a band; dropping
+                // them is a real loss, never a silent flatten.
+                Some(Role::PageHeader | Role::PageFooter) => {
+                    self.ledger.open(
+                        "loss.kind.subreport",
+                        subreport_name.to_string(),
+                        "subreport page header/footer cannot inline inside a band; dropped",
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            children.push(node);
+        }
         if children.is_empty() {
             self.ledger.open(
                 "loss.kind.subreport",
@@ -2440,11 +2629,15 @@ impl Ctx<'_> {
         }
         // Nested ledger entries are adopted under a provenance prefix: they keep
         // their catalogId and status, the prefixed sourceRef gets a fresh
-        // occurrenceId (docs/LOSS-MAP.md, loss.decode.provenance).
+        // occurrenceId (docs/LOSS-MAP.md §23, provenance). The nested typed
+        // diagnostics adopt under the same prefix — the nested report's decode
+        // decisions stay visible without ever becoming coverage rows.
+        let provenance = format!("subreport '{subreport_name}': ");
         for nested_loss in &nested.ir.losses {
-            self.ledger
-                .adopt(nested_loss, &format!("subreport '{subreport_name}': "));
+            self.ledger.adopt(nested_loss, &provenance);
         }
+        self.ledger
+            .adopt_diagnostics(&nested.diagnostics, &provenance);
         Some(framed_section(section_id, children, frame))
     }
 
@@ -2454,8 +2647,7 @@ impl Ctx<'_> {
         kind: NodeKind,
         path: &str,
         model_format: Option<&rpt_model::FieldFormat>,
-        font_color: &rpt_model::FontColor,
-        run_font: Option<&rpt_model::Font>,
+        style: StyleContext<'_>,
         frame: rpt_core::Frame,
     ) -> Node {
         let node_id = self.ids.alloc(&object.name);
@@ -2465,7 +2657,8 @@ impl Ctx<'_> {
         let mut node = v2build::node(node_id, kind)
             .with_data_field(path)
             .with_frame(frame);
-        node.style_hints = self.style_hints(object, font_color, run_font);
+        node.style_hints = self.style_hints(object, style.font_color, style.run_font);
+        self.apply_grow(&mut node, object);
         node
     }
 
@@ -2492,46 +2685,35 @@ impl Ctx<'_> {
     }
 
     fn choose_collection(&mut self, refs: &[String]) -> (String, String) {
-        let mut tally: HashMap<&str, usize> = HashMap::new();
+        // CE2 (D019): the repeat binds a declared table source — the table
+        // most referenced by the detail band, else the first declared table,
+        // else a source declared from the band's own columns. Never a
+        // placeholder collection.
+        let mut tally: HashMap<usize, usize> = HashMap::new();
         for r in refs {
             let head = r.split('.').next().unwrap_or(r);
-            if self
-                .report
-                .database
-                .tables
-                .iter()
-                .any(|t| t.alias == head || t.name == head)
-            {
-                *tally.entry(head).or_default() += 1;
+            if let Some(index) = self.catalog.sources.index_of_alias(head) {
+                *tally.entry(index).or_default() += 1;
             }
         }
         let best = tally
             .iter()
             .max_by_key(|(_, n)| **n)
-            .map(|(k, _)| (*k).to_string());
-        let collection = best
-            .or_else(|| self.report.database.tables.first().map(|t| t.alias.clone()))
-            .unwrap_or_else(|| {
-                self.ledger.decode(
-                    "loss.data.inference",
-                    "detail-repeat",
-                    "no data table found; repeat bound to placeholder collection 'data'",
-                );
-                "data".to_string()
-            });
-        if tally.is_empty() && !self.report.database.tables.is_empty() {
-            self.ledger
-                .decode(
-                    "loss.data.inference",
-                    "detail-repeat",
-                    format!(
-                        "repeat collection '{collection}' inferred from the first table; no fields are referenced in the detail band"
-                    ),
-                )
-                .with_payload(collection.clone());
-        }
-        let alias = sanitize_alias(&collection);
-        (collection, alias)
+            .map(|(index, _)| *index);
+        let index = match best.or_else(|| self.catalog.sources.first_index()) {
+            Some(index) => index,
+            None => self.catalog.sources.declare(
+                &mut self.data_sources,
+                "report-rows",
+                "dataset",
+                Some("rows of the report's detail band".to_string()),
+                None,
+            ),
+        };
+        (
+            self.catalog.sources.id(index).to_string(),
+            self.catalog.sources.alias(index).to_string(),
+        )
     }
 
     /// One `loss.style.map` row per distinct source attribute outside the
@@ -2547,9 +2729,242 @@ impl Ctx<'_> {
         }
     }
 
+    /// Attach the grow-to-fit intent (PR3, docs/FORMAT.md §Layout behavior
+    /// tokens): text/field/image leaves and containers execute it; a kind with
+    /// no measurable content height keeps the `loss.style.map` row.
+    fn apply_grow(&mut self, node: &mut Node, object: &ReportObject) {
+        if !object.format.can_grow {
+            return;
+        }
+        let supported = matches!(
+            node.kind,
+            NodeKind::Text
+                | NodeKind::Field
+                | NodeKind::Image
+                | NodeKind::Section
+                | NodeKind::Repeat
+                | NodeKind::Conditional
+        );
+        if !supported {
+            self.note_style_map(
+                "canGrow",
+                format!(
+                    "grow-to-fit has no content height on a {:?} node",
+                    node.kind
+                ),
+            );
+            return;
+        }
+        let mut style = node.style_hints.take().unwrap_or_default();
+        style.can_grow = Some(true);
+        node.style_hints = Some(style);
+    }
+
+    /// Lowers an object's conditional-format formulas (PR5, docs/FORMAT.md
+    /// §Conditional styles). `Display_String` is a value-level condition and
+    /// lowers to the field node's data expression; color formulas lower to
+    /// `styleWhen` rules (the first matching rule overlays the base style);
+    /// everything else keeps its `loss.style.conditional` row with the source
+    /// payload — never a silent drop, never an unconditional guess.
+    fn apply_condition_formulas(
+        &mut self,
+        object: &ReportObject,
+        nodes: &mut [Node],
+        refs: &mut Vec<String>,
+    ) {
+        if nodes.is_empty() {
+            return;
+        }
+        let format_formulas: Vec<(String, String)> = object
+            .format
+            .condition_formulas
+            .iter()
+            .filter(|(name, _)| name != "Object_Visibility")
+            .cloned()
+            .collect();
+        for (name, body) in &format_formulas {
+            if name == "Display_String" {
+                match self.inline_script(body, &object.name) {
+                    Ok((script, formula_refs)) => {
+                        refs.extend(formula_refs);
+                        let mut applied = false;
+                        for node in nodes.iter_mut() {
+                            if node.kind == NodeKind::Field && node.total_id.is_none() {
+                                node.data = Some(rpt_core::v2::NodeData {
+                                    field_path: None,
+                                    expr: Some(expr::expr_binding(&script)),
+                                });
+                                applied = true;
+                            }
+                        }
+                        if !applied {
+                            self.note_style_conditional(
+                                &object.name,
+                                &[(name.clone(), body.clone())],
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        self.note_style_conditional(&object.name, &[(name.clone(), body.clone())])
+                    }
+                }
+                continue;
+            }
+            if name == "Graphic_Location" {
+                // A picture's graphic-location formula swaps the image at
+                // runtime. The documented closure (docs/LOSS-MAP.md §19) is a
+                // **data-less placement**: clear any static asset the source
+                // carried and keep the placement; the runtime renders the
+                // empty box + warning and no ledger row is emitted.
+                if matches!(&object.kind, ReportObjectKind::Picture(_)) {
+                    for node in nodes.iter_mut() {
+                        if node.kind == NodeKind::Image {
+                            node.image = None;
+                        }
+                    }
+                } else {
+                    self.note_style_conditional(&object.name, &[(name.clone(), body.clone())]);
+                }
+                continue;
+            }
+            let target = match name.as_str() {
+                "Back_Color" | "Section_Back_Color" | "Background_Color" => {
+                    Some(ColorTarget::Background)
+                }
+                "Font_Color" => Some(ColorTarget::Font),
+                "Fore_Color" => Some(ColorTarget::Border),
+                _ => None,
+            };
+            let Some(target) = target else {
+                self.note_style_conditional(&object.name, &[(name.clone(), body.clone())]);
+                continue;
+            };
+            let base = nodes[0].style_hints.clone();
+            self.apply_color_formula(
+                object,
+                nodes,
+                base.as_ref(),
+                ColorFormula { name, body, target },
+                refs,
+            );
+        }
+        for (name, body) in &object.border.condition_formulas {
+            let target = match name.as_str() {
+                "Back_Color" | "Background_Color" => ColorTarget::Background,
+                "Fore_Color" => ColorTarget::Border,
+                _ => {
+                    self.note_style_conditional(&object.name, &[(name.clone(), body.clone())]);
+                    continue;
+                }
+            };
+            let base = nodes[0].style_hints.clone();
+            self.apply_color_formula(
+                object,
+                nodes,
+                base.as_ref(),
+                ColorFormula { name, body, target },
+                refs,
+            );
+        }
+    }
+
+    fn apply_color_formula(
+        &mut self,
+        object: &ReportObject,
+        nodes: &mut [Node],
+        base: Option<&NodeStyle>,
+        formula: ColorFormula<'_>,
+        refs: &mut Vec<String>,
+    ) {
+        match self.lower_color_formula(formula.body, formula.target, base, refs) {
+            Ok(ColorLowering::Rules(rules)) => {
+                for node in nodes.iter_mut() {
+                    node.style_when.extend(rules.clone());
+                }
+            }
+            Ok(ColorLowering::Unconditional(style)) => {
+                for node in nodes.iter_mut() {
+                    let mut current = node.style_hints.take().unwrap_or_default();
+                    current.overlay(&style);
+                    node.style_hints = current.into_option();
+                }
+            }
+            Ok(ColorLowering::NoStyle) => {}
+            Err(_) => self.note_style_conditional(
+                &object.name,
+                &[(formula.name.to_string(), formula.body.to_string())],
+            ),
+        }
+    }
+
+    fn lower_color_formula(
+        &mut self,
+        body: &str,
+        target: ColorTarget,
+        base: Option<&NodeStyle>,
+        refs: &mut Vec<String>,
+    ) -> Result<ColorLowering, String> {
+        let text = strip_formula_comments(body);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(ColorLowering::NoStyle);
+        }
+        let Some((condition, then_text, else_text)) = split_conditional(text)? else {
+            let color = parse_color_literal(text)?;
+            return Ok(match color {
+                Some(color) => match color_style(target, &color, base) {
+                    Some(style) => ColorLowering::Unconditional(Box::new(style)),
+                    None => ColorLowering::NoStyle,
+                },
+                None => ColorLowering::NoStyle,
+            });
+        };
+        let then_color = parse_color_literal(&then_text)?;
+        let else_color = parse_color_literal(&else_text)?;
+        let then_style = then_color
+            .as_deref()
+            .and_then(|color| color_style(target, color, base));
+        let else_style = else_color
+            .as_deref()
+            .and_then(|color| color_style(target, color, base));
+        if then_style.is_none() && else_style.is_none() {
+            return Ok(ColorLowering::NoStyle);
+        }
+        if then_style == else_style {
+            return Ok(match then_style {
+                Some(style) => ColorLowering::Unconditional(Box::new(style)),
+                None => ColorLowering::NoStyle,
+            });
+        }
+        let (script, formula_refs) = self
+            .inline_script(&condition, "conditional format")
+            .map_err(|error| error.reason_message())?;
+        refs.extend(formula_refs);
+        let mut rules = Vec::new();
+        if let Some(style) = then_style {
+            rules.push(StyleWhenRule {
+                condition: Expr {
+                    lang: "rhai".to_string(),
+                    source: script.clone(),
+                },
+                style,
+            });
+        }
+        if let Some(style) = else_style {
+            rules.push(StyleWhenRule {
+                condition: Expr {
+                    lang: "rhai".to_string(),
+                    source: format!("!({script})"),
+                },
+                style,
+            });
+        }
+        Ok(ColorLowering::Rules(rules))
+    }
+
     /// Conditional-format formulas of an object (beyond suppression, which is
     /// `loss.cond.suppress`): the rule expressions have no conditional-style
-    /// construct in the IR yet — the honest `Open` row keeps the payload.
+    /// construct in the IR yet — the `Open` row keeps the payload.
     fn note_style_conditional(&mut self, object_name: &str, formulas: &[(String, String)]) {
         if formulas.is_empty() {
             return;
@@ -2613,10 +3028,11 @@ impl Ctx<'_> {
     ) -> Node {
         let mut node = v2build::text(self.ids.alloc(&object.name), template, frame);
         node.style_hints = self.style_hints(object, font_color, None);
+        self.apply_grow(&mut node, object);
         node
     }
 
-    /// The closed style struct of one object: font,
+    /// The closed style struct of one object (WP6, EXECUTIVE-PLAN §3.5): font,
     /// colors, borders, alignments. Source attributes outside the struct keep
     /// their `Open` rows; nothing is written into a free map.
     fn style_hints(
@@ -2720,24 +3136,31 @@ impl Ctx<'_> {
         if format.hyperlink.is_some() {
             self.note_style_map("hyperlink", "drill-down hyperlink dropped".to_string());
         }
-        if format.text_rotation != rpt_model::TextRotationAngle::default() {
-            self.note_style_map(
-                "textRotation",
-                "rotated text has no style token".to_string(),
-            );
+        // PR3 layout behavior tokens (docs/FORMAT.md §Layout behavior tokens):
+        // the rotation is a closed quarter-turn set; an unmapped angle keeps
+        // its Open row with the payload (never a silent snap).
+        match format.text_rotation {
+            rpt_model::TextRotationAngle::Rotate0 => {}
+            rpt_model::TextRotationAngle::Rotate90 => style.text_rotation = Some(90),
+            rpt_model::TextRotationAngle::Rotate270 => style.text_rotation = Some(270),
+            other => {
+                let degrees = other.degrees();
+                if matches!(degrees, 0 | 90 | 180 | 270) {
+                    style.text_rotation = Some(degrees as u16);
+                } else {
+                    self.note_style_map(
+                        "textRotation",
+                        format!("text rotation {degrees}° is outside the closed set 0|90|180|270"),
+                    );
+                }
+            }
         }
-        if format.can_grow {
-            self.note_style_map(
-                "canGrow",
-                "grow-to-fit height has no positioned semantics yet".to_string(),
-            );
-        }
-        if format.keep_together {
-            self.note_style_map(
-                "keepTogether",
-                "keep-together has no style token (break control stays manual)".to_string(),
-            );
-        }
+        // `canGrow` is kind-dependent: the node builders attach it through
+        // `apply_grow` (text/field/image content, container children); a kind
+        // with no content height keeps the Open row there.
+        // `keepTogether` needs no token: a positioned node is atomic - the
+        // paginator never splits a frame across pages, so the source intent is
+        // already the model's behavior.
         if format.close_at_page_break {
             self.note_style_map(
                 "closeAtPageBreak",
@@ -2745,10 +3168,7 @@ impl Ctx<'_> {
             );
         }
         if border.has_drop_shadow {
-            self.note_style_map(
-                "hasDropShadow",
-                "drop shadow has no style token".to_string(),
-            );
+            style.drop_shadow = Some(true);
         }
         if border.tight_horizontal {
             self.note_style_map(
@@ -2756,16 +3176,6 @@ impl Ctx<'_> {
                 "tight horizontal padding has no style token".to_string(),
             );
         }
-        self.note_style_conditional(
-            &object.name,
-            &format
-                .condition_formulas
-                .iter()
-                .filter(|(name, _)| name != "Object_Visibility")
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        self.note_style_conditional(&object.name, &border.condition_formulas);
         Some(style).filter(|s| !s.is_empty())
     }
 }
@@ -2888,6 +3298,8 @@ struct FieldCatalog {
     /// convention the runtime and the sample-data generator resolve
     /// row-relative (WP4 follow-up).
     table_heads: Vec<String>,
+    /// The declared table sources and their columns (CE2, D019).
+    sources: Sources,
 }
 
 /// The binding form of one path: a head that names a declared table is
@@ -2909,7 +3321,29 @@ impl FieldCatalog {
         canonical_path(path, &self.table_heads)
     }
 
-    fn build(report: &Report, ledger: &mut LossLedger) -> Self {
+    /// The declared type of a binding path: the field catalog first, then the
+    /// declared table column (a group key may be a table column that no placed
+    /// object binds). `None` = the source declares no type for the path.
+    fn type_of(&self, path: &str) -> Option<FieldType> {
+        if let Some(kind) = self.by_path.get(path) {
+            return Some(*kind);
+        }
+        let canonical = self.canonical(path);
+        if let Some(kind) = self.by_path.get(&canonical) {
+            return Some(*kind);
+        }
+        let (head, rest) = canonical.split_once('.')?;
+        let index = self.sources.index_of_alias(head)?;
+        self.sources
+            .kind(index, rest)
+            .map(|kind| v2build::legacy_field_type(&kind))
+    }
+
+    fn build(
+        report: &Report,
+        ledger: &mut LossLedger,
+        data_sources: &mut v2build::DataSources,
+    ) -> Self {
         let table_heads: Vec<String> = {
             let mut heads: Vec<String> = Vec::new();
             for table in &report.database.tables {
@@ -2921,14 +3355,45 @@ impl FieldCatalog {
             }
             heads
         };
+        // The database tables are the report's declared sources (CE2): each
+        // carries its columns, its inert command text and a model. The `.rpt`
+        // decoder exposes the table schema (columns and value types), not the
+        // embedded XML/XSD payload an ADO.NET (XML) source may carry; the model
+        // is the decoded table shape, never an invented hierarchy.
+        let mut sources = Sources::default();
+        for table in &report.database.tables {
+            let head = non_empty(&table.alias)
+                .or_else(|| non_empty(&table.name))
+                .unwrap_or("command");
+            let command = table
+                .command_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+                .map(str::to_string);
+            let index = sources.declare(
+                data_sources,
+                head,
+                "sql",
+                Some(format!("Crystal command table '{head}'")),
+                command,
+            );
+            for column in &table.data_fields {
+                if column.name.trim().is_empty() {
+                    continue;
+                }
+                let (kind, _) = field_type(column.value_type);
+                sources.add_column(index, &column.name, v2build::field_type(kind));
+            }
+        }
         let mut fields = Vec::new();
         let mut by_path = HashMap::new();
-        let add = |path: String,
-                   kind: FieldType,
-                   label: Option<String>,
-                   param: Option<ParamExtras>,
-                   by_path: &mut HashMap<String, FieldType>,
-                   fields: &mut Vec<Field>| {
+        let mut add = |path: String,
+                       kind: FieldType,
+                       label: Option<String>,
+                       param: Option<ParamExtras>,
+                       by_path: &mut HashMap<String, FieldType>,
+                       fields: &mut Vec<Field>| {
             let path = canonical_path(&path, &table_heads);
             if path.trim().is_empty() || by_path.contains_key(&path) {
                 return;
@@ -2938,7 +3403,7 @@ impl FieldCatalog {
                 Some(extras) => extras.into_parts(),
                 None => (None, None, None),
             };
-            fields.push(v2build::field(
+            let mut field = v2build::field(
                 path,
                 kind,
                 label.filter(|s| !s.is_empty()),
@@ -2946,7 +3411,19 @@ impl FieldCatalog {
                 prompt,
                 default,
                 multi,
-            ));
+            );
+            // A table-headed path carries its source and model path (CE2); a
+            // column the table did not declare joins its model from the usage.
+            if let Some((head, rest)) = field.path.clone().split_once('.')
+                && let Some(index) = sources.index_of_alias(head)
+            {
+                field.source_id = Some(sources.id(index).to_string());
+                field.model_path = Some(format!("{}.{}", sources.id(index), rest));
+                if sources.kind(index, rest).is_none() {
+                    sources.add_column(index, rest, v2build::field_type(kind));
+                }
+            }
+            fields.push(field);
         };
         for def in &report.data_definition.field_definitions {
             match &def.kind {
@@ -2954,11 +3431,11 @@ impl FieldCatalog {
                     let (kind, approx) = field_type(def.value_type);
                     let path = format!("{}.{}", db.table_alias, def.name);
                     if approx {
-                        ledger.open(
-                            "loss.format.field-types",
+                        ledger.diagnostic(
+                            "decode.field-type",
                             path.clone(),
                             format!(
-                                "field '{path}' type {} treated as string",
+                                "field '{path}' type {} is not carried by the source; the neutral model reads it as string",
                                 def.value_type.sdk_name()
                             ),
                         );
@@ -3044,11 +3521,11 @@ impl FieldCatalog {
                     }
                     let (kind, approx) = field_type(def.value_type);
                     if approx {
-                        ledger.open(
-                            "loss.format.field-types",
+                        ledger.diagnostic(
+                            "decode.field-type",
                             def.name.clone(),
                             format!(
-                                "field '{}' type {} treated as string",
+                                "field '{}' type {} is not carried by the source; the neutral model reads it as string",
                                 def.name,
                                 def.value_type.sdk_name()
                             ),
@@ -3089,6 +3566,7 @@ impl FieldCatalog {
             fields,
             by_path,
             table_heads,
+            sources,
         }
     }
 
@@ -3097,29 +3575,30 @@ impl FieldCatalog {
         if !self.by_path.contains_key(&path) {
             let (kind, approx) = field_type(field.value_type);
             if approx {
-                ledger.open(
-                    "loss.format.field-types",
+                ledger.diagnostic(
+                    "decode.field-type",
                     path.clone(),
-                    format!("field '{path}' type treated as string"),
+                    format!(
+                        "field '{path}' type is not carried by the source; the neutral model reads it as string"
+                    ),
                 );
             }
-            ledger.decode(
-                "loss.param.inference",
-                path.clone(),
-                format!(
-                    "field '{path}' is not in the report's field definitions; added from its usage"
-                ),
-            );
+            // The usage declares the field (CE2): no inference row. A
+            // table-headed path carries its source and model path; the column
+            // joins the source model when the table did not declare it.
+            let mut entry = v2build::field(path.clone(), kind, None, None, None, None, None);
+            if let Some((head, rest)) = path.split_once('.')
+                && let Some(index) = self.sources.index_of_alias(head)
+            {
+                entry.source_id = Some(self.sources.id(index).to_string());
+                entry.model_path = Some(format!("{}.{}", self.sources.id(index), rest));
+                if self.sources.kind(index, rest).is_none() {
+                    self.sources
+                        .add_column(index, rest, v2build::field_type(kind));
+                }
+            }
             self.by_path.insert(path.clone(), kind);
-            self.fields.push(v2build::field(
-                path.clone(),
-                kind,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
+            self.fields.push(entry);
         }
         path
     }
@@ -3143,9 +3622,209 @@ fn field_type(value_type: FieldValueType) -> (FieldType, bool) {
     }
 }
 
+/// Maps a Crystal `DateCondition` to the closed IR period set (PR5,
+/// docs/FORMAT.md §Groups). The unsupported variants (bi-weekly, semi-monthly,
+/// semi-annual, time-of-day and the boolean transition conditions) return the
+/// source condition so the ledger row names it.
+fn lower_group_period(
+    condition: Option<rpt_model::GroupCondition>,
+) -> Result<Option<GroupPeriod>, rpt_model::GroupCondition> {
+    use rpt_model::GroupCondition;
+    Ok(match condition {
+        None => None,
+        Some(GroupCondition::Daily) => Some(GroupPeriod::Day),
+        Some(GroupCondition::Weekly) => Some(GroupPeriod::Week),
+        Some(GroupCondition::Monthly) => Some(GroupPeriod::Month),
+        Some(GroupCondition::Quarterly) => Some(GroupPeriod::Quarter),
+        Some(GroupCondition::Annually) => Some(GroupPeriod::Year),
+        Some(other) => return Err(other),
+    })
+}
+
+/// The paint property a Crystal conditional color formula targets.
+#[derive(Clone, Copy)]
+enum ColorTarget {
+    Background,
+    Font,
+    Border,
+}
+
+/// The lowered shape of one color condition formula.
+enum ColorLowering {
+    Rules(Vec<StyleWhenRule>),
+    Unconditional(Box<NodeStyle>),
+    NoStyle,
+}
+
+/// Builds the style patch of one literal color for the target property.
+/// `Fore_Color` only paints borders that already exist: a color on a
+/// border-less object has no visible effect and never invents a border.
+fn color_style(target: ColorTarget, color: &str, base: Option<&NodeStyle>) -> Option<NodeStyle> {
+    let mut style = NodeStyle::default();
+    match target {
+        ColorTarget::Background => style.background = Some(color.to_string()),
+        ColorTarget::Font => style.color = Some(color.to_string()),
+        ColorTarget::Border => {
+            let base = base?;
+            let mut painted = false;
+            for (base_side, slot) in [
+                (&base.border_top, &mut style.border_top),
+                (&base.border_right, &mut style.border_right),
+                (&base.border_bottom, &mut style.border_bottom),
+                (&base.border_left, &mut style.border_left),
+            ] {
+                if let Some(side) = base_side {
+                    let mut side = side.clone();
+                    side.color = Some(color.to_string());
+                    *slot = Some(side);
+                    painted = true;
+                }
+            }
+            if !painted {
+                return None;
+            }
+        }
+    }
+    style.into_option()
+}
+
+/// Parses the closed literal color shape of a Crystal conditional formula:
+/// `crNoColor`, the named `cr*` constants, or `Color(r, g, b)` with literal
+/// 0..=255 components. Anything else is outside the closed shape (the row
+/// keeps the source).
+fn parse_color_literal(text: &str) -> Result<Option<String>, String> {
+    let text = text.trim().trim_end_matches('.').trim();
+    let lower = text.to_ascii_lowercase();
+    if lower == "crnocolor" {
+        return Ok(None);
+    }
+    let named = match lower.as_str() {
+        "crblack" => Some("#000000"),
+        "crmaroon" => Some("#800000"),
+        "crgreen" => Some("#008000"),
+        "crolive" => Some("#808000"),
+        "crnavy" => Some("#000080"),
+        "crpurple" => Some("#800080"),
+        "crteal" => Some("#008080"),
+        "crsilver" => Some("#c0c0c0"),
+        "crred" => Some("#ff0000"),
+        "crlime" => Some("#00ff00"),
+        "cryellow" => Some("#ffff00"),
+        "crblue" => Some("#0000ff"),
+        "crfuchsia" => Some("#ff00ff"),
+        "craqua" => Some("#00ffff"),
+        "crwhite" => Some("#ffffff"),
+        _ => None,
+    };
+    if let Some(hex) = named {
+        return Ok(Some(hex.to_string()));
+    }
+    let Some(rest) = lower.strip_prefix("color") else {
+        return Err(format!(
+            "color expression '{text}' is outside the closed literal shape"
+        ));
+    };
+    let rest = rest.trim();
+    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return Err(format!(
+            "color expression '{text}' is outside the closed literal shape"
+        ));
+    };
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Color({inner}) does not carry exactly three components"
+        ));
+    }
+    let mut rgb = [0u8; 3];
+    for (slot, part) in rgb.iter_mut().zip(parts) {
+        let value: u16 = part
+            .parse()
+            .map_err(|_| format!("Color component '{part}' is not a literal integer"))?;
+        if value > 255 {
+            return Err(format!("Color component {value} is outside 0..=255"));
+        }
+        *slot = value as u8;
+    }
+    Ok(Some(format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])))
+}
+
+/// Removes the leading `//` comment lines Crystal stores inside conditional
+/// formula bodies.
+fn strip_formula_comments(body: &str) -> String {
+    body.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Splits `IF <condition> THEN <then> ELSE <else>` at the top level (outside
+/// parentheses and string literals). `None` = the body is a bare expression.
+fn split_conditional(text: &str) -> Result<Option<(String, String, String)>, String> {
+    let trimmed = text.trim_start();
+    if !starts_with_word(trimmed, "if") {
+        return Ok(None);
+    }
+    let rest = &trimmed[2..];
+    let (condition, after_then) = split_top_level_word(rest, "then")
+        .ok_or_else(|| "IF without a top-level THEN".to_string())?;
+    let (then_text, else_text) = split_top_level_word(after_then, "else")
+        .ok_or_else(|| "IF without a top-level ELSE".to_string())?;
+    Ok(Some((
+        condition.trim().to_string(),
+        then_text.trim().to_string(),
+        else_text.trim().to_string(),
+    )))
+}
+
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.len() >= word.len()
+        && text[..word.len()].eq_ignore_ascii_case(word)
+        && text[word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn split_top_level_word<'a>(text: &'a str, word: &str) -> Option<(String, &'a str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut quote = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote {
+            if byte == b'"' && (index == 0 || bytes[index - 1] != b'\\') {
+                quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => quote = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0
+            && byte.is_ascii_alphabetic()
+            && text[index..].len() >= word.len()
+            && text[index..index + word.len()].eq_ignore_ascii_case(word)
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_')
+            && bytes
+                .get(index + word.len())
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'_')
+        {
+            return Some((text[..index].to_string(), &text[index + word.len()..]));
+        }
+        index += 1;
+    }
+    None
+}
+
 fn normalize_ref(raw: &str) -> String {
     raw.split('{')
-        .last()
+        .next_back()
         .unwrap_or(raw)
         .split('}')
         .next()
@@ -3335,7 +4014,7 @@ impl CrystalHost<'_, '_> {
                             // §aggregate_call) keeps the source-qualified head.
                             Ok((format!("field(\"{bound}\")"), raw))
                         }
-                        MainRef::Script(script) => Ok((format!("({script})"), String::new())),
+                        MainRef::Script(script) => Ok((format!("{{ {script} }}"), String::new())),
                     });
                 }
                 self.ctx.catalog.ensure_path(
@@ -3378,7 +4057,9 @@ impl CrystalHost<'_, '_> {
                     ))));
                 }
                 match self.ctx.formula_script(&path, self.depth + 1) {
-                    Ok((script, _)) => Some(Ok((format!("({script})"), String::new()))),
+                    // A formula body may be a statement sequence; a block
+                    // expression carries its final value into the caller.
+                    Ok((script, _)) => Some(Ok((format!("{{ {script} }}"), String::new()))),
                     Err(err) => Some(Err(err)),
                 }
             }
@@ -3443,13 +4124,31 @@ fn object_kind_name(kind: &ReportObjectKind) -> &'static str {
     }
 }
 
+/// A subdocument that stores no content box (typed DataSet-era files leave the
+/// print options at the driver default) carries no page setup of its own.
+fn print_options_unset(print_options: &PrintOptions) -> bool {
+    print_options.content_width.0 == 0 && print_options.content_height.0 == 0
+}
+
 fn page_setup(print_options: &PrintOptions) -> PageSetup {
     let m = &print_options.margins;
-    let width_tw =
-        i64::from(print_options.content_width.0) + i64::from(m.left.0) + i64::from(m.right.0);
-    let height_tw =
-        i64::from(print_options.content_height.0) + i64::from(m.top.0) + i64::from(m.bottom.0);
-    let (mut w, mut h) = (twips_to_mm(width_tw), twips_to_mm(height_tw));
+    // The declared paper size is authoritative: older reports carry a zero
+    // content box (or a printer-default one) while the paper is A4, so deriving
+    // the page from content + margins alone would synthesize a page smaller
+    // than its own margins. Content + margins stays the fallback for the
+    // driver-default paper, where no size is declared.
+    let (mut w, mut h) = match paper_size_mm(print_options.paper_size) {
+        Some((width, height)) => (width, height),
+        None => {
+            let width_tw = i64::from(print_options.content_width.0)
+                + i64::from(m.left.0)
+                + i64::from(m.right.0);
+            let height_tw = i64::from(print_options.content_height.0)
+                + i64::from(m.top.0)
+                + i64::from(m.bottom.0);
+            (twips_to_mm(width_tw), twips_to_mm(height_tw))
+        }
+    };
     if matches!(print_options.paper_orientation, PaperOrientation::Landscape) && w < h {
         std::mem::swap(&mut w, &mut h);
     }
@@ -3468,6 +4167,53 @@ fn page_setup(print_options: &PrintOptions) -> PageSetup {
         columns: None,
         grid: None,
     }
+}
+
+/// The physical dimensions of a declared paper size in millimetres (portrait
+/// orientation, as the Windows SDK defines it). `None` means the report left
+/// the paper to the driver, so the content box + margins define the page.
+fn paper_size_mm(paper: rpt_model::PaperSize) -> Option<(f64, f64)> {
+    use rpt_model::PaperSize as P;
+    Some(match paper {
+        P::PaperLetter | P::PaperLetterSmall | P::PaperNote => (215.9, 279.4),
+        P::PaperTabloid | P::Paper11x17 => (279.4, 431.8),
+        P::PaperLedger => (431.8, 279.4),
+        P::PaperLegal => (215.9, 355.6),
+        P::PaperStatement => (139.7, 215.9),
+        P::PaperExecutive => (184.15, 266.7),
+        P::PaperA3 => (297.0, 420.0),
+        P::PaperA4 | P::PaperA4Small => (210.0, 297.0),
+        P::PaperA5 => (148.0, 210.0),
+        P::PaperB4 => (250.0, 354.0),
+        P::PaperB5 => (182.0, 257.0),
+        P::PaperFolio => (215.9, 330.2),
+        P::PaperQuarto => (215.0, 275.0),
+        P::Paper10x14 => (254.0, 355.6),
+        P::PaperEnvelope9 => (98.4, 225.4),
+        P::PaperEnvelope10 => (104.8, 241.3),
+        P::PaperEnvelope11 => (114.3, 263.5),
+        P::PaperEnvelope12 => (120.7, 279.4),
+        P::PaperEnvelope14 => (127.0, 292.1),
+        P::PaperCsheet => (431.8, 558.8),
+        P::PaperDsheet => (558.8, 863.6),
+        P::PaperEsheet => (863.6, 1117.6),
+        P::PaperEnvelopeDL => (110.0, 220.0),
+        P::PaperEnvelopeC5 => (162.0, 229.0),
+        P::PaperEnvelopeC3 => (324.0, 458.0),
+        P::PaperEnvelopeC4 => (229.0, 324.0),
+        P::PaperEnvelopeC6 => (114.0, 162.0),
+        P::PaperEnvelopeC65 => (114.0, 229.0),
+        P::PaperEnvelopeB4 => (250.0, 353.0),
+        P::PaperEnvelopeB5 => (176.0, 250.0),
+        P::PaperEnvelopeB6 => (176.0, 125.0),
+        P::PaperEnvelopeItaly => (110.0, 230.0),
+        P::PaperEnvelopeMonarch => (98.4, 190.5),
+        P::PaperEnvelopePersonal => (92.1, 165.1),
+        P::PaperFanfoldUS => (377.8, 279.4),
+        P::PaperFanfoldStdGerman => (215.9, 304.8),
+        P::PaperFanfoldLegalGerman => (215.9, 330.2),
+        P::DefaultPaperSize | P::Code(_) => return None,
+    })
 }
 
 fn twips_to_mm(twips: i64) -> f64 {
@@ -3576,8 +4322,7 @@ fn parameter_value(
         K::NumberParameter | K::CurrencyParameter => raw
             .parse::<f64>()
             .ok()
-            .map(|v| serde_json::Number::from_f64(v).map(serde_json::Value::Number))
-            .flatten()
+            .and_then(|v| serde_json::Number::from_f64(v).map(serde_json::Value::Number))
             .or_else(|| {
                 open(format!(
                     "numeric parameter default {raw:?} is not a decimal literal"
@@ -3694,10 +4439,10 @@ fn crystal_format(
                     return None;
                 }
             };
-            Some(FieldFormat {
-                kind: rpt_core::FormatKind::Boolean,
-                pattern: token.to_string(),
-            })
+            Some(FieldFormat::new(
+                rpt_core::FormatKind::Boolean,
+                token.to_string(),
+            ))
         }
         FieldType::Date => {
             let Some(m) = model else {
@@ -3731,47 +4476,59 @@ fn crystal_numeric_format(
             .open("loss.format.patterns", source_ref.to_string(), detail)
             .with_payload(format!("{slot:?}"));
     };
-    if matches!(
-        slot.negative,
-        NegativeFormat::TrailingMinus | NegativeFormat::Bracketed
-    ) {
+    if slot.one_currency_symbol_per_page {
+        // Page-scoped: the symbol appears on the first value of each page, a
+        // page-level construct the closed pattern grammar cannot represent.
+        open("one currency symbol per page is page-scoped and has no token".to_string());
+        return None;
+    }
+    if !slot.use_lead_zero && slot.decimal_places > 0 {
+        open("leading-zero suppression has no token".to_string());
+        return None;
+    }
+    if slot.decimal_places < 0 {
         open(format!(
-            "negative format {:?} has no token; the raw value renders",
-            slot.negative
+            "negative decimal count {} is not a display format",
+            slot.decimal_places
         ));
         return None;
     }
-    if slot.display_reverse_sign || slot.one_currency_symbol_per_page || slot.suppress_if_zero {
-        open("numeric presentation flags (reverse sign / one symbol per page / suppress zero) have no tokens".to_string());
-        return None;
-    }
+    // A zero-value string only matters when zero is not suppressed; with
+    // `suppressIfZero` the field renders empty and the literal never shows.
     let zero = slot.zero_value_string.trim();
-    if !zero.is_empty() && zero != "<Default Format>" {
+    if !slot.suppress_if_zero && !zero.is_empty() && zero != "<Default Format>" {
         open(format!("zero-value string {zero:?} has no token"));
         return None;
     }
-    if !slot.decimal_symbol.is_empty() && slot.decimal_symbol != "." {
+    // The separators are self-describing in the pattern grammar: `#.##0,00`
+    // (decimal comma, dot grouping) is as valid as `#,##0.00`. The source's
+    // own symbols ride the pattern, so the rendered value keeps them.
+    let decimal = slot
+        .decimal_symbol
+        .chars()
+        .next()
+        .filter(|c| *c == '.' || *c == ',')
+        .unwrap_or('.');
+    let grouping = slot
+        .thousand_symbol
+        .chars()
+        .next()
+        .filter(|c| *c == '.' || *c == ',')
+        .unwrap_or(',');
+    if decimal == grouping {
         open(format!(
-            "decimal symbol {:#?} has no token",
-            slot.decimal_symbol
-        ));
-        return None;
-    }
-    if !slot.thousand_symbol.is_empty() && slot.thousand_symbol != "," {
-        open(format!(
-            "thousands symbol {:#?} has no token",
-            slot.thousand_symbol
+            "decimal and thousands symbols are both {decimal:?}; the pattern grammar needs distinct separators"
         ));
         return None;
     }
     let decimals = slot.decimal_places.max(0) as usize;
     let core = if slot.thousands_separator {
-        "#,##0".to_string()
+        format!("#{grouping}##0")
     } else {
         "0".to_string()
     };
     let core = if decimals > 0 {
-        format!("{core}.{}", "0".repeat(decimals))
+        format!("{core}{decimal}{}", "0".repeat(decimals))
     } else {
         core
     };
@@ -3797,22 +4554,39 @@ fn crystal_numeric_format(
             return None;
         }
     };
-    let pattern = match symbol {
+    let positive = match symbol {
         Some(text) if leading => format!("'{text}'{core}"),
         Some(text) => format!("{core}'{text}'"),
         None => core,
+    };
+    // PR4 negative sections: the bracketed presentation wraps the positive
+    // section in ASCII parentheses; the section renders the magnitude.
+    let pattern = match slot.negative {
+        NegativeFormat::NotNegative | NegativeFormat::LeadingMinus => positive,
+        NegativeFormat::Bracketed => format!("{positive};({positive})"),
+        NegativeFormat::TrailingMinus => {
+            open("negative format TrailingMinus has no token; the raw value renders".to_string());
+            return None;
+        }
+        NegativeFormat::Other(code) => {
+            open(format!("negative format code {code} has no token"));
+            return None;
+        }
     };
     rpt_core::check_format_pattern(rpt_core::FormatKind::Number, &pattern)
         .ok()
         .map(|_| FieldFormat {
             kind: rpt_core::FormatKind::Number,
             pattern,
+            suppress_if_zero: slot.suppress_if_zero,
+            reverse_sign: slot.display_reverse_sign,
         })
 }
 
 /// The stored date format (explicit, non-locale fields) composed from the
 /// element enums and literal separators. Locale-resolved (system-default)
-/// fields, weekday/era/calendar decorations and time parts stay `Open`.
+/// fields and era/calendar decorations stay `Open`; the weekday element lowers
+/// to `ddd`/`dddd` with its stored position/enclosure/separator (PR4).
 fn crystal_date_format(
     f: &rpt_model::DateFieldFormat,
     ledger: &mut LossLedger,
@@ -3824,16 +4598,25 @@ fn crystal_date_format(
             .with_payload(format!("{f:?}"));
     };
     if f.system_default != DateSystemDefaultType::NotUsingWindowsDefaults {
-        open(
-            "the date renders with the host locale's Windows pattern; no stored format exists"
-                .to_string(),
+        // The source genuinely stores no format: the Windows locale pattern is
+        // a host setting, not source information. The neutral value renders
+        // raw and the decision is a typed diagnostic, never a coverage row.
+        ledger.diagnostic(
+            "decode.date-default",
+            source_ref.to_string(),
+            "the source stores no date format (host Windows default); the neutral value renders raw",
         );
         return None;
     }
-    if f.day_of_week != DayOfWeekFormat::NoDayOfWeek {
-        open("weekday elements have no date token".to_string());
-        return None;
-    }
+    let weekday = match f.day_of_week {
+        DayOfWeekFormat::ShortDayOfWeek => Some("ddd"),
+        DayOfWeekFormat::LongDayOfWeek => Some("dddd"),
+        DayOfWeekFormat::NoDayOfWeek => None,
+        DayOfWeekFormat::Other(code) => {
+            open(format!("weekday format code {code} has no token"));
+            return None;
+        }
+    };
     let year = match f.year {
         YearFormat::ShortYear => Some("yy"),
         YearFormat::LongYear => Some("yyyy"),
@@ -3883,23 +4666,60 @@ fn crystal_date_format(
         open("the stored date format shows no date element".to_string());
         return None;
     }
-    let mut pattern = String::new();
-    pattern.push_str(&f.prefix_separator);
-    pattern.push_str(elements[0]);
+    let mut elements_part = String::new();
+    elements_part.push_str(elements[0]);
     if elements.len() > 1 {
-        pattern.push_str(&f.first_separator);
-        pattern.push_str(elements[1]);
+        elements_part.push_str(&f.first_separator);
+        elements_part.push_str(elements[1]);
     }
     if elements.len() > 2 {
-        pattern.push_str(&f.second_separator);
-        pattern.push_str(elements[2]);
+        elements_part.push_str(&f.second_separator);
+        elements_part.push_str(elements[2]);
     }
-    pattern.push_str(&f.suffix_separator);
+    let pattern = match weekday {
+        None => format!(
+            "{}{}{}",
+            f.prefix_separator, elements_part, f.suffix_separator
+        ),
+        Some(weekday) => {
+            let (open_bracket, close_bracket) = match f.day_of_week_enclosure {
+                rpt_model::DayOfWeekEnclosure::NotEnclosed => ("", ""),
+                rpt_model::DayOfWeekEnclosure::InParentheses => ("(", ")"),
+                rpt_model::DayOfWeekEnclosure::InFWParentheses => ("（", "）"),
+                rpt_model::DayOfWeekEnclosure::InSquareBrackets => ("[", "]"),
+                rpt_model::DayOfWeekEnclosure::InFWSquareBrackets => ("［", "］"),
+                rpt_model::DayOfWeekEnclosure::Other(code) => {
+                    open(format!("weekday enclosure code {code} has no token"));
+                    return None;
+                }
+            };
+            let weekday_part = format!("{open_bracket}{weekday}{close_bracket}");
+            match f.day_of_week_position {
+                rpt_model::DayOfWeekPosition::LeadingPosition => format!(
+                    "{}{}{}{}{}",
+                    f.prefix_separator,
+                    weekday_part,
+                    f.day_of_week_separator,
+                    elements_part,
+                    f.suffix_separator
+                ),
+                rpt_model::DayOfWeekPosition::TrailingPosition => format!(
+                    "{}{}{}{}{}",
+                    f.prefix_separator,
+                    elements_part,
+                    f.day_of_week_separator,
+                    weekday_part,
+                    f.suffix_separator
+                ),
+                rpt_model::DayOfWeekPosition::Other(code) => {
+                    open(format!("weekday position code {code} has no token"));
+                    return None;
+                }
+            }
+        }
+    };
     match rpt_core::check_format_pattern(rpt_core::FormatKind::Date, &pattern) {
-        Ok(()) => Some(FieldFormat {
-            kind: rpt_core::FormatKind::Date,
-            pattern,
-        }),
+        Ok(()) => Some(FieldFormat::new(rpt_core::FormatKind::Date, pattern)),
         Err(_) => {
             open("the stored date separators are outside the closed token grammar".to_string());
             None

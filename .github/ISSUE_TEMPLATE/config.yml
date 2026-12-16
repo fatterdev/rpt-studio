@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: User guide
+    url: https://github.com/fatterdev/rpt-studio/blob/main/docs/user/README.md
+    about: Install, first report, import, data model, export, print/PDF and FAQ.
+  - name: Troubleshooting and diagnostics
+    url: https://github.com/fatterdev/rpt-studio/blob/main/docs/user/troubleshooting.md
+    about: Run rpt-studio Diagnostics, find the logs and fix the common errors.
+  - name: Known limitations
+    url: https://github.com/fatterdev/rpt-studio/blob/main/docs/KNOWN-LIMITATIONS.md
+    about: The four external boundaries, OutOfScope shapes and non-report cases.

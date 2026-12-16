@@ -1,11 +1,14 @@
 import * as vscode from "vscode";
 import type { CoreValidationReport } from "../coreWasm";
 import { ProjectIR } from "../ir";
+import { bindingDiagnostics } from "../modelTree";
 import {
   ProblemGroup,
   ProblemItem,
   groupProblems,
   problemSummary,
+  problemsFromAssets,
+  problemsFromBindings,
   problemsFromReport,
 } from "../problems";
 import { sidebarLocale, tSidebar } from "./sidebarCopy";
@@ -31,9 +34,20 @@ export class ProblemsTreeProvider implements vscode.TreeDataProvider<ProblemNode
   }
 
   /** Validates the live IR and returns the normalized findings (the canvas
-   * inline markers use the same list). */
-  public refresh(ir: ProjectIR | undefined): ProblemItem[] {
-    this.items = ir ? problemsFromReport(this.validate(JSON.stringify(ir))) : [];
+   * inline markers use the same list). DM3 adds the model binding diagnostics:
+   * a schema-invalid binding is an error. D020 / WP33 adds the image asset
+   * findings when the caller has the loaded asset map. */
+  public refresh(
+    ir: ProjectIR | undefined,
+    assets?: Record<string, string>
+  ): ProblemItem[] {
+    const core = ir ? problemsFromReport(this.validate(JSON.stringify(ir))) : [];
+    const bindings = ir ? problemsFromBindings(bindingDiagnostics(ir)) : [];
+    const assetItems =
+      ir && assets ? problemsFromAssets(ir, assets) : [];
+    this.items = [...core, ...bindings, ...assetItems].sort((a, b) =>
+      a.severity === b.severity ? 0 : a.severity === "error" ? -1 : 1
+    );
     this.groups = groupProblems(this.items, sidebarLocale());
     this.emitter.fire();
     if (this.view) {

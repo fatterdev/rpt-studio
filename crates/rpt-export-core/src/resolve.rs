@@ -1,8 +1,8 @@
 //! Resolve document nodes against bindings/repeats/conditions (port of `exporters/core/resolve.ts`).
 
 use rpt_core::{
-    field_format_for, Condition, ConditionOperator, Field, FieldFormat, Frame, Node, NodeKind,
-    ProjectIr, SectionRole, TableDef, Visibility,
+    Condition, ConditionOperator, Field, FieldFormat, Frame, Node, NodeKind, ProjectIr,
+    SectionRole, TableDef, Visibility, field_format_for,
 };
 use std::collections::HashMap;
 
@@ -15,9 +15,20 @@ pub struct ResolvedGroup {
     pub id: String,
     /// Row-relative key path (same head rules as `totals[].fieldPath`).
     pub key_path: String,
+    /// Calendar-period bucketing of the key (PR5, docs/FORMAT.md §Groups):
+    /// the host buckets the key value to its period start before sorting and
+    /// breaking.
+    pub period: Option<rpt_core::v2::GroupPeriod>,
     pub sort_dir: rpt_core::SortDir,
     /// Re-print the header when the group continues on the next page.
     pub repeat_header: bool,
+    /// Group pagination options (D018 / CE3, docs/FORMAT.md §Groups).
+    pub keep_together: bool,
+    pub visible_groups_per_page: Option<u32>,
+    pub start_new_page: bool,
+    pub union: rpt_core::v2::GroupUnion,
+    pub min_height_to_start_new_page: f64,
+    pub reset_page_number: bool,
     /// Band printed when the group opens (frame relative to the repeat
     /// content box; the group's first row is the active loop scope).
     pub header: Option<ResolvedNode>,
@@ -58,8 +69,12 @@ pub enum ResolvedNode {
         role: Option<SectionRole>,
         /// Visibility guard (`visibilities[]`, D014 / WP7): the node is hidden
         /// where the script evaluates truthy; `expr: None` = unresolved guard
-        /// (hidden, honest ledger row).
+        /// (hidden, `Open` ledger row).
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     Text {
         id: String,
@@ -72,17 +87,29 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Embedded media leaf (D014 / WP9, docs/FORMAT.md §Images): the node
     /// references an `assets[]` entry by id; `None` = a placement without
-    /// data (honest empty box, runtime warning).
+    /// data (empty box, runtime warning).
     Image {
         id: String,
         asset_id: Option<String>,
+        /// Data-bound image (D018 / CE3, docs/FORMAT.md §Images): the path
+        /// resolving to a `data:` URI/base64 payload per row (a blob field).
+        /// `None` = a static asset reference (or a placement without data).
+        data_path: Option<String>,
         style_hints: Option<rpt_core::NodeStyle>,
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Grid leaf (D014 / WP9, docs/FORMAT.md §Tables): the resolved grid with
     /// full cell subtrees (cell fields resolve their bindings like any node).
@@ -93,6 +120,10 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     Field {
         id: String,
@@ -109,6 +140,10 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Boolean leaf (D014 / WP10, docs/FORMAT.md §Checkbox): the value
     /// resolves through the bindings registry exactly like a field — `path`
@@ -122,6 +157,10 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Symbol leaf (D014 / WP10, docs/FORMAT.md §Barcode): the closed
     /// symbology rides the node def; the value resolves through the bindings
@@ -136,6 +175,10 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Pivot leaf (D014 / WP10, docs/FORMAT.md §Crosstab): the closed def
     /// rides the node; the matrix aggregates at render time over the row
@@ -148,6 +191,10 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     /// Chart leaf (D014 / WP10, docs/FORMAT.md §Chart): the closed def rides
     /// the node; the points aggregate at render time over the row source. No
@@ -159,6 +206,52 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
+    },
+    /// Gauge leaf (D018 / CE3, docs/FORMAT.md §Gauge): the closed def rides
+    /// the node; the value resolves per placement from its path.
+    Gauge {
+        id: String,
+        def: rpt_core::v2::GaugeDef,
+        style_hints: Option<rpt_core::NodeStyle>,
+        frame: Option<Frame>,
+        role: Option<SectionRole>,
+        visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
+    },
+    /// Sparkline leaf (D018 / CE3, docs/FORMAT.md §Sparkline): the closed def
+    /// rides the node; the points aggregate at render time.
+    Sparkline {
+        id: String,
+        def: rpt_core::v2::SparklineDef,
+        style_hints: Option<rpt_core::NodeStyle>,
+        frame: Option<Frame>,
+        role: Option<SectionRole>,
+        visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
+    },
+    /// Map leaf (D018 / CE3, docs/FORMAT.md §Map): the closed choropleth def;
+    /// the feature geometry is host data (GeoJSON polygons).
+    Map {
+        id: String,
+        def: rpt_core::v2::MapDef,
+        style_hints: Option<rpt_core::NodeStyle>,
+        frame: Option<Frame>,
+        role: Option<SectionRole>,
+        visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     Repeat {
         id: String,
@@ -170,7 +263,7 @@ pub enum ResolvedNode {
         /// Row filter (D014 / WP11, docs/FORMAT.md §Filters): the lowered
         /// Rhai script of the source record selection — the host drops the
         /// rows where the script is not truthy. `None` = no filter (an
-        /// unlowered selection stays an honest ledger row, the template never
+        /// unlowered selection stays an `Open` ledger row, the template never
         /// sees the source formula).
         filter: Option<String>,
         style_hints: Option<rpt_core::NodeStyle>,
@@ -178,23 +271,31 @@ pub enum ResolvedNode {
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
     Conditional {
         id: String,
         /// `None` marks an unbound conditional (no `conditions` entry): exporters
-        /// render children once + an honest placeholder comment.
+        /// fail the strict pass with `condition.operator`.
         condition: Option<Condition>,
         style_hints: Option<rpt_core::NodeStyle>,
         children: Vec<ResolvedNode>,
         frame: Option<Frame>,
         role: Option<SectionRole>,
         visibility: Option<Visibility>,
+        /// Conditional-style rules (PR5, docs/FORMAT.md §Conditional styles):
+        /// ordered; the first truthy condition overlays its style on
+        /// `style_hints` at placement time.
+        style_when: Vec<rpt_core::v2::StyleWhenRule>,
     },
 }
 
 // path === None marks an unbound field; an empty collectionPath marks an unbound
 // repeat; condition === None marks an unbound conditional. Exporters render all of
-// them honestly as placeholders instead of inventing syntax.
+// them as structured `condition.operator` errors instead of inventing syntax.
 pub fn resolve_document(ir: &ProjectIr) -> ResolvedNode {
     resolve_subtree(ir, &ir.document)
 }
@@ -234,50 +335,39 @@ pub fn resolve_subtree(ir: &ProjectIr, node: &Node) -> ResolvedNode {
         }
     }
     walk(
+        &WalkContext {
+            field_defs: &ir.fields,
+            fields: &field_by_node,
+            exprs: &expr_by_node,
+            repeats: &repeat_by_node,
+            conditions: &condition_by_node,
+            visibilities: &visibility_by_node,
+            filters: &filter_by_node,
+            ir_repeats: Some(&ir.repeats),
+        },
         node,
-        &ir.fields,
-        &field_by_node,
-        &expr_by_node,
-        &repeat_by_node,
-        &condition_by_node,
-        &visibility_by_node,
-        &filter_by_node,
-        Some(&ir.repeats),
     )
 }
 
-fn walk(
-    node: &Node,
-    field_defs: &[Field],
-    fields: &HashMap<String, String>,
-    exprs: &HashMap<String, String>,
-    repeats: &HashMap<String, (String, String)>,
-    conditions: &HashMap<String, Condition>,
-    visibilities: &HashMap<String, Visibility>,
-    filters: &HashMap<String, String>,
-    ir_repeats: Option<&[rpt_core::Repeat]>,
-) -> ResolvedNode {
+/// The resolved registries one resolve pass threads through the recursive
+/// walker.
+struct WalkContext<'a> {
+    field_defs: &'a [Field],
+    fields: &'a HashMap<String, String>,
+    exprs: &'a HashMap<String, String>,
+    repeats: &'a HashMap<String, (String, String)>,
+    conditions: &'a HashMap<String, Condition>,
+    visibilities: &'a HashMap<String, Visibility>,
+    filters: &'a HashMap<String, String>,
+    ir_repeats: Option<&'a [rpt_core::Repeat]>,
+}
+
+fn walk(ctx: &WalkContext<'_>, node: &Node) -> ResolvedNode {
     let frame = node.frame.clone();
     let role = node.role;
-    let visibility = visibilities.get(node.id.as_str()).cloned();
+    let visibility = ctx.visibilities.get(node.id.as_str()).cloned();
     let children = |children: &Option<Vec<Node>>| -> Vec<ResolvedNode> {
-        children
-            .iter()
-            .flatten()
-            .map(|c| {
-                walk(
-                    c,
-                    field_defs,
-                    fields,
-                    exprs,
-                    repeats,
-                    conditions,
-                    visibilities,
-                    filters,
-                    ir_repeats,
-                )
-            })
-            .collect()
+        children.iter().flatten().map(|c| walk(ctx, c)).collect()
     };
     match node.kind {
         NodeKind::Section => ResolvedNode::Section {
@@ -287,13 +377,18 @@ fn walk(
             frame,
             role,
             visibility,
+            style_when: Vec::new(),
         },
         NodeKind::Repeat => {
-            let (collection_path, alias) =
-                repeats.get(node.id.as_str()).cloned().unwrap_or_default();
+            let (collection_path, alias) = ctx
+                .repeats
+                .get(node.id.as_str())
+                .cloned()
+                .unwrap_or_default();
             // The groups registry (WP8): bands resolve as full subtrees (their
             // bindings/guards ride the same registries).
-            let groups = ir_repeats
+            let groups = ctx
+                .ir_repeats
                 .and_then(|regs| regs.iter().find(|r| r.node_id.as_str() == node.id.as_str()))
                 .map(|r| {
                     r.groups
@@ -301,41 +396,30 @@ fn walk(
                         .map(|g| ResolvedGroup {
                             id: g.id.clone(),
                             key_path: g.key_path.clone(),
+                            period: g.period,
                             sort_dir: g.sort_dir.clone(),
                             repeat_header: g.repeat_header,
-                            header: g.header.as_ref().map(|b| {
-                                walk(
-                                    b,
-                                    field_defs,
-                                    fields,
-                                    exprs,
-                                    repeats,
-                                    conditions,
-                                    visibilities,
-                                    filters,
-                                    ir_repeats,
-                                )
-                            }),
-                            footer: g.footer.as_ref().map(|b| {
-                                walk(
-                                    b,
-                                    field_defs,
-                                    fields,
-                                    exprs,
-                                    repeats,
-                                    conditions,
-                                    visibilities,
-                                    filters,
-                                    ir_repeats,
-                                )
-                            }),
+                            keep_together: g.keep_together.unwrap_or(false),
+                            visible_groups_per_page: g
+                                .visible_groups_per_page
+                                .filter(|cap| *cap > 0),
+                            start_new_page: g.start_new_page.unwrap_or(false),
+                            union: g.union.unwrap_or(rpt_core::v2::GroupUnion::None),
+                            min_height_to_start_new_page: g
+                                .min_height_to_start_new_page
+                                .as_ref()
+                                .map(|mm| mm.as_f64())
+                                .unwrap_or(0.0),
+                            reset_page_number: g.reset_page_number.unwrap_or(false),
+                            header: g.header.as_ref().map(|b| walk(ctx, b)),
+                            footer: g.footer.as_ref().map(|b| walk(ctx, b)),
                         })
                         .collect()
                 })
                 .unwrap_or_default();
             // The row filter (WP11, docs/FORMAT.md §Filters): the lowered
             // script travels by node id — the host drops the non-truthy rows.
-            let filter = filters.get(node.id.as_str()).cloned();
+            let filter = ctx.filters.get(node.id.as_str()).cloned();
             ResolvedNode::Repeat {
                 id: node.id.to_string(),
                 collection_path,
@@ -347,16 +431,18 @@ fn walk(
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Conditional => ResolvedNode::Conditional {
             id: node.id.to_string(),
-            condition: conditions.get(node.id.as_str()).cloned(),
+            condition: ctx.conditions.get(node.id.as_str()).cloned(),
             style_hints: node.style_hints.clone(),
             children: children(&node.children),
             frame,
             role,
             visibility,
+            style_when: Vec::new(),
         },
         NodeKind::Text => ResolvedNode::Text {
             id: node.id.to_string(),
@@ -366,14 +452,17 @@ fn walk(
             frame,
             role,
             visibility,
+            style_when: Vec::new(),
         },
         NodeKind::Image => ResolvedNode::Image {
             id: node.id.to_string(),
             asset_id: node.asset_id.clone(),
+            data_path: None,
             style_hints: node.style_hints.clone(),
             frame,
             role,
             visibility,
+            style_when: Vec::new(),
         },
         NodeKind::Table => {
             let table = node.table.clone().unwrap_or(TableDef {
@@ -392,23 +481,7 @@ fn walk(
                                 .cells
                                 .into_iter()
                                 .map(|cell| ResolvedTableCell {
-                                    children: cell
-                                        .children
-                                        .iter()
-                                        .map(|c| {
-                                            walk(
-                                                c,
-                                                field_defs,
-                                                fields,
-                                                exprs,
-                                                repeats,
-                                                conditions,
-                                                visibilities,
-                                                filters,
-                                                ir_repeats,
-                                            )
-                                        })
-                                        .collect(),
+                                    children: cell.children.iter().map(|c| walk(ctx, c)).collect(),
                                     col_span: cell.col_span,
                                     row_span: cell.row_span,
                                     style_hints: cell.style_hints,
@@ -421,20 +494,22 @@ fn walk(
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Field => {
             // Empty fieldPath counts as unbound (`|| null` in the TS baseline).
-            let path = fields
+            let path = ctx
+                .fields
                 .get(node.id.as_str())
                 .filter(|p| !p.is_empty())
                 .cloned();
-            let expr = exprs.get(node.id.as_str()).cloned();
+            let expr = ctx.exprs.get(node.id.as_str()).cloned();
             // WP6 (docs/FORMAT.md §Formatting): a path-bound node carries the
             // declared display format (exact catalog match, then the
             // alias-stripped path); expr bindings never do.
             let format = match (&path, &expr) {
-                (Some(path), None) => field_format_for(field_defs, path).cloned(),
+                (Some(path), None) => field_format_for(ctx.field_defs, path).cloned(),
                 _ => None,
             };
             ResolvedNode::Field {
@@ -446,6 +521,7 @@ fn walk(
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Checkbox => {
@@ -453,11 +529,12 @@ fn walk(
             // resolves through the same bindings registry — path or expr,
             // exactly one data source (the IR validates it). No format: a
             // boolean is never run through the display-format engine.
-            let path = fields
+            let path = ctx
+                .fields
                 .get(node.id.as_str())
                 .filter(|p| !p.is_empty())
                 .cloned();
-            let expr = exprs.get(node.id.as_str()).cloned();
+            let expr = ctx.exprs.get(node.id.as_str()).cloned();
             ResolvedNode::Checkbox {
                 id: node.id.to_string(),
                 path,
@@ -466,6 +543,7 @@ fn walk(
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Barcode => {
@@ -474,13 +552,14 @@ fn walk(
             // data source (the IR validates it). No format: the encoder takes
             // the raw text. The symbology is the closed def (validate
             // guarantees its presence; the defensive default keeps lenient
-            // readers honest about the general-purpose symbology).
+            // readers report the general-purpose symbology explicitly).
             let symbology = node.barcode.clone().unwrap_or_default().symbology;
-            let path = fields
+            let path = ctx
+                .fields
                 .get(node.id.as_str())
                 .filter(|p| !p.is_empty())
                 .cloned();
-            let expr = exprs.get(node.id.as_str()).cloned();
+            let expr = ctx.exprs.get(node.id.as_str()).cloned();
             ResolvedNode::Barcode {
                 id: node.id.to_string(),
                 symbology,
@@ -490,6 +569,7 @@ fn walk(
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Crosstab => {
@@ -507,11 +587,14 @@ fn walk(
                     grid: false,
                     suppress_empty_rows: false,
                     suppress_empty_columns: false,
+                    row_keys: Vec::new(),
+                    col_keys: Vec::new(),
                 }),
                 style_hints: node.style_hints.clone(),
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
         NodeKind::Chart => {
@@ -524,13 +607,28 @@ fn walk(
                     kind: rpt_core::ChartKind::Bar,
                     category_path: String::new(),
                     series: Vec::new(),
+                    empty: false,
                 }),
                 style_hints: node.style_hints.clone(),
                 frame,
                 role,
                 visibility,
+                style_when: Vec::new(),
             }
         }
+        // D018 / CE3: gauge/sparkline/map are v2-only kinds (the legacy model
+        // has no payload for them, and the legacy validation rejects them).
+        // An unvalidated legacy document reaches this arm as an empty box —
+        // no consumer of a validated document ever sees it.
+        NodeKind::Gauge | NodeKind::Sparkline | NodeKind::Map => ResolvedNode::Section {
+            id: node.id.to_string(),
+            style_hints: node.style_hints.clone(),
+            children: Vec::new(),
+            frame,
+            role,
+            visibility,
+            style_when: Vec::new(),
+        },
     }
 }
 pub fn root_children(root: &ResolvedNode) -> Vec<ResolvedNode> {
@@ -552,13 +650,16 @@ pub fn node_id(node: &ResolvedNode) -> &str {
         | ResolvedNode::Checkbox { id, .. }
         | ResolvedNode::Barcode { id, .. }
         | ResolvedNode::Crosstab { id, .. }
-        | ResolvedNode::Chart { id, .. } => id,
+        | ResolvedNode::Chart { id, .. }
+        | ResolvedNode::Gauge { id, .. }
+        | ResolvedNode::Sparkline { id, .. }
+        | ResolvedNode::Map { id, .. } => id,
     }
 }
 
 /// The visibility guard of a node (`visibilities[]`, D014 / WP7): `None` = no
 /// guard (always visible); `Some(visibility)` — `expr: Some(script)` = the
-/// lowered hide-when script, `expr: None` = unresolved guard (hidden, honest
+/// lowered hide-when script, `expr: None` = unresolved guard (hidden; the strict
 /// ledger row).
 pub fn node_visibility(node: &ResolvedNode) -> Option<&Visibility> {
     match node {
@@ -572,7 +673,69 @@ pub fn node_visibility(node: &ResolvedNode) -> Option<&Visibility> {
         | ResolvedNode::Checkbox { visibility, .. }
         | ResolvedNode::Barcode { visibility, .. }
         | ResolvedNode::Crosstab { visibility, .. }
-        | ResolvedNode::Chart { visibility, .. } => visibility.as_ref(),
+        | ResolvedNode::Chart { visibility, .. }
+        | ResolvedNode::Gauge { visibility, .. }
+        | ResolvedNode::Sparkline { visibility, .. }
+        | ResolvedNode::Map { visibility, .. } => visibility.as_ref(),
+    }
+}
+
+/// The conditional-style rules of a node (`styleWhen[]`, PR5, docs/FORMAT.md
+/// §Conditional styles): ordered, first truthy match wins. Empty = no
+/// conditional style (the static `styleHints` is the whole style).
+pub fn node_style_when(node: &ResolvedNode) -> &[rpt_core::v2::StyleWhenRule] {
+    match node {
+        ResolvedNode::Section { style_when, .. }
+        | ResolvedNode::Text { style_when, .. }
+        | ResolvedNode::Field { style_when, .. }
+        | ResolvedNode::Repeat { style_when, .. }
+        | ResolvedNode::Conditional { style_when, .. }
+        | ResolvedNode::Image { style_when, .. }
+        | ResolvedNode::Table { style_when, .. }
+        | ResolvedNode::Checkbox { style_when, .. }
+        | ResolvedNode::Barcode { style_when, .. }
+        | ResolvedNode::Crosstab { style_when, .. }
+        | ResolvedNode::Chart { style_when, .. }
+        | ResolvedNode::Gauge { style_when, .. }
+        | ResolvedNode::Sparkline { style_when, .. }
+        | ResolvedNode::Map { style_when, .. } => style_when,
+    }
+}
+
+/// Collects every node id that carries `styleWhen` rules (document tree,
+/// table cells and group bands) — the exporters' engine-call key set.
+pub fn collect_style_when_ids(node: &ResolvedNode, out: &mut std::collections::HashSet<String>) {
+    if !node_style_when(node).is_empty() {
+        out.insert(node_id(node).to_string());
+    }
+    match node {
+        ResolvedNode::Section { children, .. }
+        | ResolvedNode::Repeat { children, .. }
+        | ResolvedNode::Conditional { children, .. } => {
+            for child in children {
+                collect_style_when_ids(child, out);
+            }
+        }
+        ResolvedNode::Table { table, .. } => {
+            for row in &table.rows {
+                for cell in &row.cells {
+                    for child in &cell.children {
+                        collect_style_when_ids(child, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let ResolvedNode::Repeat { groups, .. } = node {
+        for group in groups {
+            if let Some(band) = &group.header {
+                collect_style_when_ids(band, out);
+            }
+            if let Some(band) = &group.footer {
+                collect_style_when_ids(band, out);
+            }
+        }
     }
 }
 
@@ -588,7 +751,10 @@ pub fn node_style_hints(node: &ResolvedNode) -> Option<&rpt_core::NodeStyle> {
         | ResolvedNode::Checkbox { style_hints, .. }
         | ResolvedNode::Barcode { style_hints, .. }
         | ResolvedNode::Crosstab { style_hints, .. }
-        | ResolvedNode::Chart { style_hints, .. } => style_hints.as_ref(),
+        | ResolvedNode::Chart { style_hints, .. }
+        | ResolvedNode::Gauge { style_hints, .. }
+        | ResolvedNode::Sparkline { style_hints, .. }
+        | ResolvedNode::Map { style_hints, .. } => style_hints.as_ref(),
     }
 }
 
@@ -634,7 +800,10 @@ pub fn node_frame(node: &ResolvedNode) -> Option<&Frame> {
         | ResolvedNode::Checkbox { frame, .. }
         | ResolvedNode::Barcode { frame, .. }
         | ResolvedNode::Crosstab { frame, .. }
-        | ResolvedNode::Chart { frame, .. } => frame.as_ref(),
+        | ResolvedNode::Chart { frame, .. }
+        | ResolvedNode::Gauge { frame, .. }
+        | ResolvedNode::Sparkline { frame, .. }
+        | ResolvedNode::Map { frame, .. } => frame.as_ref(),
     }
 }
 
@@ -672,7 +841,7 @@ pub fn node_role(node: &ResolvedNode) -> Option<SectionRole> {
 }
 
 /// Condition emission pre-dispatch: `None` when unbound or carried by an unknown
-/// operator (exporters then render children once + an honest placeholder).
+/// operator (the strict pass reports `condition.operator`).
 pub fn known_condition(
     condition: Option<&Condition>,
 ) -> Option<(&str, &ConditionOperator, Option<&serde_json::Value>)> {

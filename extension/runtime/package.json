@@ -1,8 +1,8 @@
 {
   "name": "@rpt-studio/runtime",
-  "version": "0.0.1",
+  "version": "0.2.0",
   "description": "Client runtime for rpt-studio .rpts templates: template + data -> rendered HTML / byte-direct PDF entirely in the browser (WASM).",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/fatterdev/rpt-studio",
