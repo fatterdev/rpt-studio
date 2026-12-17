@@ -15,14 +15,6 @@
 
 No `PageHeader`. No `Detail` section. No `GroupFooter` mental model. You design on real page sheets; the IR keeps it neutral; the plugins take it anywhere.
 
-<p align="center">
-  <img src="assets/screenshots/designer.png" alt="rpt-studio designer: paginated WYSIWYG canvas with rulers, grid and the selected block" width="82%">
-</p>
-
-<p align="center">
-  <img src="assets/screenshots/preview.png" alt="rpt-studio print preview with page navigation, Print and Save PDF" width="82%">
-</p>
-
 ## Install
 
 - **VS Code Marketplace**: `code --install-extension fatterdev.rpt-studio` ([listing](https://marketplace.visualstudio.com/items?itemName=fatterdev.rpt-studio))

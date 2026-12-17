@@ -2,7 +2,6 @@
 import { Image } from "astro:assets";
 import StarlightPage from "@astrojs/starlight/components/StarlightPage.astro";
 import mark from "../assets/mark.svg";
-import designer from "../assets/screenshots/designer.png";
 import { readExamplesStatus } from "../data/examples.mjs";
 import { ogUrlFor } from "../data/og.mjs";
 import { site, siteUrl, withBase } from "../data/site.mjs";
@@ -112,19 +111,6 @@ const samples = [
           are pure WASM.
         </p>
       </div>
-      <figure class="rs-hero-figure">
-        <Image
-          src={designer}
-          alt="The rpt-studio designer: a paginated WYSIWYG canvas with rulers, grid and a selected text block."
-          widths={[640, 960, 1280]}
-          sizes="(max-width: 60rem) 100vw, 42rem"
-          loading="eager"
-        />
-        <figcaption>
-          The paginated canvas: real page sheets, direct manipulation, print
-          preview.
-        </figcaption>
-      </figure>
     </section>
 
     <section class="rs-section" aria-labelledby="rs-how-title">
@@ -227,9 +213,6 @@ const samples = [
 
   .rs-hero {
     display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-    gap: 2.5rem;
-    align-items: center;
   }
 
   .rs-eyebrow {
@@ -307,25 +290,6 @@ const samples = [
 
   .rs-note {
     margin: 1rem 0 0;
-    color: var(--sl-color-text);
-    font-size: var(--sl-text-sm);
-  }
-
-  .rs-hero-figure {
-    margin: 0;
-  }
-
-  .rs-hero-figure img {
-    display: block;
-    width: 100%;
-    height: auto;
-    border: 1px solid var(--rs-border);
-    border-radius: 0.75rem;
-    box-shadow: 0 1.5rem 3rem rgb(0 0 0 / 0.18);
-  }
-
-  .rs-hero-figure figcaption {
-    margin-top: 0.6rem;
     color: var(--sl-color-text);
     font-size: var(--sl-text-sm);
   }
@@ -486,10 +450,6 @@ const samples = [
   }
 
   @media (max-width: 60rem) {
-    .rs-hero {
-      grid-template-columns: 1fr;
-    }
-
     .rs-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
