@@ -122,16 +122,26 @@ for (const fixture of [
 }
 
 // ── README links the docs set ──────────────────────────────────────────────
+// The extension README is also the Marketplace listing, where relative paths to
+// ../docs do not resolve; it may link the public site route instead.
 const readme = read("extension/README.md");
-for (const target of [
-  "../docs/user/README.md",
-  "../docs/user/samples.md",
-  "../docs/KNOWN-LIMITATIONS.md",
-  "../docs/MIGRATION.md",
-  "../docs/contributor/README.md",
-  "../docs/user/logs.md",
-]) {
-  check(`README links ${target}`, readme.includes(target));
+const README_PUBLIC_URLS = new Map([
+  ["../docs/user/README.md", "https://fatterdev.github.io/rpt-studio/guide/"],
+  ["../docs/user/samples.md", "https://fatterdev.github.io/rpt-studio/guide/samples/"],
+  [
+    "../docs/KNOWN-LIMITATIONS.md",
+    "https://fatterdev.github.io/rpt-studio/reference/known-limitations/",
+  ],
+  ["../docs/MIGRATION.md", "https://fatterdev.github.io/rpt-studio/reference/migration/"],
+  ["../docs/contributor/README.md", "https://fatterdev.github.io/rpt-studio/contributor/"],
+  ["../docs/user/logs.md", "https://fatterdev.github.io/rpt-studio/guide/logs/"],
+]);
+for (const target of README_PUBLIC_URLS.keys()) {
+  const publicUrl = README_PUBLIC_URLS.get(target);
+  check(
+    `README links ${target}`,
+    readme.includes(`](${target})`) || readme.includes(`](${publicUrl})`)
+  );
 }
 check(
   "README documents the diagnostics command",

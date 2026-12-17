@@ -509,7 +509,7 @@ checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rpt-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "miniz_oxide 0.8.9",
  "serde",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-export-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rpt-core",
  "serde",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-export-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rpt-core",
  "rpt-export-core",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-expr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "rhai",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-import-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "roxmltree",
  "rpt-core",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-import-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.3.4",
  "rpt-core",
@@ -586,7 +586,7 @@ source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25
 
 [[package]]
 name = "rpt-model-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "roxmltree",
  "rpt-core",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-runtime-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "miniz_oxide 0.8.9",
  "qrcode",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-runtime-wasm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.3.4",
  "rpt-core",

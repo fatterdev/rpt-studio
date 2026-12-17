@@ -4,6 +4,12 @@ All notable changes to the rpt-studio VS Code extension are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-17
+
+Marketplace-ready packaging release: the extension README documents the VS Code
+Marketplace and Open VSX install paths, uses absolute documentation links and
+refreshed product screenshots. No runtime or format changes.
+
 ## [0.2.0] - 2026-12-16
 
 D020 — authoring & delivery parity (WP32–WP49): the authoring and delivery host
