@@ -282,15 +282,18 @@ The public repository settings enforce the policy that the workflows declare:
   `pages: write`/`id-token: write` for Pages).
 - **Fork pull requests.** Workflows from outside contributors require
   maintainer approval before they run.
-- **CodeQL.** CodeQL default setup scans `rust`, `javascript-typescript` and
-  the GitHub Actions workflows on every push and pull request to `main`, plus
-  a weekly scheduled scan. The query suite is `extended` (the default suite
-  plus lower-severity and lower-precision security queries). Default setup is
-  used deliberately: the public tree contains no generated or vendored
-  directories, so no path exclusions are needed, and GitHub keeps the CodeQL
-  engine and query packs current without a workflow to maintain. If the tree
-  ever gains generated code, switch to advanced setup with a
-  `.github/codeql/codeql-config.yml` `paths-ignore` entry.
+- **CodeQL.** `.github/workflows/codeql.yml` runs advanced setup for `rust`
+  (buildless), `javascript-typescript` and the GitHub Actions workflows on
+  every push and pull request to `main`, plus a weekly scheduled scan. The
+  query suite is `extended` (the default suite plus lower-severity and
+  lower-precision security queries), declared in
+  `.github/codeql/codeql-config.yml`. The Rust extractor requires `rustup` and
+  `cargo`, so the job installs the stable toolchain before `init`. The config
+  excludes the build outputs (`target`, `extension/vendor`, `site/dist`,
+  `node_modules`) so a local build cannot pollute a scan. Advanced setup is
+  used instead of default setup because the default-setup REST API does not
+  accept `rust` as a language value; the workflow keeps all three languages
+  explicit.
 
 The settings are part of the repository configuration, not the workflow files.
 A change to the allowlist or the SHA policy is a reviewed settings change, not
