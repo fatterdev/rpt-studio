@@ -148,6 +148,25 @@ authority; the local chain is the pre-flight.
    manifest/license/SBOM artifacts. Publish manually when satisfied.
    The workflow never flips a draft to published.
 
+### Marketplace publish (manual)
+
+The release workflow creates a draft GitHub release; it never publishes to a
+marketplace. Publishing is a separate, manual **Publish** workflow
+(`.github/workflows/publish.yml`), gated by the repository variable
+`PUBLISH_ENABLED=true`:
+
+1. GitHub → Actions → **Publish** → **Run workflow**.
+2. Enter the release tag (`vX.Y.Z`) and the target (`both`, `vscode` or
+   `openvsx`).
+3. The workflow checks that the tag, the extension version, the runtime version
+   and the Rust workspace version agree, builds the VSIX from the tag and
+   publishes it with the `VSCE_PAT` and `OVSX_PAT` secrets.
+
+The same VSIX goes to both registries; there is no marketplace-specific build.
+The publisher/namespace is `fatterdev`; the extension id is
+`fatterdev.rpt-studio`. A published version cannot be replaced: any fix is a new
+version.
+
 ## 6. Artifacts
 
 | Artifact | Path | Consumer |
@@ -241,7 +260,9 @@ VSIX. The full method and the event/bundle policy are in
 ## 9. Security and support
 
 - The release job runs on a tag, with `contents: write` only to create/update
-  the draft; no marketplace token is present.
+  the draft. The separate manual `Publish` workflow holds `VSCE_PAT` and
+  `OVSX_PAT`, is gated by `PUBLISH_ENABLED=true`, and is never triggered by a
+  push or a tag.
 - Secret scanning and the dependency gates are part of CI (see [CI.md](CI.md)).
 - Report a security issue privately through the repository's security policy;
   do not open a public issue with exploit details.

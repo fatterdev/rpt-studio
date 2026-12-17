@@ -72,6 +72,14 @@ rules. It drives `crates/rpt-runtime-core/tests/periods_styles.rs` (HTML and PDF
 parity) and the designer mirror `extension/scripts/test-periodsStyles.cjs`. No
 customer data, no vendor-internal names.
 
+## demo/
+
+Committed neutral fixture for the product screenshots and the site example
+(`invoice.rpts` + `sample-data.json`, hand-written, generic names): a flow v2
+invoice with a header table, line items, totals, notes and a running footer.
+The line items are static text; the header, customer and totals use the sample
+data. No customer data, no vendor-internal names.
+
 ## models/
 
 Committed neutral fixtures for the neutral data model (D019,

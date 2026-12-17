@@ -49,20 +49,13 @@ if (process.argv.includes("--screenshots")) {
   const distDir = path.join(extRoot, "webview", "dist");
   const shotsDir = path.join(assetsDir, "screenshots");
   fs.mkdirSync(shotsDir, { recursive: true });
-  // The neutral blank fixture is the product shot: clean page, real
-  // page sheets, sample data in the fields.
+  // The invoice demo is the product shot: a real positioned report with a
+  // line-item table, totals, notes and a running footer.
+  const demoDir = path.join(repoRoot, "samples", "demo");
   const sampleIr = JSON.parse(
-    runtimeWasm.migrate_report(
-      fs.readFileSync(path.join(repoRoot, "samples", "blank", "report.rpts"), "utf8")
-    )
+    runtimeWasm.migrate_report(fs.readFileSync(path.join(demoDir, "invoice.rpts"), "utf8"))
   ).ir;
-  const sample = JSON.parse(runtimeWasm.sample_data(JSON.stringify(sampleIr)));
-  sample.customer = { name: "Ada Lovelace", country: "Italy" };
-  sample.items = [
-    { sku: "SKU-100", qty: 2 },
-    { sku: "SKU-200", qty: 1 },
-    { sku: "SKU-300", qty: 4 },
-  ];
+  const sample = JSON.parse(fs.readFileSync(path.join(demoDir, "sample-data.json"), "utf8"));
 
   const apps = {
     designer: { js: "designer.js", css: "designer.css" },
@@ -141,7 +134,7 @@ if (process.argv.includes("--screenshots")) {
     });
     await waitSheets(p);
     await p.evaluate(() => {
-      document.querySelector('.rs-sheets [data-rs-id="docTitle"]')?.dispatchEvent(
+      document.querySelector('.rs-sheets [data-rs-id="invoice-title"]')?.dispatchEvent(
         new MouseEvent("click", { bubbles: true })
       );
     });
@@ -161,7 +154,7 @@ if (process.argv.includes("--screenshots")) {
   await shoot("props", 380, 800, async (p) => {
     await load(p, {
       type: "selection",
-      id: "docTitle",
+      id: "invoice-title",
       componentType: "Text",
       fields: {
         label: { type: "text", label: "Name in outline", section: "content", help: "A short name for the outline." },
@@ -177,8 +170,8 @@ if (process.argv.includes("--screenshots")) {
           ],
         },
       },
-      values: { label: "Invoice title", text: "Invoice", breakBefore: "auto" },
-      fieldPaths: ["customer.name", "customer.country", "item.sku"],
+      values: { label: "Invoice title", text: "INVOICE", breakBefore: "auto" },
+      fieldPaths: ["customer.name", "customer.city", "item.sku"],
       collectionPaths: ["items"],
       editorUnit: "mm",
       locale: "en",

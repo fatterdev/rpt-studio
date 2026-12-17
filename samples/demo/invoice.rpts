@@ -1,0 +1,348 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fatterdev/rpt-studio/main/docs/formats/ir-schema-v2.json",
+  "schemaVersion": "2",
+  "layout": "flow",
+  "meta": {
+    "name": "Invoice demo",
+    "description": "Neutral product demo: a flow invoice with a line-item table, totals, notes and a running footer."
+  },
+  "pageSetup": {
+    "size": "A4",
+    "margins": { "top": 14, "right": 14, "bottom": 14, "left": 14 },
+    "runningHeader": "rpt-studio · Invoice",
+    "runningFooter": "Thank you for your business.",
+    "showPageNumbers": true
+  },
+  "dataSources": [],
+  "fields": [
+    { "path": "invoice.number", "type": "string", "label": "Invoice number" },
+    { "path": "invoice.date", "type": "string", "label": "Invoice date" },
+    { "path": "customer.name", "type": "string", "label": "Customer name" },
+    { "path": "customer.address", "type": "string", "label": "Address" },
+    { "path": "customer.city", "type": "string", "label": "City" },
+    { "path": "totals.subtotal", "type": "number", "label": "Subtotal" },
+    { "path": "totals.tax", "type": "number", "label": "Tax" },
+    { "path": "totals.total", "type": "number", "label": "Total" }
+  ],
+  "document": {
+    "id": "root",
+    "kind": "section",
+    "children": [
+      {
+        "id": "header-table",
+        "kind": "table",
+        "table": {
+          "columns": [116, 66],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "id": "cell-title",
+                  "children": [
+                    {
+                      "id": "invoice-title",
+                      "kind": "text",
+                      "text": "INVOICE",
+                      "styleHints": { "fontSize": 28, "bold": true, "color": "#0f172a" }
+                    },
+                    {
+                      "id": "brand",
+                      "kind": "text",
+                      "text": "rpt-studio",
+                      "styleHints": { "fontSize": 9, "color": "#64748b" }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-invoice-meta",
+                  "children": [
+                    {
+                      "id": "invoice-number",
+                      "kind": "field",
+                      "data": { "fieldPath": "invoice.number" },
+                      "styleHints": { "fontSize": 10, "bold": true, "hAlign": "right" }
+                    },
+                    {
+                      "id": "invoice-date",
+                      "kind": "field",
+                      "data": { "fieldPath": "invoice.date" },
+                      "styleHints": { "fontSize": 9, "color": "#64748b", "hAlign": "right" }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "id": "bill-to-label",
+        "kind": "text",
+        "text": "BILL TO",
+        "styleHints": {
+          "fontSize": 7,
+          "bold": true,
+          "color": "#94a3b8",
+          "letterSpacing": 0.5
+        }
+      },
+      {
+        "id": "customer-name",
+        "kind": "field",
+        "data": { "fieldPath": "customer.name" },
+        "styleHints": { "fontSize": 12, "bold": true }
+      },
+      {
+        "id": "customer-address",
+        "kind": "field",
+        "data": { "fieldPath": "customer.address" },
+        "styleHints": { "fontSize": 9, "color": "#475569" }
+      },
+      {
+        "id": "customer-city",
+        "kind": "field",
+        "data": { "fieldPath": "customer.city" },
+        "styleHints": { "fontSize": 9, "color": "#475569" }
+      },
+      {
+        "id": "items-table",
+        "kind": "table",
+        "table": {
+          "columns": [22, 72, 16, 30, 46],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "id": "cell-h-sku",
+                  "styleHints": { "background": "#f1f5f9" },
+                  "children": [
+                    {
+                      "id": "h-sku",
+                      "kind": "text",
+                      "text": "SKU",
+                      "styleHints": { "fontSize": 7, "bold": true, "color": "#475569" }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-h-description",
+                  "styleHints": { "background": "#f1f5f9" },
+                  "children": [
+                    {
+                      "id": "h-description",
+                      "kind": "text",
+                      "text": "DESCRIPTION",
+                      "styleHints": { "fontSize": 7, "bold": true, "color": "#475569" }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-h-qty",
+                  "styleHints": { "background": "#f1f5f9" },
+                  "children": [
+                    {
+                      "id": "h-qty",
+                      "kind": "text",
+                      "text": "QTY",
+                      "styleHints": {
+                        "fontSize": 7,
+                        "bold": true,
+                        "color": "#475569",
+                        "hAlign": "right"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-h-price",
+                  "styleHints": { "background": "#f1f5f9" },
+                  "children": [
+                    {
+                      "id": "h-price",
+                      "kind": "text",
+                      "text": "UNIT PRICE",
+                      "styleHints": {
+                        "fontSize": 7,
+                        "bold": true,
+                        "color": "#475569",
+                        "hAlign": "right"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-h-amount",
+                  "styleHints": { "background": "#f1f5f9" },
+                  "children": [
+                    {
+                      "id": "h-amount",
+                      "kind": "text",
+                      "text": "AMOUNT",
+                      "styleHints": {
+                        "fontSize": 7,
+                        "bold": true,
+                        "color": "#475569",
+                        "hAlign": "right"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "cells": [
+                { "id": "cell-1-sku", "children": [{ "id": "r1-sku", "kind": "text", "text": "RPT-100", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-1-description", "children": [{ "id": "r1-description", "kind": "text", "text": "Designer seat", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-1-qty", "children": [{ "id": "r1-qty", "kind": "text", "text": "2", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-1-price", "children": [{ "id": "r1-price", "kind": "text", "text": "149.00", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-1-amount", "children": [{ "id": "r1-amount", "kind": "text", "text": "298.00", "styleHints": { "fontSize": 9, "bold": true, "hAlign": "right" } }] }
+              ]
+            },
+            {
+              "cells": [
+                { "id": "cell-2-sku", "children": [{ "id": "r2-sku", "kind": "text", "text": "RPT-220", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-2-description", "children": [{ "id": "r2-description", "kind": "text", "text": "Runtime bundle", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-2-qty", "children": [{ "id": "r2-qty", "kind": "text", "text": "1", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-2-price", "children": [{ "id": "r2-price", "kind": "text", "text": "99.00", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-2-amount", "children": [{ "id": "r2-amount", "kind": "text", "text": "99.00", "styleHints": { "fontSize": 9, "bold": true, "hAlign": "right" } }] }
+              ]
+            },
+            {
+              "cells": [
+                { "id": "cell-3-sku", "children": [{ "id": "r3-sku", "kind": "text", "text": "SRV-010", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-3-description", "children": [{ "id": "r3-description", "kind": "text", "text": "Onboarding workshop", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-3-qty", "children": [{ "id": "r3-qty", "kind": "text", "text": "1", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-3-price", "children": [{ "id": "r3-price", "kind": "text", "text": "450.00", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-3-amount", "children": [{ "id": "r3-amount", "kind": "text", "text": "450.00", "styleHints": { "fontSize": 9, "bold": true, "hAlign": "right" } }] }
+              ]
+            },
+            {
+              "cells": [
+                { "id": "cell-4-sku", "children": [{ "id": "r4-sku", "kind": "text", "text": "SUP-500", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-4-description", "children": [{ "id": "r4-description", "kind": "text", "text": "Priority support (12 months)", "styleHints": { "fontSize": 9 } }] },
+                { "id": "cell-4-qty", "children": [{ "id": "r4-qty", "kind": "text", "text": "1", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-4-price", "children": [{ "id": "r4-price", "kind": "text", "text": "240.00", "styleHints": { "fontSize": 9, "hAlign": "right" } }] },
+                { "id": "cell-4-amount", "children": [{ "id": "r4-amount", "kind": "text", "text": "240.00", "styleHints": { "fontSize": 9, "bold": true, "hAlign": "right" } }] }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "id": "totals-table",
+        "kind": "table",
+        "table": {
+          "columns": [140, 42],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "id": "cell-subtotal-label",
+                  "children": [
+                    {
+                      "id": "subtotal-label",
+                      "kind": "text",
+                      "text": "Subtotal",
+                      "styleHints": { "fontSize": 9, "color": "#475569", "hAlign": "right" }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-subtotal-value",
+                  "children": [
+                    {
+                      "id": "subtotal-value",
+                      "kind": "field",
+                      "data": { "fieldPath": "totals.subtotal" },
+                      "styleHints": { "fontSize": 9, "hAlign": "right" }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "cells": [
+                {
+                  "id": "cell-tax-label",
+                  "children": [
+                    {
+                      "id": "tax-label",
+                      "kind": "text",
+                      "text": "Tax",
+                      "styleHints": { "fontSize": 9, "color": "#475569", "hAlign": "right" }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-tax-value",
+                  "children": [
+                    {
+                      "id": "tax-value",
+                      "kind": "field",
+                      "data": { "fieldPath": "totals.tax" },
+                      "styleHints": { "fontSize": 9, "hAlign": "right" }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "cells": [
+                {
+                  "id": "cell-total-label",
+                  "styleHints": { "background": "#f8fafc" },
+                  "children": [
+                    {
+                      "id": "total-label",
+                      "kind": "text",
+                      "text": "Total",
+                      "styleHints": {
+                        "fontSize": 11,
+                        "bold": true,
+                        "color": "#0f172a",
+                        "hAlign": "right"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "cell-total-value",
+                  "styleHints": { "background": "#f8fafc" },
+                  "children": [
+                    {
+                      "id": "total-value",
+                      "kind": "field",
+                      "data": { "fieldPath": "totals.total" },
+                      "styleHints": { "fontSize": 11, "bold": true, "hAlign": "right" }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "id": "notes-label",
+        "kind": "text",
+        "text": "NOTES",
+        "styleHints": {
+          "fontSize": 7,
+          "bold": true,
+          "color": "#94a3b8",
+          "letterSpacing": 0.5
+        }
+      },
+      {
+        "id": "notes",
+        "kind": "text",
+        "text": "Thank you for your business. Payment by bank transfer within 30 days.",
+        "styleHints": { "fontSize": 9, "color": "#475569" }
+      }
+    ]
+  },
+  "totals": [],
+  "losses": [],
+  "decisions": [],
+  "assets": []
+}

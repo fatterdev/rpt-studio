@@ -16,19 +16,32 @@ Requires VS Code or Cursor **1.140 or newer** on a desktop (Windows, macOS,
 Linux). The designer, preview and client runtime run locally; the extension
 makes no network calls and sends no telemetry.
 
-1. Download `rpt-studio-<version>.vsix` from the release page.
-2. Install it from the command line:
+**VS Code Marketplace** — [fatterdev.rpt-studio](https://marketplace.visualstudio.com/items?itemName=fatterdev.rpt-studio):
 
-   ```sh
-   code --install-extension rpt-studio-<version>.vsix
-   ```
+```sh
+code --install-extension fatterdev.rpt-studio
+```
 
-   or use **Extensions → … → Install from VSIX…** in the workbench.
-3. Reload the window. The rpt-studio icon appears in the activity bar.
+**Open VSX** (Cursor, VSCodium) — [fatterdev.rpt-studio](https://open-vsx.org/extension/fatterdev/rpt-studio):
 
-Upgrade by installing the newer `.vsix` over the installed version; uninstall
-with `code --uninstall-extension fatterdev.rpt-studio`. A clean-profile smoke
-test (separate settings and extension directories) is documented in
+```sh
+cursor --install-extension fatterdev.rpt-studio
+```
+
+**Offline** — download `rpt-studio-<version>.vsix` from the
+[release page](https://github.com/fatterdev/rpt-studio/releases) and install it:
+
+```sh
+code --install-extension rpt-studio-<version>.vsix
+```
+
+or use **Extensions → … → Install from VSIX…** in the workbench. Both registries
+carry the same package; there is no marketplace-specific build. Reload the
+window; the rpt-studio icon appears in the activity bar.
+
+Upgrade from the same registry; uninstall with
+`code --uninstall-extension fatterdev.rpt-studio`. A clean-profile smoke test
+(separate settings and extension directories) is documented in
 [docs/PACKAGING.md](../docs/PACKAGING.md#6-release-checklist).
 
 ## Documentation

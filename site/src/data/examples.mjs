@@ -48,6 +48,14 @@ export const examplesStatusFile = path.join(siteRoot, ".cache", "examples.json")
 /** The `.rpts` samples rendered to HTML and PDF. */
 export const examples = [
   {
+    id: "demo",
+    title: "Invoice",
+    summary:
+      "A flow invoice with a header table, line items, totals, notes and a running footer.",
+    source: "samples/demo/invoice.rpts",
+    data: "samples/demo/sample-data.json",
+  },
+  {
     id: "periods",
     title: "Periods and conditional styles",
     summary:

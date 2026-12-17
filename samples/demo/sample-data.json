@@ -1,0 +1,47 @@
+{
+  "reportName": "Invoice",
+  "invoice": {
+    "number": "INV-2026-0142",
+    "date": "17 Dec 2026"
+  },
+  "customer": {
+    "name": "Northwind Traders",
+    "address": "12 Harbour Street",
+    "city": "Rotterdam, NL"
+  },
+  "items": [
+    {
+      "sku": "RPT-100",
+      "description": "Designer seat",
+      "qty": 2,
+      "price": 149,
+      "amount": 298
+    },
+    {
+      "sku": "RPT-220",
+      "description": "Runtime bundle",
+      "qty": 1,
+      "price": 99,
+      "amount": 99
+    },
+    {
+      "sku": "SRV-010",
+      "description": "Onboarding workshop",
+      "qty": 1,
+      "price": 450,
+      "amount": 450
+    },
+    {
+      "sku": "SUP-500",
+      "description": "Priority support (12 months)",
+      "qty": 1,
+      "price": 240,
+      "amount": 240
+    }
+  ],
+  "totals": {
+    "subtotal": 1087,
+    "tax": 239.14,
+    "total": 1326.14
+  }
+}

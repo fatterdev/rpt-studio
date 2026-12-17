@@ -1,0 +1,102 @@
+name: Publish
+
+# Manual marketplace publish. The Release workflow only creates a draft GitHub
+# release; this workflow is the only path to the VS Code Marketplace and Open
+# VSX. It never runs on push or tag: a maintainer dispatches it and picks the
+# release tag and the target registry.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.2.0)"
+        required: true
+        type: string
+      target:
+        description: "Registry to publish to"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - vscode
+          - openvsx
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.tag }}
+    if: vars.PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Check tag and package versions agree
+        shell: bash
+        run: |
+          tag="${{ inputs.tag }}"
+          version="${tag#v}"
+          ext=$(node -p "require('./extension/package.json').version")
+          runtime=$(node -p "require('./extension/runtime/package.json').version")
+          workspace=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version = \"([^\"]+)\"/m)[1]")
+          echo "tag=$tag extension=$ext runtime=$runtime workspace=$workspace"
+          for value in "$ext" "$runtime" "$workspace"; do
+            if [ "$value" != "$version" ]; then
+              echo "::error::version mismatch: tag $version vs package $value"
+              exit 1
+            fi
+          done
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            extension/runtime/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.0
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: publish-wasm
+
+      - name: Build the VSIX
+        working-directory: extension
+        run: |
+          npm run bootstrap
+          npm run package
+          ls -l rpt-studio-*.vsix
+
+      - name: Publish to the VS Code Marketplace
+        if: inputs.target == 'both' || inputs.target == 'vscode'
+        working-directory: extension
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --yes @vscode/vsce@latest publish --packagePath rpt-studio-*.vsix
+
+      - name: Publish to Open VSX
+        if: inputs.target == 'both' || inputs.target == 'openvsx'
+        working-directory: extension
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx --yes ovsx@latest publish --packagePath rpt-studio-*.vsix

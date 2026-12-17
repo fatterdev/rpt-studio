@@ -12,9 +12,28 @@ Linux) inside VS Code or Cursor **1.140 or newer**.
 - A folder open in the workbench (the extension writes reportsets and exports
   under the workspace root).
 
-## Install the VSIX
+## Install from the Marketplace
 
-1. Download `rpt-studio-<version>.vsix` from the release page.
+**VS Code** — [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=fatterdev.rpt-studio):
+
+```sh
+code --install-extension fatterdev.rpt-studio
+```
+
+**Cursor / VSCodium** — [Open VSX](https://open-vsx.org/extension/fatterdev/rpt-studio):
+
+```sh
+cursor --install-extension fatterdev.rpt-studio
+```
+
+Both registries carry the same package (`fatterdev.rpt-studio`); there is no
+marketplace-specific build. Reload the window after the install; the rpt-studio
+icon appears in the activity bar.
+
+## Install from the VSIX (offline)
+
+1. Download `rpt-studio-<version>.vsix` from the
+   [release page](https://github.com/fatterdev/rpt-studio/releases).
 2. Install it from a terminal:
 
    ```sh
@@ -22,14 +41,17 @@ Linux) inside VS Code or Cursor **1.140 or newer**.
    ```
 
    or use **Extensions → … → Install from VSIX…** in the workbench.
-3. Reload the window. The rpt-studio icon appears in the activity bar.
-
-Cursor uses the same command (`cursor --install-extension …`) and the same
-workbench extension view.
+3. Reload the window.
 
 ## Upgrade
 
-Install the newer `.vsix` over the installed version:
+Install the newer version from the same registry:
+
+```sh
+code --install-extension fatterdev.rpt-studio
+```
+
+For an offline VSIX, install the newer file over the installed version:
 
 ```sh
 code --install-extension rpt-studio-<newer>.vsix --force
