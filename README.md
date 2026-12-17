@@ -23,6 +23,15 @@ No `PageHeader`. No `Detail` section. No `GroupFooter` mental model. You design 
   <img src="assets/screenshots/preview.png" alt="rpt-studio print preview with page navigation, Print and Save PDF" width="82%">
 </p>
 
+## Install
+
+- **VS Code Marketplace**: `code --install-extension fatterdev.rpt-studio` ([listing](https://marketplace.visualstudio.com/items?itemName=fatterdev.rpt-studio))
+- **Open VSX** (Cursor, VSCodium): `cursor --install-extension fatterdev.rpt-studio` ([listing](https://open-vsx.org/extension/fatterdev/rpt-studio))
+- **Offline**: download the `.vsix` from [Releases](https://github.com/fatterdev/rpt-studio/releases)
+
+The same package is published to both registries; there is no
+marketplace-specific build. See the [install guide](docs/user/install.md).
+
 ## How it works
 
 ```text

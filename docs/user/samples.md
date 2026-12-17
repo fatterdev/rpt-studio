@@ -8,8 +8,9 @@ one demonstrates a documented behavior.
 
 | Fixture | What it exercises |
 |---|---|
-| [`samples/blank/report.rpts`](../../samples/blank/report.rpts) | A blank A4 reportset: page setup, one title text, the designer’s starting point |
+| [`samples/blank/report.rpts`](../../samples/blank/report.rpts) | A blank A4 reportset: page setup, one title text, the designer's starting point |
 | [`samples/periods/report.rpts`](../../samples/periods/report.rpts) + [`sample-data.json`](../../samples/periods/sample-data.json) | A positioned report with month and quarter period groups and first-match conditional styles (PR5) |
+| [`samples/demo/invoice.rpts`](../../samples/demo/invoice.rpts) + [`sample-data.json`](../../samples/demo/sample-data.json) | A flow invoice with a header table, line items, totals, notes and a running footer — the fixture behind the product screenshots |
 
 To open one, copy the folder into a workspace and open the `.rpts` file (the
 custom editor is the default), or open the folder with VS Code and click the
