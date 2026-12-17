@@ -4,6 +4,10 @@ name: Publish
 # release; this workflow is the only path to the VS Code Marketplace and Open
 # VSX. It never runs on push or tag: a maintainer dispatches it and picks the
 # release tag and the target registry.
+#
+# VS Marketplace uses OIDC trusted publishing (policy on publisher `fatterdev`:
+# repository fatterdev/rpt-studio, workflow publish.yml). Open VSX still uses
+# OVSX_PAT until its trusted publisher is registered.
 
 on:
   workflow_dispatch:
@@ -24,6 +28,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: publish-${{ inputs.tag }}
@@ -91,13 +96,11 @@ jobs:
       - name: Publish to the VS Code Marketplace
         if: inputs.target == 'both' || inputs.target == 'vscode'
         working-directory: extension
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx --yes @vscode/vsce@latest publish --packagePath rpt-studio-*.vsix
+        run: npx --yes @vscode/vsce@latest publish --oidc --packagePath rpt-studio-*.vsix --skip-duplicate
 
       - name: Publish to Open VSX
         if: inputs.target == 'both' || inputs.target == 'openvsx'
         working-directory: extension
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx --yes ovsx@latest publish --packagePath rpt-studio-*.vsix
+        run: npx --yes ovsx@latest publish --packagePath rpt-studio-*.vsix --skip-duplicate
