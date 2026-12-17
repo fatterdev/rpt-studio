@@ -58,6 +58,7 @@ const renderMod = await import(url.pathToFileURL(renderOut).href);
 const irMod = await import(url.pathToFileURL(irOut).href);
 const renderIrToHtml = renderMod.renderIrToHtml ?? renderMod.default?.renderIrToHtml;
 const renderPositionedToHtml = renderMod.renderPositionedToHtml ?? renderMod.default?.renderPositionedToHtml;
+const setExprEvaluator = renderMod.setExprEvaluator ?? renderMod.default?.setExprEvaluator;
 const pageSetupCss = irMod.pageSetupCss ?? irMod.default?.pageSetupCss;
 if (typeof renderIrToHtml !== "function" || typeof pageSetupCss !== "function" || typeof renderPositionedToHtml !== "function") {
   console.error("FAIL — bundle exports missing", { renderIrToHtml: typeof renderIrToHtml, renderPositionedToHtml: typeof renderPositionedToHtml, pageSetupCss: typeof pageSetupCss });
@@ -115,6 +116,42 @@ check("break hints become classes", /class="[^"]*rs-section[^"]*rs-break-before-
 const dataHtml = renderIrToHtml(ir, { mode: "data", sample });
 check("data: bindings evaluated", dataHtml.includes("Acme S.p.A.") && dataHtml.includes("SKU-2"));
 check("data: repeat iterates the collection", (dataHtml.match(/SKU-/g) ?? []).length === 2);
+
+// Attribute escaping: a quote-bearing node id or error title must round-trip
+// as an attribute value and must not create a new attribute or element.
+const evilId = `x" onmouseover='alert(1)' data-evil="`;
+const evilReason = `bad "value" 'here'`;
+const quotedFlow = JSON.parse(JSON.stringify(ir));
+quotedFlow.document.children[0].id = evilId;
+quotedFlow.document.children.push({
+  id: evilId,
+  kind: "field",
+  data: { expr: { lang: "rhai", source: "boom" } },
+});
+setExprEvaluator(() => {
+  throw new Error(evilReason);
+});
+const quotedFlowHtml = renderIrToHtml(quotedFlow, { mode: "data", sample: {} });
+setExprEvaluator(undefined);
+{
+  const qDoc = win.document;
+  qDoc.body.innerHTML = `<div id="q-flow">${quotedFlowHtml}</div>`;
+  const host = qDoc.getElementById("q-flow");
+  const ids = [...host.querySelectorAll("[data-rs-id]")].map((el) => el.getAttribute("data-rs-id"));
+  check(
+    "flow: quote-bearing ids round-trip as attribute values",
+    ids.filter((id) => id === evilId).length >= 2
+  );
+  check(
+    "flow: quote-bearing ids create no injected attributes",
+    !host.querySelector("[onmouseover], [data-evil]")
+  );
+  check(
+    "flow: quote-bearing error titles round-trip",
+    [...host.querySelectorAll("[title]")].some((el) => el.getAttribute("title") === evilReason)
+  );
+  qDoc.getElementById("q-flow")?.remove();
+}
 
 const missingDiagnostics = [];
 const missingHtml = renderIrToHtml(ir, {
@@ -183,6 +220,26 @@ check(
     posBodyEl?.parentElement?.classList.contains("rs-page") === true
   );
   posDoc.getElementById("pos-parse")?.remove();
+}
+
+// The positioned layout uses the same escapeHtml for data-rs-* and style
+// attributes; a quote-bearing id must round-trip, not create an attribute.
+const quotedPositioned = JSON.parse(JSON.stringify(positioned));
+quotedPositioned.document.children[1].children[0].id = evilId;
+const quotedPositionedHtml = renderPositionedToHtml(quotedPositioned, { mode: "design" });
+{
+  const qDoc = win.document;
+  qDoc.body.innerHTML = `<div id="q-pos">${quotedPositionedHtml}</div>`;
+  const host = qDoc.getElementById("q-pos");
+  const hit = [...host.querySelectorAll("[data-rs-id]")].some(
+    (el) => el.getAttribute("data-rs-id") === evilId
+  );
+  check("positioned: quote-bearing ids round-trip as attribute values", hit);
+  check(
+    "positioned: quote-bearing ids create no injected attributes",
+    !host.querySelector("[onmouseover], [data-evil]")
+  );
+  qDoc.getElementById("q-pos")?.remove();
 }
 
 // ── chunker assertions (both modes chunk into sheets) ───────────────────────

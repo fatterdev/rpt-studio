@@ -290,10 +290,11 @@ The public repository settings enforce the policy that the workflows declare:
   `.github/codeql/codeql-config.yml`. The Rust extractor requires `rustup` and
   `cargo`, so the job installs the stable toolchain before `init`. The config
   excludes the build outputs (`target`, `extension/vendor`, `site/dist`,
-  `node_modules`) so a local build cannot pollute a scan. Advanced setup is
-  used instead of default setup because the default-setup REST API does not
-  accept `rust` as a language value; the workflow keeps all three languages
-  explicit.
+  `node_modules`) and the test/build scripts (`extension/scripts`,
+  `site/scripts`) so a local build or a test fixture cannot pollute a scan.
+  Advanced setup is used instead of default setup because the default-setup
+  REST API does not accept `rust` as a language value; the workflow keeps all
+  three languages explicit.
 
 The settings are part of the repository configuration, not the workflow files.
 A change to the allowlist or the SHA policy is a reviewed settings change, not

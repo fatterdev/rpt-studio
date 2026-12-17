@@ -115,14 +115,21 @@ export class ProjectConfigService implements vscode.Disposable {
 
   private read(file: string): string | undefined {
     try {
-      const stat = fs.statSync(file);
-      const cached = this.textCache.get(file);
-      if (cached && cached.mtimeMs === stat.mtimeMs) {
-        return cached.text;
+      // Stat and read the same descriptor so the cached mtime and the text
+      // describe the same open file (no check-then-read race).
+      const fd = fs.openSync(file, "r");
+      try {
+        const stat = fs.fstatSync(fd);
+        const cached = this.textCache.get(file);
+        if (cached && cached.mtimeMs === stat.mtimeMs) {
+          return cached.text;
+        }
+        const text = fs.readFileSync(fd, "utf8");
+        this.textCache.set(file, { mtimeMs: stat.mtimeMs, text });
+        return text;
+      } finally {
+        fs.closeSync(fd);
       }
-      const text = fs.readFileSync(file, "utf8");
-      this.textCache.set(file, { mtimeMs: stat.mtimeMs, text });
-      return text;
     } catch {
       return undefined;
     }

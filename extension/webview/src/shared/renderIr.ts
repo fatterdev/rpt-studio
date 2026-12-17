@@ -286,8 +286,17 @@ export interface WrapperAttrs {
   index: number;
 }
 
+// Escapes text and attribute values. Attribute contexts need the quote
+// escapes: a value that reaches `title="..."` or `src="..."` must not be able
+// to close the attribute. Escaping quotes in text content is harmless because
+// the entities render as the same characters.
 function escapeHtml(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function attrs(a: WrapperAttrs, kind: string, extraClass: string): string {

@@ -7,15 +7,18 @@ queries:
   - uses: security-extended
 
 # Build outputs and downloaded dependencies are never committed to the public
-# repository, but a local build can leave them in the checkout. Excluding them
-# keeps a scan deterministic.
+# repository, but a local build can leave them in the checkout. Test and build
+# scripts are excluded too: they run only on trusted CI inputs and are not
+# shipped. Excluding both keeps the scan focused on product code.
 paths-ignore:
   - "target"
   - "extension/vendor"
   - "extension/runtime/dist"
   - "extension/out"
   - "extension/.vscode-test"
+  - "extension/scripts"
   - "site/dist"
   - "site/public/api"
+  - "site/scripts"
   - "**/node_modules"
   - "release"
