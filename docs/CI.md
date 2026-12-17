@@ -180,7 +180,8 @@ Re-check this list at every release; the production gate stays clean.
 re-run. Security advisories are triaged within 7 days. The Rust toolchain and
 wasm-pack are reviewed monthly; wasm-pack stays on the 0.15.x line until the
 release workflow and byte budgets are re-baselined. GitHub Actions are pinned
-to a major tag (`@v4`, `@v2`) and reviewed when a major changes.
+to full-length commit SHAs (with the release tag in a trailing comment) and
+updated weekly by Dependabot; see §9.
 
 **Exception process.** Rust: add an `ignore` entry to `deny.toml` with
 `id`, `reason` and a tracking reference, and add it to the table above. npm:
@@ -255,3 +256,45 @@ the observability/reproducibility policy is
   `--locked`-style reproducibility checks remain the source of truth.
 - The advisory database is fetched at policy-job time; a new advisory can turn
   the job red without a code change, which is the intended behavior.
+
+## 9. GitHub Actions supply chain and CodeQL
+
+The public repository settings enforce the policy that the workflows declare:
+
+- **Actions allowlist.** Only actions owned by GitHub (`actions/*`,
+  `github/*`) and the three reviewed third-party actions are allowed:
+  `dtolnay/rust-toolchain`, `Swatinem/rust-cache` and
+  `taiki-e/install-action`. All other actions are blocked at the repository
+  level, including actions added later by a fork or a pull request.
+- **Full-SHA pins.** Every `uses:` in `.github/workflows` is pinned to a
+  full-length commit SHA; the release tag is kept in a trailing comment for
+  readability. The repository setting "Require actions to be pinned to a
+  full-length commit SHA" rejects any workflow that uses a tag or a branch.
+  `dtolnay/rust-toolchain` is pinned to a commit on its `master` history and
+  selects the toolchain explicitly with `with: toolchain: stable`, because the
+  action otherwise derives the toolchain from the ref name.
+- **Dependabot.** `.github/dependabot.yml` updates the `github-actions`
+  ecosystem weekly and groups the updates into one PR. It rewrites both the
+  SHA and the trailing version comment; the full CI matrix is the gate.
+- **Default workflow permissions.** `GITHUB_TOKEN` is read-only by default,
+  and Actions cannot create or approve pull requests. A job opts in to the
+  minimum additional scope it needs (`contents: write` for the draft release,
+  `pages: write`/`id-token: write` for Pages).
+- **Fork pull requests.** Workflows from outside contributors require
+  maintainer approval before they run.
+- **CodeQL.** `.github/workflows/codeql.yml` runs advanced setup for `rust`
+  (buildless), `javascript-typescript` and the GitHub Actions workflows on
+  every push and pull request to `main`, plus a weekly scheduled scan. The
+  query suite is `extended` (the default suite plus lower-severity and
+  lower-precision security queries), declared in
+  `.github/codeql/codeql-config.yml`. The Rust extractor requires `rustup` and
+  `cargo`, so the job installs the stable toolchain before `init`. The config
+  excludes the build outputs (`target`, `extension/vendor`, `site/dist`,
+  `node_modules`) so a local build cannot pollute a scan. Advanced setup is
+  used instead of default setup because the default-setup REST API does not
+  accept `rust` as a language value; the workflow keeps all three languages
+  explicit.
+
+The settings are part of the repository configuration, not the workflow files.
+A change to the allowlist or the SHA policy is a reviewed settings change, not
+a code change.

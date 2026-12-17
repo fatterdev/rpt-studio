@@ -1,0 +1,21 @@
+name: "rpt-studio CodeQL configuration"
+
+# The default suite plus lower-severity and lower-precision security queries.
+# security-and-quality is deliberately not used: its maintainability queries
+# duplicate clippy and the extension test suite.
+queries:
+  - uses: security-extended
+
+# Build outputs and downloaded dependencies are never committed to the public
+# repository, but a local build can leave them in the checkout. Excluding them
+# keeps a scan deterministic.
+paths-ignore:
+  - "target"
+  - "extension/vendor"
+  - "extension/runtime/dist"
+  - "extension/out"
+  - "extension/.vscode-test"
+  - "site/dist"
+  - "site/public/api"
+  - "**/node_modules"
+  - "release"
