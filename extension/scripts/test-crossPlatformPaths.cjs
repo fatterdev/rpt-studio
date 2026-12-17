@@ -271,17 +271,20 @@ async function realFilesystem() {
       fs.existsSync(`${ws}/Orders.rpts`) &&
         fs.readdirSync(ws).some((name) => name === "Orders.rpts")
     );
-    if (isWindows) {
-      check(
-        "case-insensitive runner: the guard sees the other-case file",
-        fs.existsSync(`${ws}/orders.rpts`)
-      );
-    } else {
-      check(
-        "case-sensitive runner: the other-case name is a distinct file",
-        !fs.existsSync(`${ws}/orders.rpts`)
-      );
-    }
+    // The runner is not necessarily case-sensitive off Windows: macOS APFS is
+    // case-insensitive by default, Linux ext4 is case-sensitive. Probe the
+    // actual filesystem and assert that the saved file follows it; the product
+    // guard itself is covered by the case-sensitivity checks below.
+    const probe = path.join(ws, "case-probe");
+    fs.writeFileSync(probe, "x");
+    const caseInsensitive = fs.existsSync(path.join(ws, "CASE-PROBE"));
+    fs.rmSync(probe, { force: true });
+    check(
+      caseInsensitive
+        ? "case-insensitive runner: the other-case name resolves to the same file"
+        : "case-sensitive runner: the other-case name is a distinct file",
+      fs.existsSync(`${ws}/orders.rpts`) === caseInsensitive
+    );
 
     // Long path (> 260 chars). The runner may lack the Windows long-path
     // policy; then the write must fail loudly and leave nothing behind.
