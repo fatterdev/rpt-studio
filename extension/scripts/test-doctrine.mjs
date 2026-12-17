@@ -11,10 +11,9 @@ const repoRoot = path.resolve(here, "..", "..");
 const PATTERN = `${["hon", "est"].join("")}|${["on", "est"].join("")}`;
 const MATCH = new RegExp(PATTERN, "gi");
 
-// Scan roots (D018 / CE1, tightened in CE6). `extension/README.md` is included
-// alongside the directories the work package names: it is public documentation.
+// Scan roots (D018 / CE1, tightened in CE6). Only public documentation is
+// scanned: AGENTS.md is private-only and is not part of the public export.
 const ROOTS = [
-  "AGENTS.md",
   "README.md",
   "docs",
   "crates",

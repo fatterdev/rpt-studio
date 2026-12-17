@@ -97,11 +97,11 @@ check("losses: Italian status filter", losses.t("statusOpen") === "Da controllar
 
 const copy = await load("src/userCopy.ts", "userCopy");
 copy.setUserCopyLocale("it-IT");check("user copy: Italian form name", copy.formName("container").includes("cartella"));
+const copyRoot = path.join(process.cwd(), "workspace");
+const copyFile = path.join(copyRoot, "orders", "orders.rptz");
 check(
   "user copy: Italian package copy uses the relative path",
-  copy.packageDoneText("C:\\workspace\\orders\\orders.rptz", 12, "C:\\workspace").includes(
-    "orders/orders.rptz"
-  )
+  copy.packageDoneText(copyFile, 12, copyRoot).includes("orders/orders.rptz")
 );
 check(
   "user copy: Italian export actions",
