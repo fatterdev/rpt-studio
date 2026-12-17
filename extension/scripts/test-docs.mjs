@@ -140,7 +140,7 @@ for (const target of README_PUBLIC_URLS.keys()) {
   const publicUrl = README_PUBLIC_URLS.get(target);
   check(
     `README links ${target}`,
-    readme.includes(target) || readme.includes(publicUrl)
+    readme.includes(`](${target})`) || readme.includes(`](${publicUrl})`)
   );
 }
 check(

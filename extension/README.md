@@ -120,8 +120,9 @@ The full page is [docs/KNOWN-LIMITATIONS.md](https://fatterdev.github.io/rpt-stu
   Crystal inlined subreports become real nodes.
 - **Paged.js preview** needs a Chromium-class print engine; other Electron
   forks may paginate differently.
-- **Marketplace**: the extension currently ships as a VSIX only; no marketplace
-  publish, no auto-update channel.
+- **Marketplace**: the extension is published to the VS Code Marketplace and
+  Open VSX; updates arrive through the registry or by installing a newer VSIX
+  over the current version.
 - **Browser/Node web clients**: use `@rpt-studio/runtime`; the VSIX contains the
   same web runtime under `runtime/dist`. The generated
   `export/runtime/index.html` sample loads Paged.js from a CDN for its optional
@@ -230,4 +231,4 @@ the semantic view and the hard boundaries.
 - `npm run test:ui` — real VS Code UI smoke (Playwright-core + `@vscode/test-electron`): Build All, Bundle/Verify, dirty text and custom-editor saves, Logs → Go to block, cancel/progress. Linux needs `xvfb-run -a npm run test:ui`; see [`scripts/ui-smoke/README.md`](scripts/ui-smoke/README.md).
 - F5 (`.vscode/launch.json` at repo root, "Run rpt-studio extension") — extension development host. On Windows, F5 can abort the dev host's extension host right after launch (exit code 134, before any extension code runs — upstream js-debug attach bug, [microsoft/vscode#336233](https://github.com/microsoft/vscode/issues/336233), intermittent on 1.145). When it does: retry, use **Ctrl+F5** (Run Without Debugging), or launch from the CLI with `--inspect-extensions=9333` and the attach configuration in `launch.json`.
 
-The IR mapping (project IR ⇄ canvas ops, `pageSetup` → `@page` CSS) lives in `src/ir.ts` — pure, shared with the webview bundle. The block catalog shared by designer config, Toolbox, and Props lives in `src/blocks.ts`; the English/Italian content layer lives in `src/blockCopy.ts`. Sidebar providers live in `src/sidebar/`, the Props webviewView in `src/propsPanel.ts` (+ `webview/src/props/`). See [docs/IMPLEMENTATION.md](https://fatterdev.github.io/rpt-studio/contributor/implementation/), [docs/ARCHITECTURE.md](https://fatterdev.github.io/rpt-studio/reference/architecture/), [docs/DECISIONS.md](https://fatterdev.github.io/rpt-studio/reference/decisions/) (D012) and [docs/ir-schema.json](https://fatterdev.github.io/rpt-studio/api/schema/ir/).
+The IR mapping (project IR ⇄ canvas ops, `pageSetup` → `@page` CSS) lives in `src/ir.ts` — pure, shared with the webview bundle. The block catalog shared by designer config, Toolbox, and Props lives in `src/blocks.ts`; the English/Italian content layer lives in `src/blockCopy.ts`. Sidebar providers live in `src/sidebar/`, the Props webviewView in `src/propsPanel.ts` (+ `webview/src/props/`). See [docs/IMPLEMENTATION.md](https://fatterdev.github.io/rpt-studio/contributor/implementation/), [docs/ARCHITECTURE.md](https://fatterdev.github.io/rpt-studio/reference/architecture/), [docs/DECISIONS.md](https://fatterdev.github.io/rpt-studio/reference/decisions/) (D012) and [IR schema v2](https://fatterdev.github.io/rpt-studio/api/schema/ir/).
