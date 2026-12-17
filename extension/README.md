@@ -2,13 +2,13 @@
 
 Extension host + shell-native editing surfaces (D012) + custom paginated WYSIWYG designer (D013) + Paged.js print preview with PDF export.
 
-![rpt-studio designer](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/designer.png)
+![rpt-studio designer](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/designer.png?v=0.2.1)
 
-![rpt-studio print preview](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/preview.png)
+![rpt-studio print preview](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/preview.png?v=0.2.1)
 
 | Props | Losses |
 |---|---|
-| ![rpt-studio Props](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/props.png) | ![rpt-studio Losses](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/losses.png) |
+| ![rpt-studio Props](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/props.png?v=0.2.1) | ![rpt-studio Losses](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/losses.png?v=0.2.1) |
 
 ## Install
 
@@ -42,18 +42,18 @@ window; the rpt-studio icon appears in the activity bar.
 Upgrade from the same registry; uninstall with
 `code --uninstall-extension fatterdev.rpt-studio`. A clean-profile smoke test
 (separate settings and extension directories) is documented in
-[docs/PACKAGING.md](../docs/PACKAGING.md#6-release-checklist).
+[docs/PACKAGING.md](https://fatterdev.github.io/rpt-studio/reference/packaging/#6-release-checklist).
 
 ## Documentation
 
-- [User guide](../docs/user/README.md) — install, first report, import, data model, export, print/PDF, troubleshooting, FAQ.
-- [Sample gallery](../docs/user/samples.md) — the neutral fixtures in `samples/`.
-- [Known limitations](../docs/KNOWN-LIMITATIONS.md) — the four external boundaries and the closed shapes.
-- [Migration notes](../docs/MIGRATION.md) — v0/v1 → v2, D014/D015/D016 → D018.
-- [Contributor guide](../docs/contributor/README.md) — build, test, release and architecture pointers.
-- [Implementation guide](../docs/IMPLEMENTATION.md) — how the host, webviews and cores are built.
-- [Log locations](../docs/user/logs.md) — where to find the extension and workbench logs.
-- [Security and privacy](../docs/SECURITY.md) — CSP, the host message boundary, `.rptz` guards, redaction and the SBOM.
+- [User guide](https://fatterdev.github.io/rpt-studio/guide/) — install, first report, import, data model, export, print/PDF, troubleshooting, FAQ.
+- [Sample gallery](https://fatterdev.github.io/rpt-studio/guide/samples/) — the neutral fixtures in `samples/`.
+- [Known limitations](https://fatterdev.github.io/rpt-studio/reference/known-limitations/) — the four external boundaries and the closed shapes.
+- [Migration notes](https://fatterdev.github.io/rpt-studio/reference/migration/) — v0/v1 → v2, D014/D015/D016 → D018.
+- [Contributor guide](https://fatterdev.github.io/rpt-studio/contributor/) — build, test, release and architecture pointers.
+- [Implementation guide](https://fatterdev.github.io/rpt-studio/contributor/implementation/) — how the host, webviews and cores are built.
+- [Log locations](https://fatterdev.github.io/rpt-studio/guide/logs/) — where to find the extension and workbench logs.
+- [Security and privacy](https://fatterdev.github.io/rpt-studio/reference/security/) — CSP, the host message boundary, `.rptz` guards, redaction and the SBOM.
 
 ## Your first report
 
@@ -82,7 +82,7 @@ view. Unsupported input never becomes a silent placeholder.
 Crystal `.rpt` is decoded with the `rpt-rs` library; there is no official SAP
 schema. SSRS `.rdl` is the best-documented format and the most complete import
 after Crystal. The remaining importers cover their catalogued subsets and are
-marked experimental in [docs/IMPORT-SUPPORT.md](../docs/IMPORT-SUPPORT.md).
+marked experimental in [docs/IMPORT-SUPPORT.md](https://fatterdev.github.io/rpt-studio/reference/import-support/).
 
 ## Export
 
@@ -104,14 +104,14 @@ the fidelity path for complex typography.
 
 ## Known limitations
 
-The full page is [docs/KNOWN-LIMITATIONS.md](../docs/KNOWN-LIMITATIONS.md).
+The full page is [docs/KNOWN-LIMITATIONS.md](https://fatterdev.github.io/rpt-studio/reference/known-limitations/).
 
 - **PDF (v2)**: base-14 fonts only (Times/Helvetica/Courier, not embedded), no
   kerning/OpenType shaping, `justify` renders left-aligned, non-WinAnsi
   characters become `?` with a `pdf.glyphs` warning. Use the print pipeline
   when exact typography matters.
 - **Import**: coverage is bounded by the closed catalog in
-  [docs/LOSS-MAP.md](../docs/LOSS-MAP.md). Four boundaries stay out of scope by
+  [docs/LOSS-MAP.md](https://fatterdev.github.io/rpt-studio/reference/loss-map/). Four boundaries stay out of scope by
   design (`hostData`, `fontLicense`, `foreignRuntime`, `nativeLibrary`) and
   produce typed diagnostics, never guessed output. An HTML document named
   `.rpt` and a report with no printable body are legitimate import errors, not
@@ -185,9 +185,9 @@ The canvas is the single mutator of design state; the host relays `insertBlock` 
 - `rpt-studio.bundleRuntime` / `rpt-studio.verifyRuntimeBundle` / `rpt-studio.openBundleFolder` — write the deployable client bundle (HTML + wasm + local Paged.js + template + sealed template + `assets.json`) under the configured `[bundle] out_dir`, render the bundled template and its sealed copy through the host engine (pages, PDF bytes, warnings/errors), or reveal the folder. The default bundle is offline; `[bundle] pagedjs = "cdn"` is an explicit opt-out.
 - `rpt-studio.buildAll` — find every reportset under `[build] root`, block on duplicate output names, then build each into `export/site/<id>/` (runtime bundle + optional byte-direct PDF) with a cancellable progress and a partial-failure summary; `export/site/index.html` links them.
 - `rpt-studio.newReportset` — choose **Blank report**, **From sample JSON**, **From data model** (or the open reportset's model) or **From starter template** (invoice/statement/list); the wizard projects the D019 model into fields/repeats/tables and writes the reportset (a container with `sample-data.json` when it has data).
-- `rpt-studio.createProjectConfig` — write the commented `rpt-studio.toml` starter at the workspace root (or overwrite after confirmation). The nearest config above a reportset supplies defaults; see [Project configuration](../docs/PROJECT-CONFIG.md).
+- `rpt-studio.createProjectConfig` — write the commented `rpt-studio.toml` starter at the workspace root (or overwrite after confirmation). The nearest config above a reportset supplies defaults; see [Project configuration](https://fatterdev.github.io/rpt-studio/reference/project-config/).
 - `rpt-studio.addImageAsset` / `rpt-studio.replaceImageAsset` / `rpt-studio.revealImageAsset` / `rpt-studio.deleteImageAsset` — the Image picker: choose a file, copy it into `assets/<name>-<hash8>.<ext>` (content dedupe; the file form promotes to a container first), bind it to the selected Image block in one undo step, reveal it in the OS file manager, or delete an unreferenced asset. GIF/WebP/SVG render in HTML but not PDF (a warning names the limitation); a missing file is `asset.missing` in Problems with a **Choose image…** fix.
-- `rpt-studio.diagnostics` — collect a redacted support bundle (versions, OS, toolchain, active reportset path, loss summary, last import report, binding diagnostics and the structured host log), copy the summary to the clipboard, open it as Markdown and write a reviewable folder with a manifest. No report contents, sample data or secrets; no network call. Crash reporting is opt-in (`rpt-studio.crashReporting`, default off) and writes a local file only. See [Troubleshooting](../docs/user/troubleshooting.md#run-diagnostics) and [Observability](../docs/OBSERVABILITY.md).
+- `rpt-studio.diagnostics` — collect a redacted support bundle (versions, OS, toolchain, active reportset path, loss summary, last import report, binding diagnostics and the structured host log), copy the summary to the clipboard, open it as Markdown and write a reviewable folder with a manifest. No report contents, sample data or secrets; no network call. Crash reporting is opt-in (`rpt-studio.crashReporting`, default off) and writes a local file only. See [Troubleshooting](https://fatterdev.github.io/rpt-studio/guide/troubleshooting/#run-diagnostics) and [Observability](https://fatterdev.github.io/rpt-studio/reference/observability/).
 
 On first use, VS Code offers the **Get started with rpt-studio** walkthrough (create → import (optional) → add content → precision → preview → export); empty Reportsets views link to the same actions.
 
@@ -199,7 +199,7 @@ source, the build root/skip list, the host locale, and the sample/model
 companions. Precedence: **reportset > project config > workspace settings >
 built-in**; the nearest file above the reportset wins with no merge, and the
 walk stops at the workspace root. The file form is documented in
-[Project configuration](../docs/PROJECT-CONFIG.md); **rpt-studio: Create
+[Project configuration](https://fatterdev.github.io/rpt-studio/reference/project-config/); **rpt-studio: Create
 Project Config** writes the commented starter. Invalid values appear in
 Problems with line/column, and CodeLens offers the main actions on the config
 and on every `.rpts`/`.rptz`.
@@ -220,7 +220,7 @@ for manual clients:
 node <extension>/dist/mcp-server.cjs --workspace <workspace-folder>
 ```
 
-See [docs/MCP.md](../docs/MCP.md) for the protocol, the tool/argument shapes,
+See [docs/MCP.md](https://fatterdev.github.io/rpt-studio/reference/mcp/) for the protocol, the tool/argument shapes,
 the semantic view and the hard boundaries.
 
 ## Development
@@ -230,4 +230,4 @@ the semantic view and the hard boundaries.
 - `npm run test:ui` — real VS Code UI smoke (Playwright-core + `@vscode/test-electron`): Build All, Bundle/Verify, dirty text and custom-editor saves, Logs → Go to block, cancel/progress. Linux needs `xvfb-run -a npm run test:ui`; see [`scripts/ui-smoke/README.md`](scripts/ui-smoke/README.md).
 - F5 (`.vscode/launch.json` at repo root, "Run rpt-studio extension") — extension development host. On Windows, F5 can abort the dev host's extension host right after launch (exit code 134, before any extension code runs — upstream js-debug attach bug, [microsoft/vscode#336233](https://github.com/microsoft/vscode/issues/336233), intermittent on 1.145). When it does: retry, use **Ctrl+F5** (Run Without Debugging), or launch from the CLI with `--inspect-extensions=9333` and the attach configuration in `launch.json`.
 
-The IR mapping (project IR ⇄ canvas ops, `pageSetup` → `@page` CSS) lives in `src/ir.ts` — pure, shared with the webview bundle. The block catalog shared by designer config, Toolbox, and Props lives in `src/blocks.ts`; the English/Italian content layer lives in `src/blockCopy.ts`. Sidebar providers live in `src/sidebar/`, the Props webviewView in `src/propsPanel.ts` (+ `webview/src/props/`). See [docs/IMPLEMENTATION.md](../docs/IMPLEMENTATION.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md), [docs/DECISIONS.md](../docs/DECISIONS.md) (D012) and [docs/ir-schema.json](../docs/ir-schema.json).
+The IR mapping (project IR ⇄ canvas ops, `pageSetup` → `@page` CSS) lives in `src/ir.ts` — pure, shared with the webview bundle. The block catalog shared by designer config, Toolbox, and Props lives in `src/blocks.ts`; the English/Italian content layer lives in `src/blockCopy.ts`. Sidebar providers live in `src/sidebar/`, the Props webviewView in `src/propsPanel.ts` (+ `webview/src/props/`). See [docs/IMPLEMENTATION.md](https://fatterdev.github.io/rpt-studio/contributor/implementation/), [docs/ARCHITECTURE.md](https://fatterdev.github.io/rpt-studio/reference/architecture/), [docs/DECISIONS.md](https://fatterdev.github.io/rpt-studio/reference/decisions/) (D012) and [docs/ir-schema.json](https://fatterdev.github.io/rpt-studio/api/schema/ir/).
