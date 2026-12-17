@@ -26,7 +26,7 @@ jobs:
     name: Build artifacts and draft release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
@@ -75,7 +75,7 @@ jobs:
           cargo test
           cargo test -p rpt-import-core --test fidelity
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -83,9 +83,9 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: taiki-e/install-action@v2
         with:
-          version: v0.15.0
+          tool: wasm-pack@0.15.0
       - name: Install npm dependencies (extension and runtime)
         working-directory: extension
         run: npm run bootstrap
@@ -112,7 +112,7 @@ jobs:
         working-directory: extension
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x1600x24" npm run test:browser
       - name: Cache VS Code for the UI smoke
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: extension/.vscode-test
           key: vscode-ui-linux-1.151.0
@@ -154,7 +154,7 @@ jobs:
           cp extension/runtime/dist/rpt-runtime.wasm release/wasm/rpt-runtime-web.wasm
           cp extension/THIRD-PARTY-NOTICES.md release/
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ steps.release.outputs.tag }}
           path: |

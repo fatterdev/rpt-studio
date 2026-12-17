@@ -59,13 +59,13 @@ jobs:
       BASE_PATH: ${{ vars.BASE_PATH || '/rpt-studio' }}
       CNAME: ${{ vars.CNAME }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Node 24, not 22: the extension toolchain pins wasm-opt 2.0.1, which
       # requires Node >= 24.14. The site job uses the same line so the later
       # example/playground steps can share one toolchain.
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -84,9 +84,9 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: taiki-e/install-action@v2
         with:
-          version: v0.15.0
+          tool: wasm-pack@0.15.0
 
       - name: Cache Rust documentation builds
         uses: Swatinem/rust-cache@v2
@@ -144,12 +144,12 @@ jobs:
       # The Pages artifact is what the deploy job publishes; the plain artifact
       # keeps a downloadable preview for pull requests.
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site/dist
 
       - name: Upload preview artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: site-dist
           path: site/dist
@@ -179,4 +179,4 @@ jobs:
     steps:
       - name: Deploy
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

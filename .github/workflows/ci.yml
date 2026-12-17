@@ -26,7 +26,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,7 +57,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust (wasm target)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,7 +69,7 @@ jobs:
           workspaces: ". -> target"
           cache-on-failure: true
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -77,11 +77,11 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: taiki-e/install-action@v2
         with:
-          version: v0.15.0
+          tool: wasm-pack@0.15.0
       - name: Cache wasm-pack downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.wasm-pack
@@ -109,7 +109,7 @@ jobs:
         run: npm run test:ci
       - name: Cache Puppeteer Chrome (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/puppeteer
           key: puppeteer-${{ runner.os }}-${{ hashFiles('extension/package-lock.json') }}
@@ -131,7 +131,7 @@ jobs:
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x1600x24" npm run test:browser
       - name: Cache VS Code for the UI smoke (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: extension/.vscode-test
           key: vscode-ui-${{ runner.os }}-1.151.0
@@ -155,7 +155,7 @@ jobs:
           npm run test:budget
       - name: Upload VSIX
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rpt-studio-vsix
           path: extension/rpt-studio-*.vsix
@@ -165,7 +165,7 @@ jobs:
     name: Performance budgets (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust (wasm target)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -177,7 +177,7 @@ jobs:
           workspaces: ". -> target"
           cache-on-failure: true
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -185,11 +185,11 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: taiki-e/install-action@v2
         with:
-          version: v0.15.0
+          tool: wasm-pack@0.15.0
       - name: Cache wasm-pack downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.wasm-pack
@@ -211,7 +211,7 @@ jobs:
         working-directory: extension
         run: npm run package:assets
       - name: Cache Puppeteer Chrome
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/puppeteer
           key: puppeteer-${{ runner.os }}-${{ hashFiles('extension/package-lock.json') }}
@@ -228,7 +228,7 @@ jobs:
     name: Dependency and secret policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-deny 0.22.0
@@ -246,7 +246,7 @@ jobs:
       - name: Secret scan (working tree, redacted)
         run: gitleaks detect --source . --no-git --redact --config .gitleaks.toml
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
