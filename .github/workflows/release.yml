@@ -60,7 +60,7 @@ jobs:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
       - name: Install cargo-cyclonedx 0.5.10
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-cyclonedx@0.5.10
       - name: Cache cargo registry, git and target
@@ -84,7 +84,7 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack@0.15.0
       - name: Install npm dependencies (extension and runtime)
