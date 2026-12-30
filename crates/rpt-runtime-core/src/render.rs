@@ -1736,9 +1736,10 @@ fn visual_sparkline_svg(
     let source = crate::crosstab::def_row_source(ir, &head);
     let missing = match &source {
         None => true,
-        Some(source) => {
-            !matches!(data.get(&source.collection_path), Some(Value::Array(rows)) if !rows.is_empty())
-        }
+        Some(source) => !matches!(
+            crate::eval::collection_rows(data, &source.collection_path),
+            Some(rows) if !rows.is_empty()
+        ),
     };
     if missing {
         diagnostics.push(

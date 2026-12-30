@@ -50,9 +50,9 @@ export interface RenderDiagnostic {
 
 /** The error marker of an unsupported construct (never a neutral placeholder). */
 function errorMarker(code: string, message: string): string {
-  return `<span class="rs-error" role="alert" data-rpt-error="${escapeHtml(
+  return `<span class="rs-error" role="alert" data-rpt-error="${escapeAttr(
     code
-  )}" title="${escapeHtml(message)}">&#9888; ${escapeHtml(code)}</span>`;
+  )}" title="${escapeAttr(message)}">&#9888; ${escapeHtml(code)}</span>`;
 }
 
 type Scope = { alias: string; row: unknown };
@@ -299,8 +299,14 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+// Attribute-value escape: quotes and markup characters must never break out
+// of a double-quoted attribute (titles, data-*, src).
+function escapeAttr(value: string): string {
+  return escapeHtml(value).replace(/"/g, "&quot;");
+}
+
 function attrs(a: WrapperAttrs, kind: string, extraClass: string): string {
-  return ` class="${extraClass}" data-rs-id="${escapeHtml(a.id)}" data-rs-kind="${escapeHtml(kind)}" data-rs-parent="${escapeHtml(a.parent)}" data-rs-index="${a.index}"`;
+  return ` class="${extraClass}" data-rs-id="${escapeAttr(a.id)}" data-rs-kind="${escapeAttr(kind)}" data-rs-parent="${escapeAttr(a.parent)}" data-rs-index="${a.index}"`;
 }
 
 // styleHints (§5, WP6 closed struct) → CSS classes the page stylesheet maps to
@@ -871,14 +877,29 @@ function conditionLabel(condition: IrConditionSpec): string {
 
 // ── evaluation (data view) — mirrors rpt-runtime-core/src/eval.rs ─────────────
 
+function ownProperty(record: Record<string, unknown>, key: string): unknown {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 function walk(value: unknown, segments: string[]): unknown {
   let current: unknown = value;
   for (const segment of segments) {
     if (current && typeof current === "object" && !Array.isArray(current)) {
-      current = (current as Record<string, unknown>)[segment];
+      current = ownProperty(current as Record<string, unknown>, segment);
     } else if (Array.isArray(current)) {
-      const index = Number(segment);
-      current = Number.isInteger(index) ? current[index] : undefined;
+      if (/^\d+$/.test(segment)) {
+        current = current[Number(segment)];
+      } else {
+        // D022: a non-numeric segment on an array selects element 0 and applies
+        // the segment as an object key (Crystal-style page-header fields read
+        // the first row of a collection).
+        const first = current[0];
+        if (first && typeof first === "object" && !Array.isArray(first)) {
+          current = ownProperty(first as Record<string, unknown>, segment);
+        } else {
+          current = undefined;
+        }
+      }
     } else {
       return undefined;
     }
@@ -1213,7 +1234,8 @@ function observeRow(state: TotalsState, ir: ProjectIR, root: unknown, alias: str
 function rowRelativeTs(path: string, source: TotalRowSource): string {
   const head = path.split(".").filter(Boolean)[0] ?? "";
   if ((head && head === source.alias) || (source.collectionHead && head === source.collectionHead)) {
-    return path.slice(path.indexOf(".") + 1);
+    const dot = path.indexOf(".");
+    return dot < 0 ? "" : path.slice(dot + 1);
   }
   return path;
 }
@@ -1584,10 +1606,19 @@ function valueToString(value: unknown): string {
 
 // The format declared for a binding path: exact catalog match first, then the
 // path with its first segment (loop alias / table qualifier) stripped — the
-// same rule as rpt_core::field_format_for. An exact match without a format
-// wins (no fallthrough); absent format = the raw value renders.
+// same rule as rpt_core::field_format_for. Mirrors the runtime's `adapt_fields`
+// expansion: each field contributes its `path` entry, then its distinct exact
+// `modelPath` alias entry, preserving field order. An exact match without a
+// format wins (no fallthrough); absent format = the raw value renders.
 function fieldFormatFor(fields: IrField[], path: string): IrFieldFormat | undefined {
-  const exact = fields.find((f) => f.path === path);
+  const entries: { path: string; format?: IrFieldFormat }[] = [];
+  for (const field of fields) {
+    entries.push({ path: field.path, format: field.format });
+    if (field.modelPath !== undefined && field.modelPath !== field.path) {
+      entries.push({ path: field.modelPath, format: field.format });
+    }
+  }
+  const exact = entries.find((entry) => entry.path === path);
   if (exact) {
     return exact.format;
   }
@@ -1596,7 +1627,7 @@ function fieldFormatFor(fields: IrField[], path: string): IrFieldFormat | undefi
     return undefined;
   }
   const rest = path.slice(dot + 1);
-  return fields.find((f) => f.path === rest)?.format;
+  return entries.find((entry) => entry.path === rest)?.format;
 }
 
 // The display string of a value with the field's optional declared format:
@@ -2112,7 +2143,9 @@ function bindingOf(node: IrNode): string {
   return node.data?.fieldPath ?? "";
 }
 
-/** The model leaf a `fields[].modelPath` names (D019). */
+/** The model leaf a `fields[].modelPath` names (D019). Exact names; array
+ * segments descend into the item shape, with numeric segments consuming as
+ * explicit indices and non-numeric segments following the D022 first-row rule. */
 function modelLeafOf(
   ir: ProjectIR,
   field: { modelPath?: string; sourceId?: string }
@@ -2130,17 +2163,30 @@ function modelLeafOf(
     return undefined;
   }
   let current = model.root;
-  for (const segment of segments.slice(1)) {
-    const next =
-      current.kind === "object"
-        ? current.children?.find((child) => child.name === segment)
-        : current.kind === "array" && current.item?.kind === "object"
-          ? current.item.children?.find((child) => child.name === segment)
-          : undefined;
-    if (!next) {
+  let index = 1;
+  while (index < segments.length) {
+    const segment = segments[index];
+    if (current.kind === "array") {
+      if (!current.item) {
+        return undefined;
+      }
+      if (/^\d+$/.test(segment)) {
+        current = current.item;
+        index += 1;
+        continue;
+      }
+      current = current.item;
+      continue;
+    }
+    if (current.kind !== "object") {
       return undefined;
     }
-    current = next;
+    const child = current.children?.find((child) => child.name === segment);
+    if (!child) {
+      return undefined;
+    }
+    current = child;
+    index += 1;
   }
   return current;
 }
@@ -2300,7 +2346,7 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       // declared source that does not resolve is a structured error.
       const src = imageSrc(state, node);
       if (src) {
-        return `<img${attrs(a, node.kind, `rs-image${hints}`)}${imageStyle(node, state)} src="${escapeHtml(src)}">`;
+        return `<img${attrs(a, node.kind, `rs-image${hints}`)}${imageStyle(node, state)} src="${escapeAttr(src)}">`;
       }
       const declared = Boolean(node.image?.source || node.image?.path);
       if (!declared) {
@@ -2327,7 +2373,7 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
         a,
         node.kind,
         "rs-image rs-image--empty rs-image--error"
-      )} data-rpt-error="${escapeHtml(code)}" title="${escapeHtml(
+      )} data-rpt-error="${escapeAttr(code)}" title="${escapeAttr(
         `image "${node.id}" cannot resolve its source`
       )}"${inlineStyle(node, state)}></span>`;
     }
@@ -2451,7 +2497,9 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
       if (total) {
         // Total display node (one data source per node — no binding here).
         if (state.mode === "design") {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node, state)}>{{ total: ${escapeHtml(total.id)} }}</span>`;
+          return `<span${attrs(a, node.kind, `rs-field rs-field--design rs-field--unset${hints}`)} title="${escapeAttr(
+            `total: ${total.id}`
+          )}"${inlineStyle(node, state)}><span class="rs-field-text">{{ total: ${escapeHtml(total.id)} }}</span></span>`;
         }
         const resolved = totalValueAt(state, total, state.scopes, undefined);
         if (!resolved.ok) {
@@ -2472,7 +2520,9 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
         // script, evaluated on the runtime engine (no TS mirror). Script
         // results render raw: no field format.
         if (state.mode === "design") {
-          return `<span${attrs(a, node.kind, `rs-field rs-field--unset${hints}`)}${inlineStyle(node, state)}>{{ expr: ${escapeHtml(node.id)} }}</span>`;
+          return `<span${attrs(a, node.kind, `rs-field rs-field--design rs-field--unset${hints}`)} title="${escapeAttr(
+            `expr: ${node.id}`
+          )}"${inlineStyle(node, state)}><span class="rs-field-text">{{ expr: ${escapeHtml(node.id)} }}</span></span>`;
         }
         const resolved = evalExprBinding(state, expr.source);
         if (!resolved.ok) {
@@ -2507,7 +2557,10 @@ function renderNode(state: RenderState, node: IrNode, attrsIn: WrapperAttrs): st
             "field has no binding"
           )}</span>`;
         }
-        return `<span${attrs(a, node.kind, `rs-field${hints}`)}${inlineStyle(node, state)}>{{ ${escapeHtml(path)} }}</span>`;
+        return `<span${attrs(a, node.kind, `rs-field rs-field--design${hints}`)} title="${escapeAttr(path)}"${inlineStyle(
+          node,
+          state
+        )}><span class="rs-field-text">{{ ${escapeHtml(path)} }}</span></span>`;
       }
       if (!path) {
         report(
@@ -3309,7 +3362,7 @@ function wrapperAttrs(
   style: string,
   extra = ""
 ): string {
-  return ` class="${extraClass}" data-rs-id="${escapeHtml(placement.node.id)}" data-rs-kind="${escapeHtml(
+  return ` class="${extraClass}" data-rs-id="${escapeAttr(placement.node.id)}" data-rs-kind="${escapeAttr(
     kind
   )}" data-rs-parent="" data-rs-index="0"${extra} style="${escapeStyle(style)}"`;
 }
@@ -3384,7 +3437,7 @@ function renderPositionedItem(
       const imgStyle = `${style}${imageFitCss(node)};`;
       if (src) {
         out.push(
-          `<img${wrapperAttrs(placement, kind, "rs-abs rs-image", imgStyle, growAttr)} src="${escapeHtml(src)}">`
+          `<img${wrapperAttrs(placement, kind, "rs-abs rs-image", imgStyle, growAttr)} src="${escapeAttr(src)}">`
         );
       } else {
         out.push(
@@ -3413,7 +3466,9 @@ function renderPositionedItem(
       if (total) {
         if (design) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style, growAttr)}>{{ total: ${escapeHtml(total.id)} }}</span>`
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--design rs-field--unset", style, growAttr)} title="${escapeAttr(
+              `total: ${total.id}`
+            )}"><span class="rs-field-text">{{ total: ${escapeHtml(total.id)} }}</span></span>`
           );
           return false;
         }
@@ -3438,16 +3493,18 @@ function renderPositionedItem(
         // Script results render raw: no field format.
         if (design) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--unset", style, growAttr)}>{{ expr: ${escapeHtml(node.id)} }}</span>`
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--design rs-field--unset", style, growAttr)} title="${escapeAttr(
+              `expr: ${node.id}`
+            )}"><span class="rs-field-text">{{ expr: ${escapeHtml(node.id)} }}</span></span>`
           );
           return false;
         }
         const resolved = evalExprBinding(state, expr.source);
         if (!resolved.ok) {
           out.push(
-            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style, growAttr)} title="${escapeHtml(
+            `<span${wrapperAttrs(placement, kind, "rs-abs rs-field rs-field--missing", style, growAttr)} title="${escapeAttr(
               resolved.reason
-            )}">—</span>`
+            )}">-</span>`
           );
           return false;
         }
@@ -3458,9 +3515,9 @@ function renderPositionedItem(
       }
       if (design || !path) {
         out.push(
-          `<span${wrapperAttrs(placement, kind, `rs-abs rs-field${path ? "" : " rs-field--unset"}`, style, growAttr)}>{{ ${escapeHtml(
+          `<span${wrapperAttrs(placement, kind, `rs-abs rs-field rs-field--design${path ? "" : " rs-field--unset"}`, style, growAttr)} title="${escapeAttr(
             path || "?"
-          )} }}</span>`
+          )}"><span class="rs-field-text">{{ ${escapeHtml(path || "?")} }}</span></span>`
         );
         return false;
       }

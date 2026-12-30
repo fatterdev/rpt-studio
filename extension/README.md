@@ -2,13 +2,13 @@
 
 Extension host + shell-native editing surfaces (D012) + custom paginated WYSIWYG designer (D013) + Paged.js print preview with PDF export.
 
-![rpt-studio designer](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/designer.png?v=0.2.1)
+![rpt-studio designer](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/designer.png?v=0.3.0)
 
-![rpt-studio print preview](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/preview.png?v=0.2.1)
+![rpt-studio print preview](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/preview.png?v=0.3.0)
 
 | Props | Losses |
 |---|---|
-| ![rpt-studio Props](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/props.png?v=0.2.1) | ![rpt-studio Losses](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/losses.png?v=0.2.1) |
+| ![rpt-studio Props](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/props.png?v=0.3.0) | ![rpt-studio Losses](https://raw.githubusercontent.com/fatterdev/rpt-studio/main/assets/screenshots/losses.png?v=0.3.0) |
 
 ## Install
 
@@ -83,6 +83,14 @@ Crystal `.rpt` is decoded with the `rpt-rs` library; there is no official SAP
 schema. SSRS `.rdl` is the best-documented format and the most complete import
 after Crystal. The remaining importers cover their catalogued subsets and are
 marked experimental in [docs/IMPORT-SUPPORT.md](https://fatterdev.github.io/rpt-studio/reference/import-support/).
+
+For reports that still carry open losses, **rpt-studio: AI-Assisted Import**
+runs a deterministic offline repair loop (or an optional OpenAI-compatible
+model) over the v2 document and writes an auditable report. The
+`rpt-layout-parity` CLI compares a converted `.rptz` layout against the original
+`.rpt`; see the [AI-assisted import](https://github.com/fatterdev/rpt-studio/blob/main/docs/AI-ASSISTED-IMPORT.md)
+and [layout parity](https://github.com/fatterdev/rpt-studio/blob/main/docs/LAYOUT-PARITY.md)
+docs.
 
 ## Export
 
@@ -186,7 +194,11 @@ The canvas is the single mutator of design state; the host relays `insertBlock` 
 - `rpt-studio.bundleRuntime` / `rpt-studio.verifyRuntimeBundle` / `rpt-studio.openBundleFolder` — write the deployable client bundle (HTML + wasm + local Paged.js + template + sealed template + `assets.json`) under the configured `[bundle] out_dir`, render the bundled template and its sealed copy through the host engine (pages, PDF bytes, warnings/errors), or reveal the folder. The default bundle is offline; `[bundle] pagedjs = "cdn"` is an explicit opt-out.
 - `rpt-studio.buildAll` — find every reportset under `[build] root`, block on duplicate output names, then build each into `export/site/<id>/` (runtime bundle + optional byte-direct PDF) with a cancellable progress and a partial-failure summary; `export/site/index.html` links them.
 - `rpt-studio.newReportset` — choose **Blank report**, **From sample JSON**, **From data model** (or the open reportset's model) or **From starter template** (invoice/statement/list); the wizard projects the D019 model into fields/repeats/tables and writes the reportset (a container with `sample-data.json` when it has data).
-- `rpt-studio.createProjectConfig` — write the commented `rpt-studio.toml` starter at the workspace root (or overwrite after confirmation). The nearest config above a reportset supplies defaults; see [Project configuration](https://fatterdev.github.io/rpt-studio/reference/project-config/).
+- `rpt-studio.createProjectConfig` - write the commented `rpt-studio.toml` starter at the workspace root (or overwrite after confirmation). The nearest config above a reportset supplies defaults; see [Project configuration](https://fatterdev.github.io/rpt-studio/reference/project-config/).
+- `rpt-studio.chooseLayout` - switch the rpt-studio sidebar layout (**Author**, **Data**, **Import** or **All**); views show or hide according to the active layout and workspace state.
+- `rpt-studio.importAssisted` - run the AI-assisted import repair loop on a legacy report (offline heuristic by default, optional OpenAI-compatible endpoint) and write the canonical report, ledger and audit report.
+- `rpt-studio.mapToDataModel` - plan and apply a table/field mapping from a report's inline model to a project data model; the mapping is persisted as `<model_dir>/<id>.mapping.json`.
+- `rpt-studio.editFormula` - open the Rhai formula editor for an expression binding in the **Formulas** sidebar.
 - `rpt-studio.addImageAsset` / `rpt-studio.replaceImageAsset` / `rpt-studio.revealImageAsset` / `rpt-studio.deleteImageAsset` — the Image picker: choose a file, copy it into `assets/<name>-<hash8>.<ext>` (content dedupe; the file form promotes to a container first), bind it to the selected Image block in one undo step, reveal it in the OS file manager, or delete an unreferenced asset. GIF/WebP/SVG render in HTML but not PDF (a warning names the limitation); a missing file is `asset.missing` in Problems with a **Choose image…** fix.
 - `rpt-studio.diagnostics` — collect a redacted support bundle (versions, OS, toolchain, active reportset path, loss summary, last import report, binding diagnostics and the structured host log), copy the summary to the clipboard, open it as Markdown and write a reviewable folder with a manifest. No report contents, sample data or secrets; no network call. Crash reporting is opt-in (`rpt-studio.crashReporting`, default off) and writes a local file only. See [Troubleshooting](https://fatterdev.github.io/rpt-studio/guide/troubleshooting/#run-diagnostics) and [Observability](https://fatterdev.github.io/rpt-studio/reference/observability/).
 
@@ -205,17 +217,25 @@ Project Config** writes the commented starter. Invalid values appear in
 Problems with line/column, and CodeLens offers the main actions on the config
 and on every `.rpts`/`.rptz`.
 
+A project can own shared data models under `<model_dir>/<id>.model.json` and a
+shared `sample-data.json`; reports reference a model with
+`dataSources[].modelRef` (mutually exclusive with an inline model), and sealed
+`.rptz` / runtime bundles materialize the resolved model so they stay
+self-contained. The engine evaluates paths with exact case (D023); importers
+whose legacy source is case-insensitive canonicalize references at import.
+Batch runs are persistent and resumable under `<batchDir>/runs/<runId>/`.
+
 ## MCP server
 
 The extension contributes the `rpt-studio.mcp` server definition provider and
 registers it on activation (`vscode.lm.registerMcpServerDefinitionProvider`,
 guarded for older hosts). The server is the bundled stdio process
-`dist/mcp-server.cjs`; it exposes six tools (`create_report`,
-`modify_report_layout`, `declare_data_source`, `validate_report`,
-`render_preview`, `package_report`) and the `reports://` resources, and it
-treats file, container and sealed reportsets as one id. `rpt-studio: MCP
-Server Info` shows the server path, the launch command and the workspace root
-for manual clients:
+`dist/mcp-server.cjs`; it exposes eight tools (`create_report`,
+`modify_report_layout`, `declare_data_source`, `import_data_model`,
+`assisted_import_report`, `validate_report`, `render_preview`,
+`package_report`) and the `reports://` resources, and it treats file, container
+and sealed reportsets as one id. `rpt-studio: MCP Server Info` shows the server
+path, the launch command and the workspace root for manual clients:
 
 ```bash
 node <extension>/dist/mcp-server.cjs --workspace <workspace-folder>

@@ -1,6 +1,6 @@
 {
   "name": "@rpt-studio/runtime",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Client runtime for rpt-studio .rpts templates: template + data -> rendered HTML / byte-direct PDF entirely in the browser (WASM).",
   "license": "Apache-2.0",
   "repository": {

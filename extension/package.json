@@ -7,7 +7,7 @@
     "color": "#0f172a",
     "theme": "dark"
   },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "publisher": "fatterdev",
   "author": "fatterdev <dev@fatter.dev>",
   "license": "Apache-2.0",
@@ -106,37 +106,55 @@
         },
         {
           "id": "rptStudio.toolbox",
-          "name": "%view.toolbox%"
+          "name": "%view.toolbox%",
+          "when": "rptStudio.layout == author || rptStudio.layout == all"
         },
         {
           "id": "rptStudio.outline",
-          "name": "%view.outline%"
+          "name": "%view.outline%",
+          "when": "rptStudio.layout == author || rptStudio.layout == all || rptStudio.hasWorkingReportset"
         },
         {
           "id": "rptStudio.refs",
-          "name": "%view.refs%"
+          "name": "%view.refs%",
+          "when": "rptStudio.layout == all || ((rptStudio.layout == author || rptStudio.layout == data) && rptStudio.hasWorkingReportset)"
+        },
+        {
+          "id": "rptStudio.formulas",
+          "name": "%view.formulas%",
+          "when": "rptStudio.layout == all || ((rptStudio.layout == author || rptStudio.layout == data) && rptStudio.hasWorkingReportset)"
         },
         {
           "id": "rptStudio.dataModel",
-          "name": "%view.dataModel%"
+          "name": "%view.dataModel%",
+          "when": "rptStudio.layout == all || rptStudio.layout == data || (rptStudio.layout == author && rptStudio.hasModel)"
         },
         {
           "id": "rptStudio.props",
           "name": "%view.props%",
-          "type": "webview"
+          "type": "webview",
+          "when": "rptStudio.layout == all || (rptStudio.layout == author && rptStudio.hasSelection)"
         },
         {
           "id": "rptStudio.losses",
           "name": "%view.losses%",
-          "type": "webview"
+          "type": "webview",
+          "when": "rptStudio.layout == all || rptStudio.layout == import || rptStudio.hasLosses"
         },
         {
           "id": "rptStudio.problems",
-          "name": "%view.problems%"
+          "name": "%view.problems%",
+          "when": "rptStudio.layout == all || rptStudio.layout == import"
         },
         {
           "id": "rptStudio.actions",
-          "name": "%view.actions%"
+          "name": "%view.actions%",
+          "when": "rptStudio.layout == all || rptStudio.layout == import"
+        },
+        {
+          "id": "rptStudio.batchRuns",
+          "name": "%view.batchRuns%",
+          "when": "rptStudio.layout == all || rptStudio.layout == import"
         }
       ]
     },
@@ -146,6 +164,11 @@
         "title": "%command.mcpInfo%"
       },
       {
+        "command": "rpt-studio.chooseLayout",
+        "title": "%command.chooseLayout%",
+        "icon": "$(list-tree)"
+      },
+      {
         "command": "rpt-studio.diagnostics",
         "title": "%command.diagnostics%",
         "icon": "$(pulse)"
@@ -153,6 +176,10 @@
       {
         "command": "rpt-studio.importCrystal",
         "title": "%command.importCrystal%"
+      },
+      {
+        "command": "rpt-studio.importAssisted",
+        "title": "%command.importAssisted%"
       },
       {
         "command": "rpt-studio.importRdl",
@@ -240,6 +267,19 @@
       {
         "command": "rpt-studio.batchConvert",
         "title": "%command.batchConvert%"
+      },
+      {
+        "command": "rpt-studio.refreshBatchRuns",
+        "title": "%command.refreshBatchRuns%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "rpt-studio.openBatchRun",
+        "title": "%command.openBatchRun%"
+      },
+      {
+        "command": "rpt-studio.openBatchEntry",
+        "title": "%command.openBatchEntry%"
       },
       {
         "command": "rpt-studio.bundleRuntime",
@@ -336,6 +376,11 @@
         "title": "%command.selectBlock%"
       },
       {
+        "command": "rpt-studio.editFormula",
+        "title": "%command.editFormula%",
+        "icon": "$(code)"
+      },
+      {
         "command": "rpt-studio.insertField",
         "title": "%command.insertField%",
         "icon": "$(tag)"
@@ -384,6 +429,11 @@
         "command": "rpt-studio.editDataModel",
         "title": "%command.editDataModel%",
         "icon": "$(json)"
+      },
+      {
+        "command": "rpt-studio.mapToDataModel",
+        "title": "%command.mapToDataModel%",
+        "icon": "$(map)"
       },
       {
         "command": "rpt-studio.insertModelField",
@@ -479,9 +529,19 @@
           "command": "rpt-studio.cycleUnit",
           "when": "activeCustomEditorId == rptStudio.designerEditor",
           "group": "navigation@4"
+        },
+        {
+          "command": "rpt-studio.mapToDataModel",
+          "when": "activeCustomEditorId == rptStudio.designerEditor",
+          "group": "navigation@7"
         }
       ],
       "view/title": [
+        {
+          "command": "rpt-studio.chooseLayout",
+          "when": "view == rptStudio.reportsets",
+          "group": "navigation@0"
+        },
         {
           "command": "rpt-studio.newReportset",
           "when": "view == rptStudio.reportsets",
@@ -528,6 +588,11 @@
           "group": "navigation@3"
         },
         {
+          "command": "rpt-studio.mapToDataModel",
+          "when": "view == rptStudio.dataModel",
+          "group": "navigation@4"
+        },
+        {
           "command": "rpt-studio.diagnostics",
           "when": "view == rptStudio.actions",
           "group": "navigation@1"
@@ -535,6 +600,11 @@
         {
           "command": "rpt-studio.diagnostics",
           "when": "view == rptStudio.problems",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rpt-studio.refreshBatchRuns",
+          "when": "view == rptStudio.batchRuns",
           "group": "navigation@1"
         }
       ],
@@ -622,6 +692,11 @@
           "group": "1_bind@2"
         },
         {
+          "command": "rpt-studio.editFormula",
+          "when": "view == rptStudio.formulas && viewItem == formulaExpr",
+          "group": "1_edit@1"
+        },
+        {
           "command": "rpt-studio.renameBlock",
           "when": "view == rptStudio.outline && viewItem =~ /outlineItem/",
           "group": "1_edit@1"
@@ -699,6 +774,18 @@
         },
         {
           "command": "rpt-studio.refreshOutline",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.refreshBatchRuns",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.openBatchRun",
+          "when": "false"
+        },
+        {
+          "command": "rpt-studio.openBatchEntry",
           "when": "false"
         },
         {
@@ -851,6 +938,12 @@
           "default": "imports",
           "description": "%config.rpt-studio.batchDir.description%"
         },
+        "rpt-studio.batchTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "description": "%config.rpt-studio.batchTimeoutMs.description%"
+        },
         "rpt-studio.editorUnit": {
           "type": "string",
           "enum": [
@@ -914,6 +1007,39 @@
           "type": "boolean",
           "default": false,
           "description": "%config.rpt-studio.crashReporting.description%"
+        },
+        "rpt-studio.ai.provider": {
+          "type": "string",
+          "enum": ["heuristic", "openai", "heuristic+openai"],
+          "enumDescriptions": [
+            "%config.rpt-studio.ai.provider.enum.0%",
+            "%config.rpt-studio.ai.provider.enum.1%",
+            "%config.rpt-studio.ai.provider.enum.2%"
+          ],
+          "default": "heuristic",
+          "description": "%config.rpt-studio.ai.provider.description%"
+        },
+        "rpt-studio.ai.baseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8080/v1",
+          "description": "%config.rpt-studio.ai.baseUrl.description%"
+        },
+        "rpt-studio.ai.model": {
+          "type": "string",
+          "default": "qwen3.8-27b",
+          "description": "%config.rpt-studio.ai.model.description%"
+        },
+        "rpt-studio.ai.maxRounds": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "%config.rpt-studio.ai.maxRounds.description%"
+        },
+        "rpt-studio.ai.layoutTool": {
+          "type": "string",
+          "default": "",
+          "description": "%config.rpt-studio.ai.layoutTool.description%"
         }
       }
     }
@@ -921,8 +1047,8 @@
   "scripts": {
     "bootstrap": "npm ci && npm --prefix runtime ci",
     "compile": "node esbuild.mjs && node webview/build.mjs && tsc --noEmit && tsc -p webview/tsconfig.json --noEmit",
-    "test": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-canvasBrowser.mjs && node scripts/test-buildSiteBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-keyboardJourney.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs",
-    "test:ci": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs && node scripts/test-suiteParity.mjs",
+    "test": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-formulas.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-layouts.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-canvasBrowser.mjs && node scripts/test-buildSiteBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-keyboardJourney.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-projectWorkspace.mjs && node scripts/test-projectHost.mjs && node scripts/test-modelMapping.mjs && node scripts/test-mappingCommand.mjs && node scripts/test-batchRun.mjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs && node scripts/test-aiImport.mjs",
+    "test:ci": "node scripts/test-ir.cjs && node scripts/test-reportset.cjs && node scripts/test-assets.cjs && node scripts/test-reportsetAssets.cjs && node scripts/test-projectConfig.cjs && node scripts/test-starters.cjs && node scripts/test-configLens.cjs && node scripts/test-buildAll.cjs && node scripts/test-newReportset.cjs && node scripts/test-sampleData.cjs && node scripts/test-designerDocument.cjs && node scripts/test-outlineTree.mjs && node scripts/test-formulas.mjs && node scripts/test-insertChoices.mjs && node scripts/test-dataView.cjs && node scripts/test-formatMirror.cjs && node scripts/test-periodsStyles.cjs && node scripts/test-modelTree.mjs && node scripts/test-contributions.mjs && node scripts/test-i18n.mjs && node scripts/test-blockCopy.mjs && node scripts/test-hostCopy.mjs && node scripts/test-sidebarCopy.mjs && node scripts/test-layouts.mjs && node scripts/test-previewTheme.mjs && node scripts/test-previewLog.cjs && node scripts/test-canvasOps.cjs && node scripts/test-lossLedger.cjs && node scripts/test-lossesPanel.mjs && node scripts/test-lossCopy.mjs && node scripts/test-propsPanel.mjs && node scripts/test-propsModel.mjs && node scripts/test-problems.mjs && node scripts/test-userCopy.mjs && node scripts/test-onboarding.mjs && node scripts/test-docs.mjs && node scripts/test-diagnostics.mjs && node scripts/test-hostLog.mjs && node scripts/test-crashReport.mjs && node scripts/test-reproducibleManifest.mjs && node scripts/test-exportResult.mjs && node scripts/test-canvasChunk.mjs && node scripts/test-canvasE2E.mjs && node scripts/test-import.cjs && node scripts/test-modelImport.cjs && node scripts/test-exporters.cjs && node scripts/test-projectWorkspace.mjs && node scripts/test-projectHost.mjs && node scripts/test-modelMapping.mjs && node scripts/test-mappingCommand.mjs && node scripts/test-batchRun.mjs && node scripts/test-batch.cjs && node scripts/test-runtime.cjs && node scripts/test-runtimeBundle.cjs && node scripts/test-mcp.cjs && node runtime/test/local.mjs && node runtime/test/pageTokens.mjs && node scripts/test-saveLoadMatrix.cjs && node scripts/test-crossPlatformPaths.cjs && node scripts/test-fuzzImporters.cjs && node scripts/test-noNetwork.mjs && node scripts/test-webviewSecurity.mjs && node scripts/test-hostBoundary.mjs && node scripts/test-redaction.mjs && node scripts/test-doctrine.mjs && node scripts/test-aiImport.mjs && node scripts/test-suiteParity.mjs",
     "test:browser": "node scripts/test-canvasBrowser.mjs && node scripts/test-buildSiteBrowser.mjs && node scripts/test-previewBrowser.mjs && node scripts/test-webviewA11y.mjs && node scripts/test-keyboardJourney.mjs",
     "build:wasm": "wasm-pack build ../crates/rpt-import-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-import --out-name rpt-import && wasm-pack build ../crates/rpt-export-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-export --out-name rpt-export && wasm-pack build ../crates/rpt-runtime-wasm --target nodejs --release --out-dir ../../extension/vendor/rpt-runtime --out-name rpt-runtime -- --features host && node -e \"['rpt-import','rpt-export','rpt-runtime'].forEach(d=>require('fs').rmSync('vendor/'+d+'/.gitignore',{force:true}))\" && node scripts/optimize-wasm.mjs node",
     "build:wasm:web": "wasm-pack build ../crates/rpt-runtime-wasm --target web --release --out-dir ../../extension/runtime/wasm --out-name rpt-runtime && node scripts/optimize-wasm.mjs web && npm --prefix runtime run build",

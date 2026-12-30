@@ -11,6 +11,11 @@ use crate::resolve::{
 use crate::sample_data::sample_data_json_for;
 use rpt_core::ConditionOperator;
 
+// D022: Handlebars spells array indexing as a path segment (`collection.[0].x`).
+fn hbs_path(path: &str) -> String {
+    path.replace("[0]", ".[0]")
+}
+
 // Positioned export hooks (docs/FORMAT.md §Positioned layout): frames become
 // absolute mm boxes; rows loop via {{#each}} and stack in flow.
 fn positioned_syntax() -> positioned::Syntax {
@@ -66,7 +71,7 @@ fn positioned_syntax() -> positioned::Syntax {
         // helper returns the first matching rule's CSS declarations — an
         // engine call, never the rule scripts (see the README note).
         style_when: |node_id| format!("{{{{rs-style-when '{node_id}'}}}}"),
-        field: |path, _alias| Some(format!("{{{{{path}}}}}")),
+        field: |path, _alias| Some(format!("{{{{{}}}}}", hbs_path(path))),
         // Inline dynamic run (PR2, docs/FORMAT.md §Runs): the host registers
         // `rs-run` backed by the runtime — the value resolves by the composite
         // key `<textNodeId>#<runIndex>` with the field/expr binding rules.
@@ -86,7 +91,7 @@ fn positioned_syntax() -> positioned::Syntax {
         // call subexpression, path → the bound path).
         checkbox: |node_id, path, expr, _alias| match (expr, path) {
             (Some(_), _) => format!(" {{{{#if (rs-expr \"{node_id}\")}}}}checked{{{{/if}}}}"),
-            (None, Some(path)) => format!(" {{{{#if {path}}}}}checked{{{{/if}}}}"),
+            (None, Some(path)) => format!(" {{{{#if {}}}}}checked{{{{/if}}}}", hbs_path(path)),
             _ => String::new(),
         },
         // Engine call (docs/FORMAT.md §Barcode): hosts register `rs-barcode`
@@ -223,7 +228,7 @@ fn render_node_unguarded(
                     // by node id, the template never re-implements the pattern.
                     out.push(format!("{pad}{{{{rs-format \"{id}\"}}}}"));
                 } else {
-                    out.push(format!("{pad}{{{{{path}}}}}"));
+                    out.push(format!("{pad}{{{{{}}}}}", hbs_path(path)));
                 }
             }
         }
@@ -233,7 +238,7 @@ fn render_node_unguarded(
             // the value binding, never a rendered "true"/"false" string.
             let slot = match (expr, path) {
                 (Some(_), _) => format!(" {{{{#if (rs-expr \"{id}\")}}}}checked{{{{/if}}}}"),
-                (None, Some(path)) => format!(" {{{{#if {path}}}}}checked{{{{/if}}}}"),
+                (None, Some(path)) => format!(" {{{{#if {}}}}}checked{{{{/if}}}}", hbs_path(path)),
                 _ => String::new(),
             };
             out.push(format!(
@@ -382,7 +387,9 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                 let id = escape_html(node_id(node));
                 let slot = match (expr, path) {
                     (Some(_), _) => format!(" {{{{#if (rs-expr \"{id}\")}}}}checked{{{{/if}}}}"),
-                    (None, Some(path)) => format!(" {{{{#if {path}}}}}checked{{{{/if}}}}"),
+                    (None, Some(path)) => {
+                        format!(" {{{{#if {}}}}}checked{{{{/if}}}}", hbs_path(path))
+                    }
                     _ => String::new(),
                 };
                 out.push(crate::checkbox::checkbox_html(node_id(node), "", &slot));
@@ -436,7 +443,7 @@ impl crate::tables::CellEmit for HandlebarsCellEmit<'_> {
                     ));
                 } else {
                     if let Some(path) = path {
-                        out.push(format!("{{{{{path}}}}}"))
+                        out.push(format!("{{{{{}}}}}", hbs_path(path)))
                     }
                 }
             }
@@ -454,6 +461,7 @@ fn hbs_if(
     path: &str,
     value: Option<&serde_json::Value>,
 ) -> (String, String) {
+    let path = hbs_path(path);
     match (op, value) {
         (ConditionOperator::Falsy, _) => {
             (format!("{{{{#unless {path}}}}}"), "{{/unless}}".to_string())

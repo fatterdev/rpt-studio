@@ -1,6 +1,6 @@
 //! Razor POCO model generation (port of `exporters/razor/model.ts`).
 
-use crate::document::ExportDocument;
+use crate::document::{ExportDocument, ExportField, split_first_row_path};
 use rpt_core::FieldType;
 use std::collections::HashMap;
 
@@ -212,23 +212,76 @@ pub fn build_model_named(document: &ExportDocument, naming: &'static Naming) -> 
         });
     }
 
-    for field in &document.fields {
-        let parts: Vec<&str> = field.path.split('.').filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
+    // Build the declarations from the exact field paths the templates emit
+    // (resolved tree bindings), matching the catalog structurally by exact
+    // `fields[].path` or `fields[].modelPath` equality. Exporters are
+    // case-sensitive and never canonicalize authored bindings.
+    for path in document.resolved_binding_paths() {
+        let Some(field) = field_for_path(document, &path) else {
+            continue;
+        };
+        if let Some((prefix, rest)) = split_first_row_path(&path) {
+            let Some((collection_path, alias)) = repeats
+                .iter()
+                .find(|(collection, alias)| collection == prefix || alias == prefix)
+            else {
+                continue;
+            };
+            let item_class = (naming.class)(alias);
+            if prefix != collection_path {
+                // A root binding authored against the loop alias (`alias[0].x`)
+                // needs the matching root list prop next to the collection
+                // prop (Vue keys are verbatim; Razor pascal-cases both).
+                let parts: Vec<&str> = prefix.split('.').filter(|p| !p.is_empty()).collect();
+                if let Some(last) = parts.last() {
+                    let owner = builder.owner_for(root, prefix);
+                    builder.class(owner).set(PropDef {
+                        name: (naming.prop)(last),
+                        type_: item_class.clone(),
+                        list: true,
+                    });
+                }
+            }
+            let leaf_name = rest.rsplit('.').next().unwrap_or(rest);
+            if leaf_name.is_empty() {
+                continue;
+            }
+            let leaf = PropDef {
+                name: (naming.prop)(leaf_name),
+                type_: cs_type(field.kind).to_string(),
+                list: false,
+            };
+            let class_index = builder.get_or_create(&item_class);
+            let owner = builder.owner_for(class_index, rest);
+            if !builder.class(owner).has(&leaf.name) {
+                builder.class(owner).set(leaf);
+            }
             continue;
         }
-        let owner_repeat = repeats
-            .iter()
-            .rev()
-            .find(|(_, alias)| parts[0] == alias.as_str());
-        let leaf = PropDef {
-            name: (naming.prop)(parts[parts.len() - 1]),
-            type_: cs_type(field.kind).to_string(),
-            list: false,
-        };
+        let head = path.split_once('.').map(|(head, _)| head);
+        let owner_repeat = head.and_then(|head| {
+            repeats
+                .iter()
+                .rev()
+                .find(|(_, alias)| head == alias.as_str())
+        });
         match owner_repeat {
             Some((_, alias)) => {
-                let rel = &field.path[alias.len() + 1..];
+                let Some((_, rel)) = path.split_once('.') else {
+                    continue;
+                };
+                if rel.is_empty() {
+                    continue;
+                }
+                let leaf_name = rel.rsplit('.').next().unwrap_or(rel);
+                if leaf_name.is_empty() {
+                    continue;
+                }
+                let leaf = PropDef {
+                    name: (naming.prop)(leaf_name),
+                    type_: cs_type(field.kind).to_string(),
+                    list: false,
+                };
                 let class_index = builder.get_or_create(&(naming.class)(alias));
                 let owner = builder.owner_for(class_index, rel);
                 if !builder.class(owner).has(&leaf.name) {
@@ -236,7 +289,16 @@ pub fn build_model_named(document: &ExportDocument, naming: &'static Naming) -> 
                 }
             }
             None => {
-                let owner = builder.owner_for(root, &field.path);
+                let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                let leaf = PropDef {
+                    name: (naming.prop)(parts[parts.len() - 1]),
+                    type_: cs_type(field.kind).to_string(),
+                    list: false,
+                };
+                let owner = builder.owner_for(root, &path);
                 if !builder.class(owner).has(&leaf.name) {
                     builder.class(owner).set(leaf);
                 }
@@ -245,6 +307,27 @@ pub fn build_model_named(document: &ExportDocument, naming: &'static Naming) -> 
     }
 
     builder.classes
+}
+
+/// The catalog field whose exact path (or exact declared model path) matches
+/// a template binding. Formula catalog entries (`@Name`) are non-bindable and
+/// never reach the model.
+fn field_for_path<'a>(document: &'a ExportDocument, path: &str) -> Option<&'a ExportField> {
+    let lookup = match split_first_row_path(path) {
+        Some((prefix, rest)) => format!("{prefix}.{rest}"),
+        None => path.to_string(),
+    };
+    if let Some(field) = document
+        .fields
+        .iter()
+        .find(|field| !field.is_formula() && field.path == lookup)
+    {
+        return Some(field);
+    }
+    document
+        .fields
+        .iter()
+        .find(|field| !field.is_formula() && field.model_path.as_deref() == Some(lookup.as_str()))
 }
 
 pub fn build_model(document: &ExportDocument) -> Vec<ClassDef> {

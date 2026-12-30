@@ -65,9 +65,12 @@ There are two paths, both first-class:
   dataset descriptor with **rpt-studio: Import Data Model**. The **Data model**
   view shows sources and fields; click a leaf to insert a bound Field block, or
   right-click to bind the selected Field block. See [Data model](data-model.md).
-- **Declared fields** — the **Data & bindings** view lists the fields the
-  report already declares. Click a field to insert a bound Field block;
-  right-click to bind the selected Field, Checkbox or Barcode block.
+- **Declared fields** — the **Bindings** view lists the fields the report
+  already declares. Click a field to insert a bound Field block; right-click to
+  bind the selected Field, Checkbox or Barcode block.
+- **Legacy report** — after importing a report whose bindings point at legacy
+  tables, **rpt-studio: Map Report to Data Model…** rebinds it onto a target
+  model (see [Data model](data-model.md)).
 
 A Field block without a path renders as a placeholder in the preview and shows
 a validation warning. Bind it before exporting.
@@ -120,9 +123,31 @@ runtime under `export/runtime/`. See [Export](export.md).
 
 The data view and the preview read `sample-data.json` beside the report. Use
 **rpt-studio: Edit Sample Data** to create or edit it. If the report has a data
-model, **Generate Sample Data from Model** produces a deterministic sample. The
+model, **Generate Sample Data from Model** produces a deterministic sample. In a
+project, the shared sample lives at `[data] sample_data` (default
+`sample-data.json`) and the precedence is report override > project sample >
+model-generated sample (see [Project configuration](../PROJECT-CONFIG.md)). The
 file is preview data, not template content; it is never embedded in the `.rpts`
 manifest.
+
+## 9. Sidebar layouts
+
+**rpt-studio: Choose Sidebar Layout** switches the rpt-studio sidebar between
+four presets:
+
+- **Author** (default) — Toolbox, Outline, Bindings (with a working reportset),
+  Data model (when the report has a model), Props (with a selection) and Losses
+  (when the report has losses).
+- **Import-Migrate** — Losses, Problems, Batch runs and Actions for reviewing
+  legacy conversions.
+- **Data** — Data model, Bindings (with a working reportset) and Losses (when
+  present).
+- **All** — every view; VS Code's own view customization still applies.
+
+`rpt-studio.toml` diagnostics also appear in VS Code's native **Problems**
+panel. The rpt-studio **Problems** view is available in Import-Migrate/All;
+when it is hidden (Author/Data), **Validate Bindings** opens the native Problems
+panel.
 
 ## What next
 

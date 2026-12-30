@@ -8,6 +8,15 @@ import * as vscode from "vscode";
 import type { ProjectIR } from "./ir";
 import type { CoreFinding } from "./coreWasm";
 import type { LoadedReportset, ReportsetRef, SaveReportsetResult } from "./reportset";
+import { restoreLinkedModelRefs } from "./project/host";
+
+/** A reportset load augmented with its project context (D021 W5). */
+export interface DesignerDocumentLoad extends LoadedReportset {
+  /** Original workspace IR before `modelRef` materialization (kept for save). */
+  sourceIr?: ProjectIR;
+  /** Project shared sample fallback when the reportset has no sample-data. */
+  projectSample?: unknown;
+}
 
 /** The reportset operations the document needs (real impl in designerEditor). */
 export interface DesignerDocumentIo {
@@ -38,8 +47,9 @@ export interface DesignerDocumentView {
     ir: ProjectIR;
     assets: Record<string, string>;
     sampleData?: unknown;
+    projectSample?: unknown;
   }): void;
-  acceptSampleData(sampleData: unknown): void;
+  acceptSampleData(sampleData: unknown, projectSample?: unknown): void;
   /** D020 / WP33: the asset map changed (add/remove) without an IR edit. */
   acceptDocumentAssets?(assets: Record<string, string>): void;
 }
@@ -79,8 +89,12 @@ export function reconcileAction(
 export class DesignerDocument implements vscode.CustomDocument {
   public reportset: ReportsetRef;
   public ir: ProjectIR;
+  /** Workspace save form (original `modelRef` topology) before materialization. */
+  public sourceIr: ProjectIR;
   public assets: Record<string, string>;
   public sampleData?: unknown;
+  /** Project shared sample used only when the reportset has no sample-data. */
+  public projectSample?: unknown;
   public manifestText?: string;
   public migrated: boolean;
   /** Unknown v2 properties the reader warned about (D020 / WP40). */
@@ -104,10 +118,13 @@ export class DesignerDocument implements vscode.CustomDocument {
     loaded: LoadedReportset,
     private readonly io: DesignerDocumentIo
   ) {
+    const source = loaded as DesignerDocumentLoad;
     this.reportset = reportset;
     this.ir = loaded.ir;
+    this.sourceIr = source.sourceIr ?? loaded.ir;
     this.assets = loaded.assets;
     this.sampleData = loaded.sampleData;
+    this.projectSample = source.projectSample;
     this.manifestText = loaded.manifestText;
     this.migrated = loaded.migrated;
     this.unknownProperties = unknownPropertiesFrom(loaded.warnings);
@@ -151,11 +168,41 @@ export class DesignerDocument implements vscode.CustomDocument {
   }
 
   /** The on-disk `sample-data.json` changed: all views follow. */
-  public setSampleData(sampleData: unknown): void {
+  public setSampleData(
+    sampleData: unknown,
+    projectSample: unknown = this.projectSample
+  ): void {
     this.sampleData = sampleData;
+    this.projectSample = projectSample;
     for (const view of this.views) {
-      view.acceptSampleData(sampleData);
+      view.acceptSampleData(sampleData, projectSample);
     }
+  }
+
+  /** The project shared sample changed (or the report override was removed). */
+  public setProjectSample(projectSample: unknown): void {
+    this.projectSample = projectSample;
+    for (const view of this.views) {
+      view.acceptSampleData(this.sampleData, projectSample);
+    }
+  }
+
+  /** `true` when the document was loaded from a linked `modelRef` report. */
+  public hasLinkedModelRefs(): boolean {
+    return (this.sourceIr.dataSources ?? []).some(
+      (source) => (source as { modelRef?: unknown }).modelRef !== undefined
+    );
+  }
+
+  /**
+   * The workspace `.rpts` save form: linked sources keep `modelRef` and drop
+   * the materialized inline model; other edits are preserved. Sealed packs
+   * use the materialized `ir` instead (self-contained).
+   */
+  public workspaceIr(): ProjectIR {
+    return this.hasLinkedModelRefs()
+      ? restoreLinkedModelRefs(this.ir, this.sourceIr)
+      : this.ir;
   }
 
   /** D020 / WP33: one asset entered the reportset (copy/pick). The asset map
@@ -184,8 +231,10 @@ export class DesignerDocument implements vscode.CustomDocument {
     state: {
       reportset: ReportsetRef;
       ir: ProjectIR;
+      sourceIr?: ProjectIR;
       assets: Record<string, string>;
       sampleData?: unknown;
+      projectSample?: unknown;
       manifestText?: string;
       warnings?: CoreFinding[];
     },
@@ -193,8 +242,10 @@ export class DesignerDocument implements vscode.CustomDocument {
   ): void {
     this.reportset = state.reportset;
     this.ir = state.ir;
+    this.sourceIr = state.sourceIr ?? state.ir;
     this.assets = state.assets;
     this.sampleData = state.sampleData;
+    this.projectSample = state.projectSample;
     // Always replace the manifest text: a conversion that omits it must never
     // leave the pre-conversion text behind for the next save.
     this.manifestText = state.manifestText;
@@ -207,6 +258,7 @@ export class DesignerDocument implements vscode.CustomDocument {
         ir: this.ir,
         assets: this.assets,
         sampleData: this.sampleData,
+        projectSample: this.projectSample,
       });
     }
   }
@@ -214,19 +266,26 @@ export class DesignerDocument implements vscode.CustomDocument {
   /** Validate through the v2 core and write the canonical form. `force` writes
    * the live IR even when the host-side dirty flag disagrees with the tab. */
   public async save(force = false): Promise<SaveReportsetResult> {
+    const linked = this.hasLinkedModelRefs();
+    const sealed = this.reportset.form === "sealed";
+    // Workspace `.rpts` keeps `modelRef`; sealed packs materialize inline.
+    const saveIr = linked && !sealed ? this.workspaceIr() : this.ir;
     // A clean v2 document preserves its exact manifest bytes; an edited or
-    // migrated one must write the live IR (never stale legacy text).
+    // migrated one must write the live IR (never stale legacy text). A linked
+    // sealed manifest must be materialized (self-contained).
     const preserveText =
-      !force && !this.dirty && !this.migrated ? this.manifestText : undefined;
+      !force && !this.dirty && !this.migrated && !(linked && sealed)
+        ? this.manifestText
+        : undefined;
     const result = await this.io.save(
       this.reportset,
-      this.ir,
+      saveIr,
       this.assets,
       this.sampleData,
       preserveText
     );
     this.reportset = result.ref;
-    this.manifestText = preserveText ?? this.io.canonical(this.ir);
+    this.manifestText = preserveText ?? this.io.canonical(saveIr);
     this.savedSnapshot = JSON.stringify(this.ir);
     this.dirty = false;
     return result;
@@ -234,13 +293,15 @@ export class DesignerDocument implements vscode.CustomDocument {
 
   /** Reload from disk after `revertCustomDocument` (or an explicit command). */
   public async reload(): Promise<void> {
-    const loaded = await this.io.load(this.reportset);
+    const loaded = (await this.io.load(this.reportset)) as DesignerDocumentLoad;
     this.applyState(
       {
         reportset: loaded.ref,
         ir: loaded.ir,
+        sourceIr: loaded.sourceIr,
         assets: loaded.assets,
         sampleData: loaded.sampleData,
+        projectSample: loaded.projectSample,
         manifestText: loaded.manifestText,
         warnings: loaded.warnings,
       },
@@ -251,14 +312,19 @@ export class DesignerDocument implements vscode.CustomDocument {
 
   /** The `.rptz` hot-exit backup (manifest + assets + sample data). A dirty
    * draft is packed as its live JSON so an invalid draft still survives hot
-   * exit; save validates later. */
+   * exit; save validates later. Linked reports pack the materialized inline
+   * model (self-contained draft). */
   public async backup(): Promise<Uint8Array> {
+    const manifest =
+      this.dirty || this.hasLinkedModelRefs()
+        ? this.io.canonical(this.ir)
+        : this.manifestText;
     return this.io.pack(
       this.reportset,
       this.ir,
       this.assets,
       this.sampleData,
-      this.dirty ? JSON.stringify(this.ir) : this.manifestText
+      manifest
     );
   }
 

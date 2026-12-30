@@ -4,6 +4,68 @@ All notable changes to the rpt-studio VS Code extension are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-30
+
+Additive minor release: project workspaces with shared data models, exact-case
+engine semantics, persistent batch runs, mapping and formula authoring, plus
+layout parity and AI-assisted import tooling.
+
+### Added
+
+- Project workspaces (D021): `rpt-studio.toml` `[data] model_dir`/`sample_data`,
+  shared `<model_dir>/<id>.model.json` referenced by `dataSources[].modelRef`
+  (the inline model is materialized at `.rptz`/bundle boundaries), and persisted
+  table/field mappings in `<model_dir>/<id>.mapping.json`.
+- **Map Report to Data Model** command and mapping/rebind engine for mapping
+  legacy inline models to a shared project model.
+- Resumable batch runs: persistent `runs/<runId>/run.json` and incremental
+  `entries.jsonl`, collision-free output names, per-file worker isolation and
+  timeout, and the **Batch Runs** sidebar.
+- **Formulas** sidebar and Rhai formula editor; context-aware sidebar layouts
+  (**Author**, **Data**, **Import**, **All**).
+- AI-assisted import flow: offline deterministic heuristic solver, optional
+  OpenAI-compatible provider, validation/render/layout acceptance gate,
+  auditable JSON/Markdown reports, CLI `ai-import`, MCP `assisted_import_report`,
+  VS Code **AI-Assisted Import** command, and JSON-pointer `edit` loss patches.
+- `rpt-layout-parity` workspace crate and CLI comparing the original `.rpt`
+  layout (rpt-rs) with the converted `.rptz` layout (rpt-studio runtime), with
+  corpus reports and quality/verdict metrics; runtime `render_layout` and import
+  `source_context` WASM exports.
+- `rpt-studio.chooseLayout` command and `rpt-studio.ai.*` settings.
+
+### Changed
+
+- Engine path/key lookup is exact-case (D023); legacy importers with
+  case-insensitive source semantics (Crystal, FastReport, Stimulsoft VB/Basic)
+  canonicalize references to the declared model case at import, while RDL,
+  JRXML, BIRT, REPX and C#/Platform/JS/MRT stay exact-only. Existing converted
+  files with non-canonical bindings need re-import.
+- Root-array first-row evaluation (D022): non-numeric segments on a root array
+  select element 0 outside a Repeat; explicit numeric indices and Repeat aliases
+  are unchanged.
+- Crystal import canonicalization, loss copy for host-owned data connections,
+  and designer field placeholders now expose full path titles with scoped
+  clipping.
+- Docs: new AI-assisted import, layout parity, project workspace, batch and
+  mapping guides; MCP now exposes eight tools.
+
+### Fixed
+
+- Layout parity fixes: positioned text preserves leading/trailing spaces and
+  quarter-inch tab stops; `reportHeader` sits above `pageHeader` on the first
+  page; positioned repeats over empty collections render zero rows; Crystal
+  text falls back to `text.display`/`text.text` when paragraphs are empty.
+- Batch worker timeout when the extension host inherits `--inspect-brk`.
+- Attribute escaping in the webview renderers and Markdown table escaping in
+  diagnostics (CodeQL findings); config file reads use one descriptor.
+- Data model flyout stays closed on first load; field placeholders no longer
+  overlap adjacent columns.
+
+### Security
+
+- GitHub Actions pinned to full SHAs, CodeQL analysis for Rust/TypeScript/
+  Actions, and VS Marketplace trusted publishing.
+
 ## [0.2.1] - 2026-12-17
 
 Marketplace-ready packaging release: the extension README documents the VS Code

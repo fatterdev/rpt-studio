@@ -388,3 +388,107 @@ fn model_path_with_an_empty_segment_is_a_syntax_error() {
     let report = ir.validate_report();
     assert!(codes(&report).contains(&"field.model-path-syntax"));
 }
+
+// D021 / invariant 29: the project-scoped model reference is an additive
+// sibling of the inline model. Core validation is local and pure: it checks
+// the model id grammar and the inline xor modelRef rule; resolution against a
+// project is a host-level concern (`model.refUnresolved` / `model.refInvalid`).
+#[test]
+fn model_ref_round_trips_without_inline_model() {
+    let value = document(
+        json!({ "id": "orders", "kind": "sql", "modelRef": "dataset-deck-report" }),
+        json!([
+            { "path": "item.sku", "type": "string", "sourceId": "orders", "modelPath": "order.lines.sku" }
+        ]),
+    );
+    let ir = parse(value.clone());
+    assert_eq!(
+        ir.data_sources[0].model_ref.as_deref(),
+        Some("dataset-deck-report")
+    );
+    assert!(ir.data_sources[0].model.is_none());
+
+    let report = ir.validate_report();
+    assert!(report.errors.is_empty(), "{:?}", codes(&report));
+    assert!(!codes(&report).contains(&"field.model-path-no-model"));
+
+    let written = serde_json::to_value(&ir).expect("serialize");
+    assert_eq!(
+        written["dataSources"][0]["modelRef"],
+        json!("dataset-deck-report")
+    );
+    assert!(written["dataSources"][0].get("model").is_none());
+    let reparsed: v2::ProjectIr = serde_json::from_value(written).expect("reparse");
+    assert_eq!(reparsed, ir);
+}
+
+#[test]
+fn model_ref_rejects_invalid_ids() {
+    for model_ref in ["", "a/b", "a.b", "a b", "../escape", "model.json"] {
+        let value = document(
+            json!({ "id": "orders", "kind": "sql", "modelRef": model_ref }),
+            json!([]),
+        );
+        let ir = parse(value);
+        let report = ir.validate_report();
+        let entry = finding(&report, "model.refInvalid");
+        assert_eq!(entry.path.as_deref(), Some("/dataSources/0/modelRef"));
+        assert_eq!(entry.actual.as_deref(), Some(model_ref));
+    }
+}
+
+#[test]
+fn model_ref_accepts_the_id_grammar() {
+    for model_ref in ["dataset-deck-report", "orders", "DataSet_1", "A-B_c9"] {
+        let value = document(
+            json!({ "id": "orders", "kind": "sql", "modelRef": model_ref }),
+            json!([]),
+        );
+        let ir = parse(value);
+        let report = ir.validate_report();
+        assert!(
+            report.errors.is_empty(),
+            "{model_ref}: {:?}",
+            codes(&report)
+        );
+    }
+}
+
+#[test]
+fn model_and_model_ref_are_mutually_exclusive() {
+    let value = document(
+        json!({
+            "id": "orders",
+            "kind": "json",
+            "model": orders_model(),
+            "modelRef": "dataset-deck-report"
+        }),
+        json!([]),
+    );
+    let ir = parse(value);
+    let report = ir.validate_report();
+    let entry = finding(&report, "model.refInlineConflict");
+    assert_eq!(entry.path.as_deref(), Some("/dataSources/0/modelRef"));
+}
+
+#[test]
+fn an_absent_model_and_model_ref_is_legal() {
+    let value = document(json!({ "id": "orders", "kind": "json" }), json!([]));
+    let ir = parse(value);
+    let written = serde_json::to_value(&ir).expect("serialize");
+    assert!(written["dataSources"][0].get("model").is_none());
+    assert!(written["dataSources"][0].get("modelRef").is_none());
+    assert!(ir.validate_report().errors.is_empty());
+}
+
+#[test]
+fn semantic_view_exposes_a_model_ref() {
+    let value = document(
+        json!({ "id": "orders", "kind": "sql", "modelRef": "dataset-deck-report" }),
+        json!([]),
+    );
+    let ir = parse(value);
+    let view = v2::semantic_view(&ir, "orders", "file", 4);
+    assert_eq!(view["dataSources"][0]["modelRef"], "dataset-deck-report");
+    assert!(view["dataSources"][0].get("model").is_none());
+}

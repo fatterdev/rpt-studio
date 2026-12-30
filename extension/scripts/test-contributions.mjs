@@ -86,6 +86,29 @@ check(
 );
 check("display name resolves", localize(pkg.displayName) === "rpt-studio");
 
+// ── sidebar layout presets (W6) ──────────────────────────────────────────────
+check("chooseLayout command contributed", commands.has("rpt-studio.chooseLayout"));
+check(
+  "chooseLayout is available from the command palette",
+  !(contributes.menus?.commandPalette ?? []).some(
+    (m) => m.command === "rpt-studio.chooseLayout" && m.when === "false"
+  )
+);
+check(
+  "chooseLayout title is localized",
+  typeof nlsEn["command.chooseLayout"] === "string" &&
+    typeof nlsIt["command.chooseLayout"] === "string" &&
+    nlsEn["command.chooseLayout"] !== nlsIt["command.chooseLayout"]
+);
+check(
+  "chooseLayout is on the reportsets title",
+  (contributes.menus?.["view/title"] ?? []).some(
+    (m) =>
+      m.command === "rpt-studio.chooseLayout" &&
+      String(m.when).includes("rptStudio.reportsets")
+  )
+);
+
 // ── data-view toggle (WP24) ──────────────────────────────────────────────────
 check("toggleDataView command contributed", commands.has("rpt-studio.toggleDataView"));
 check("createProjectConfig command contributed", commands.has("rpt-studio.createProjectConfig"));
@@ -108,14 +131,15 @@ check(
   )
 );
 
-// ── data & bindings (WP27b) ─────────────────────────────────────────────────
+// ── bindings (WP27b) ────────────────────────────────────────────────────────
 const refsView = (contributes.views?.rptStudio ?? []).find(
   (v) => v.id === "rptStudio.refs"
 );
 check(
-  "refs view is named Data & bindings",
-  localize(refsView?.name) === "Data & bindings",
-  localize(refsView?.name)
+  "refs view is named Bindings (EN) / Associazioni (IT)",
+  localize(refsView?.name) === "Bindings" &&
+    nlsIt["view.refs"] === "Associazioni",
+  `${localize(refsView?.name)} / ${nlsIt["view.refs"]}`
 );
 check("insertField command contributed", commands.has("rpt-studio.insertField"));
 check("bindField command contributed", commands.has("rpt-studio.bindField"));
@@ -146,6 +170,12 @@ const problemsView = (contributes.views?.rptStudio ?? []).find(
   (v) => v.id === "rptStudio.problems"
 );
 check("problems view exists in the activity bar", !!problemsView);
+check(
+  "problems view is gated to Import-Migrate/All (native Problems panel stays available)",
+  typeof problemsView?.when === "string" &&
+    problemsView.when.includes("rptStudio.layout == import") &&
+    problemsView.when.includes("rptStudio.layout == all")
+);
 for (const command of [
   "rpt-studio.renameBlock",
   "rpt-studio.duplicateBlock",
@@ -168,6 +198,57 @@ check(
       String(m.when).includes("rptStudio.outline") &&
       String(m.when).includes("outlineBinding")
   )
+);
+
+// ── formulas section ────────────────────────────────────────────────────────
+const formulasView = (contributes.views?.rptStudio ?? []).find(
+  (v) => v.id === "rptStudio.formulas"
+);
+check("formulas view exists in the activity bar", !!formulasView);
+check(
+  "formulas view is named Formulas (EN) / Formule (IT)",
+  localize(formulasView?.name) === "Formulas" &&
+    nlsIt["view.formulas"] === "Formule",
+  `${localize(formulasView?.name)} / ${nlsIt["view.formulas"]}`
+);
+check(
+  "formulas view follows the W6 layout gate for a working reportset",
+  typeof formulasView?.when === "string" &&
+    formulasView.when.includes("rptStudio.layout == author") &&
+    formulasView.when.includes("rptStudio.layout == data") &&
+    formulasView.when.includes("rptStudio.layout == all") &&
+    formulasView.when.includes("rptStudio.hasWorkingReportset")
+);
+check("editFormula command contributed", commands.has("rpt-studio.editFormula"));
+check(
+  "editFormula is available from the command palette",
+  !(contributes.menus?.commandPalette ?? []).some(
+    (m) => m.command === "rpt-studio.editFormula" && m.when === "false"
+  )
+);
+check(
+  "editFormula title is localized",
+  typeof nlsEn["command.editFormula"] === "string" &&
+    typeof nlsIt["command.editFormula"] === "string" &&
+    nlsEn["command.editFormula"] !== nlsIt["command.editFormula"]
+);
+check(
+  "editFormula is on the formula expression items",
+  itemMenus.some(
+    (m) =>
+      m.command === "rpt-studio.editFormula" &&
+      String(m.when).includes("rptStudio.formulas") &&
+      String(m.when).includes("viewItem == formulaExpr")
+  )
+);
+const extensionSource = fs.readFileSync(
+  path.join(extRoot, "src", "extension.ts"),
+  "utf8"
+);
+check(
+  "extension registers the formulas view and editFormula command",
+  extensionSource.includes('"rptStudio.formulas"') &&
+    extensionSource.includes('"rpt-studio.editFormula"')
 );
 
 // ── data model explorer (D019 / DM3) ───────────────────────────────────────
@@ -250,6 +331,61 @@ check(
       entry.view === "rptStudio.dataModel" &&
       commandLinks(localize(entry.contents)).includes("rpt-studio.importDataModel")
   )
+);
+
+// ── report → data model mapping (W4) ────────────────────────────────────────
+check("mapToDataModel command contributed", commands.has("rpt-studio.mapToDataModel"));
+check(
+  "mapToDataModel is available from the command palette",
+  !(contributes.menus?.commandPalette ?? []).some(
+    (m) => m.command === "rpt-studio.mapToDataModel" && m.when === "false"
+  )
+);
+check(
+  "mapToDataModel is on the designer editor title",
+  (contributes.menus?.["editor/title"] ?? []).some(
+    (m) =>
+      m.command === "rpt-studio.mapToDataModel" &&
+      String(m.when).includes("activeCustomEditorId == rptStudio.designerEditor")
+  )
+);
+check(
+  "mapToDataModel is on the data model title",
+  titleMenus.some(
+    (m) =>
+      m.command === "rpt-studio.mapToDataModel" &&
+      String(m.when).includes("rptStudio.dataModel")
+  )
+);
+check(
+  "mapToDataModel title is localized",
+  typeof nlsEn["command.mapToDataModel"] === "string" &&
+    typeof nlsIt["command.mapToDataModel"] === "string" &&
+    nlsEn["command.mapToDataModel"] !== nlsIt["command.mapToDataModel"]
+);
+
+// ── batch runs (W3) ──────────────────────────────────────────────────────────
+const batchRunsView = (contributes.views?.rptStudio ?? []).find(
+  (v) => v.id === "rptStudio.batchRuns"
+);
+check("batch runs view exists in the activity bar", !!batchRunsView);
+check(
+  "batch runs view is named Batch runs (EN/IT)",
+  localize(batchRunsView?.name) === "Batch runs" &&
+    nlsIt["view.batchRuns"] === "Esecuzioni batch"
+);
+check("refreshBatchRuns command contributed", commands.has("rpt-studio.refreshBatchRuns"));
+check(
+  "refreshBatchRuns is on the batch runs title",
+  titleMenus.some(
+    (m) =>
+      m.command === "rpt-studio.refreshBatchRuns" &&
+      String(m.when).includes("rptStudio.batchRuns")
+  )
+);
+check(
+  "openBatchRun and openBatchEntry commands contributed",
+  commands.has("rpt-studio.openBatchRun") && commands.has("rpt-studio.openBatchEntry")
 );
 
 // ── custom editor (WP28a) ───────────────────────────────────────────────────

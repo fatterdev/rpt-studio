@@ -351,4 +351,64 @@ mod tests {
         // An invalid pattern is a raw fallback, never a panic.
         assert_eq!(eval("format_value(\"x\", \"not a pattern\")"), json!("x"));
     }
+
+    #[test]
+    fn cursor_field_path_requires_exact_case() {
+        let data = json!({
+            "Customer": { "Name": "Ada", "Order Total": 42 },
+            "items": [{ "SKU": "A-1", "Qty": 3 }]
+        });
+        let mut engine = ExprEngine::new();
+        let cursor = Cursor::new(&data);
+        assert_eq!(
+            engine
+                .eval_source("field(\"Customer.Name\")", &cursor)
+                .unwrap(),
+            json!("Ada")
+        );
+        assert_eq!(
+            engine
+                .eval_source("field(\"Customer.Order Total\")", &cursor)
+                .unwrap(),
+            json!(42)
+        );
+        assert_eq!(
+            engine
+                .eval_source("field(\"customer.name\")", &cursor)
+                .unwrap(),
+            json!(null)
+        );
+        // Loop row fields use the same exact key mapping.
+        let row = json!({ "SKU": "A-1", "Qty": 3 });
+        let scoped_cursor = Cursor::new(&data);
+        scoped_cursor.with_scopes(vec![("item".to_string(), std::rc::Rc::new(row))]);
+        assert_eq!(
+            engine
+                .eval_source("field(\"item.Qty\")", &scoped_cursor)
+                .unwrap(),
+            json!(3)
+        );
+        assert_eq!(
+            engine
+                .eval_source("field(\"item.qty\")", &scoped_cursor)
+                .unwrap(),
+            json!(null)
+        );
+
+        // Case-mismatched paths do not resolve; an exact key wins.
+        let variants = json!({ "Customer": { "Name": "Ada" }, "customer": { "Name": "Grace" } });
+        let cursor = Cursor::new(&variants);
+        assert_eq!(
+            engine
+                .eval_source("field(\"CUSTOMER.name\")", &cursor)
+                .unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            engine
+                .eval_source("field(\"customer.Name\")", &cursor)
+                .unwrap(),
+            json!("Grace")
+        );
+    }
 }

@@ -73,7 +73,7 @@ steps above (details in the [implementation guide](docs/IMPLEMENTATION.md) §16)
 4. **rpt-studio: Preview (Paged.js)** for paginated print output; the **Logs** tab shows stages, timings and diagnostics.
 5. **rpt-studio: Export As…** to generate Handlebars / Razor / Liquid / Vue templates — or **Bundle Runtime** (offline, with **Verify Runtime Bundle**) and **Build All** for a static `export/site/` with an index and optional PDFs.
 
-Working from legacy reports? **rpt-studio: Import Crystal Report (.rpt)** (or `.rdl`, `.jrxml`, `.rptdesign`, `.frx`, `.mrt`, `.repx`) pulls them into IR — with a full loss ledger: browse it in the **Losses** sidebar (filter, jump, resolve with the row's capability) and read the deterministic `loss-ledger.md` beside the project. **Batch Import / Export / Convert** handle whole folders.
+Working from legacy reports? **rpt-studio: Import Crystal Report (.rpt)** (or `.rdl`, `.jrxml`, `.rptdesign`, `.frx`, `.mrt`, `.repx`) pulls them into IR - with a full loss ledger: browse it in the **Losses** sidebar (filter, jump, resolve with the row's capability) and read the deterministic `loss-ledger.md` beside the project. **Batch Import / Export / Convert** handle whole folders. **AI-Assisted Import** can repair remaining open losses with an offline heuristic loop or an optional OpenAI-compatible model, and the `rpt-layout-parity` CLI compares converted layouts against the original `.rpt`.
 
 ## Repo layout
 
@@ -97,6 +97,7 @@ docs/                       Specs and product decisions
 - [Architecture](docs/ARCHITECTURE.md) - IR, plugins, wasm facades
 - [.rpts format spec](docs/FORMAT.md) - the project file, contract + conformance tests
 - [Import catalog](docs/IMPORTS.md) / [Export catalog](docs/EXPORTS.md)
+- [AI-assisted import](docs/AI-ASSISTED-IMPORT.md) / [Layout parity harness](docs/LAYOUT-PARITY.md)
 - [Runtime](docs/RUNTIME.md) - client rendering, PDF writer
 - [MCP server](docs/MCP.md) - agent surface, tools and resources
 - [Security and privacy](docs/SECURITY.md) - CSP, host boundary, `.rptz` guards, redaction, SBOM
@@ -111,7 +112,7 @@ docs/                       Specs and product decisions
 
 ## Status
 
-MVP working and end-to-end tested (import → designer → export → runtime). The UI ships in **English and Italian**, the webviews pass an axe WCAG A/AA gate, and the print preview includes Print and Save PDF. v0.x, pre-marketplace: **0.2 is the first published release**; expect churn in the IR schema until v1 (1.0 when the format and the runtime API are frozen). See the [roadmap](docs/ROADMAP.md).
+MVP working and end-to-end tested (import → designer → export → runtime). The UI ships in **English and Italian**, the webviews pass an axe WCAG A/AA gate, and the print preview includes Print and Save PDF. v0.x, pre-marketplace: **0.3 is the current release**; expect churn in the IR schema until v1 (1.0 when the format and the runtime API are frozen). See the [roadmap](docs/ROADMAP.md).
 
 **Coverage (D018):** every catalogued construct is either implemented end to end (designer, exporters, runtime) or `OutOfScope` for one of the four external boundaries; `Open` is a defect, never an accepted state. On the pinned corpus, **65 of 65** in-scope rows are closed (100%) - 68 catalog rows, 3 `OutOfScope`, zero `Open`; the gate is a Rust test (`crates/rpt-import-core/tests/fidelity.rs`) with no baseline. Decode decisions are typed diagnostics (capability rows), not coverage gaps, and no row is deleted to raise the percentage. The ledger rides in the `.rpts` file and `loss-ledger.md` projects it deterministically - full accounting and the per-row review in the [loss catalog](docs/LOSS-MAP.md).
 

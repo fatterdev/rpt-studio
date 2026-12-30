@@ -1432,3 +1432,451 @@ fn ce3_variables_and_visual_kinds_lower() {
     assert!(kinds.contains(&NodeKind::Sparkline), "{kinds:?}");
     assert!(kinds.contains(&NodeKind::Map), "{kinds:?}");
 }
+
+#[test]
+fn vb_script_language_canonicalizes_case_insensitive_references() {
+    // Stimulsoft docs: VB.NET report language makes names case-insensitive
+    // (C# makes them case-sensitive). The .mrt serializes the language in
+    // <ScriptLanguage>; VB references canonicalize to the declared source id
+    // and declared column case, sharing one fields[] entry per declared column.
+    let xml = wrap(
+        r#"<ScriptLanguage>VB</ScriptLanguage>
+        <ReportUnit>HundredthsOfInch</ReportUnit>
+        <Dictionary Ref="1" type="Dictionary" isKey="true">
+          <DataSources isList="true" count="1">
+            <OrderLines type="DataTableSource" isKey="true">
+              <Name>OrderLines</Name>
+              <Columns isList="true" count="4">
+                <value>CompanyName,System.String</value>
+                <value>Units,System.Int32</value>
+                <value>Region,System.String</value>
+                <value>Score,System.Int32</value>
+              </Columns>
+            </OrderLines>
+          </DataSources>
+          <Variables isList="true" count="1">
+            <Var1 type="StiVariable" isKey="true">
+              <Name>TitleVar</Name>
+              <Value>{orderlines.companyname}</Value>
+            </Var1>
+          </Variables>
+        </Dictionary>
+        <Pages isList="true" count="1">
+          <Page1 type="Page" isKey="true">
+            <PageWidth>850</PageWidth>
+            <PageHeight>1100</PageHeight>
+            <Margins>40,40,40,40</Margins>
+            <Components isList="true" count="3">
+              <DataBand1 type="DataBand" isKey="true">
+                <Name>Detail</Name>
+                <DataSourceName>orderlines</DataSourceName>
+                <Components isList="true" count="7">
+                  <Text1 type="Text" isKey="true"><Name>Company</Name><Text>{ORDERLINES.companyname}</Text></Text1>
+                  <Text2 type="Text" isKey="true"><Name>UnitsText</Name><Text>{orderlines.UNITS}</Text></Text2>
+                  <Text3 type="Text" isKey="true"><Name>TotalText</Name><Text>{Sum(orderlines.units)}</Text></Text3>
+                  <Text4 type="Text" isKey="true"><Name>VarText</Name><Text>{titlevar}</Text></Text4>
+                  <Gauge1 type="Gauge" isKey="true">
+                    <Name>Gauge1</Name>
+                    <Value>{orderlines.SCORE}</Value>
+                  </Gauge1>
+                  <Spark1 type="Sparkline" isKey="true">
+                    <Name>Spark1</Name>
+                    <Argument>{orderlines.REGION}</Argument>
+                    <Value>{ORDERLINES.units}</Value>
+                  </Spark1>
+                  <Chart1 type="Chart" isKey="true">
+                    <Name>Revenue</Name>
+                    <Series isList="true" count="1">
+                      <ClusteredColumnSeries1 type="ClusteredColumnSeries" isKey="true">
+                        <ValueDataColumn>orderlines.UNITS</ValueDataColumn>
+                        <ArgumentDataColumn>orderlines.region</ArgumentDataColumn>
+                      </ClusteredColumnSeries1>
+                    </Series>
+                  </Chart1>
+                </Components>
+              </DataBand1>
+              <GroupHeaderBand1 type="GroupHeaderBand" isKey="true">
+                <Name>GroupHeader1</Name>
+                <Condition>{orderlines.companyname}</Condition>
+                <Components isList="true" count="1">
+                  <Text5 type="Text" isKey="true"><Name>GroupText</Name><Text>Group</Text></Text5>
+                </Components>
+              </GroupHeaderBand1>
+              <PageFooterBand1 type="PageFooterBand" isKey="true">
+                <Name>Footer</Name>
+                <Components isList="true" count="1">
+                  <Text6 type="Text" isKey="true"><Name>Foot</Name><Text>{orderlines.companyname}</Text></Text6>
+                </Components>
+              </PageFooterBand1>
+            </Components>
+          </Page1>
+        </Pages>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.collection_path, "OrderLines");
+    assert_eq!(repeat.alias, "orderlines");
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "Company"),
+        Some("orderlines.CompanyName")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "UnitsText"),
+        Some("orderlines.Units")
+    );
+    // Root/page-band binding keeps the existing absolute Source.Column form,
+    // canonicalized to the declared id and declared column case.
+    assert_eq!(
+        common::node_data_path(&out.ir, "Foot"),
+        Some("OrderLines.CompanyName")
+    );
+
+    let gauge = common::node_by_id(&out.ir, "Gauge1").expect("gauge node");
+    assert_eq!(
+        gauge.gauge.as_ref().expect("gauge def").value_path,
+        "orderlines.Score"
+    );
+    let spark = common::node_by_id(&out.ir, "Spark1").expect("sparkline node");
+    let spark_def = spark.sparkline.as_ref().expect("sparkline def");
+    assert_eq!(spark_def.category_path, "orderlines.Region");
+    assert_eq!(spark_def.value_path, "orderlines.Units");
+    let chart = common::node_by_id(&out.ir, "Revenue").expect("chart node");
+    let chart_def = chart.chart.as_ref().expect("chart def");
+    assert_eq!(chart_def.category_path, "orderlines.Region");
+    assert_eq!(chart_def.series.len(), 1);
+    assert_eq!(chart_def.series[0].path, "orderlines.Units");
+
+    assert_eq!(repeat.groups.len(), 1);
+    assert_eq!(repeat.groups[0].key_path, "OrderLines.CompanyName");
+    assert_eq!(out.ir.totals.len(), 1);
+    assert_eq!(out.ir.totals[0].field_path, "OrderLines.Units");
+
+    // One canonical catalog entry for the declared column across detail,
+    // group and page-footer references; no lowercase duplicates.
+    let company_fields: Vec<_> = out
+        .ir
+        .fields
+        .iter()
+        .filter(|field| field.path.eq_ignore_ascii_case("orderlines.CompanyName"))
+        .collect();
+    assert_eq!(company_fields.len(), 1, "{:?}", out.ir.fields);
+    assert_eq!(company_fields[0].path, "orderlines.CompanyName");
+    assert_eq!(company_fields[0].source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(
+        company_fields[0].model_path.as_deref(),
+        Some("OrderLines.CompanyName")
+    );
+    assert!(
+        out.ir
+            .fields
+            .iter()
+            .all(|field| field.path != "orderlines.companyname"
+                && field.path != "OrderLines.CompanyName"),
+        "{:?}",
+        out.ir.fields
+    );
+
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "OrderLines")
+        .expect("declared source");
+    let columns: Vec<&str> = source
+        .model
+        .as_ref()
+        .expect("model")
+        .root
+        .item
+        .as_ref()
+        .expect("row")
+        .children
+        .as_ref()
+        .expect("columns")
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(columns, vec!["CompanyName", "Units", "Region", "Score"]);
+
+    let variable = out
+        .ir
+        .variables
+        .iter()
+        .find(|variable| variable.name == "TitleVar")
+        .expect("variable definition");
+    assert!(
+        variable
+            .expr
+            .source
+            .contains("field(\"OrderLines.CompanyName\")"),
+        "{:?}",
+        variable.expr
+    );
+    let var_node = common::node_by_id(&out.ir, "VarText").expect("variable usage node");
+    let var_script = var_node
+        .data
+        .as_ref()
+        .and_then(|data| data.expr.as_ref())
+        .map(|expr| expr.source.as_str())
+        .expect("variable script binding");
+    assert!(
+        var_script.contains("variable(\"TitleVar\")"),
+        "{var_script}"
+    );
+}
+
+#[test]
+fn csharp_script_language_keeps_case_sensitive_references() {
+    // C# is Stimulsoft's default and exact: a case-mismatched column or source
+    // reference is never silently mapped onto a declaration; it stays a
+    // usage-declared/unresolved path (IR remains exact-canonical).
+    let xml = wrap(
+        r#"<ScriptLanguage>CSharp</ScriptLanguage>
+        <ReportUnit>HundredthsOfInch</ReportUnit>
+        <Dictionary Ref="1" type="Dictionary" isKey="true">
+          <DataSources isList="true" count="1">
+            <Customers type="DataTableSource" isKey="true">
+              <Name>Customers</Name>
+              <Columns isList="true" count="2">
+                <value>CompanyName,System.String</value>
+                <value>Units,System.Int32</value>
+              </Columns>
+            </Customers>
+          </DataSources>
+        </Dictionary>
+        <Pages isList="true" count="1">
+          <Page1 type="Page" isKey="true">
+            <PageWidth>850</PageWidth>
+            <PageHeight>1100</PageHeight>
+            <Margins>40,40,40,40</Margins>
+            <Components isList="true" count="4">
+              <GroupHeaderBand1 type="GroupHeaderBand" isKey="true">
+                <Name>GroupHeader1</Name>
+                <Condition>{Customers.companyname}</Condition>
+                <Components isList="true" count="1">
+                  <Text1 type="Text" isKey="true"><Name>GroupText</Name><Text>Group</Text></Text1>
+                </Components>
+              </GroupHeaderBand1>
+              <DataBand1 type="DataBand" isKey="true">
+                <Name>Detail</Name>
+                <DataSourceName>Customers</DataSourceName>
+                <Components isList="true" count="4">
+                  <Text2 type="Text" isKey="true"><Name>Exact</Name><Text>{Customers.CompanyName}</Text></Text2>
+                  <Text3 type="Text" isKey="true"><Name>Mismatch</Name><Text>{Customers.companyname}</Text></Text3>
+                  <Text4 type="Text" isKey="true"><Name>TotalText</Name><Text>{Sum(Customers.units)}</Text></Text4>
+                  <Text7 type="Text" isKey="true"><Name>OwnBandMismatch</Name><Text>{customers.CompanyName}</Text></Text7>
+                </Components>
+              </DataBand1>
+              <DataBand2 type="DataBand" isKey="true">
+                <Name>MismatchBand</Name>
+                <DataSourceName>customers</DataSourceName>
+                <Components isList="true" count="1">
+                  <Text5 type="Text" isKey="true"><Name>LowerBandText</Name><Text>{customers.CompanyName}</Text></Text5>
+                </Components>
+              </DataBand2>
+              <PageFooterBand1 type="PageFooterBand" isKey="true">
+                <Name>Footer</Name>
+                <Components isList="true" count="1">
+                  <Text6 type="Text" isKey="true"><Name>RootMismatch</Name><Text>{CUSTOMERS.CompanyName}</Text></Text6>
+                </Components>
+              </PageFooterBand1>
+            </Components>
+          </Page1>
+        </Pages>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "Exact"),
+        Some("customers.CompanyName")
+    );
+    // The mismatched column is usage-declared under its authored case, not
+    // canonicalized to the declared CompanyName.
+    assert_eq!(
+        common::node_data_path(&out.ir, "Mismatch"),
+        Some("customers.companyname")
+    );
+    // A case-mismatched source head inside its own DataBand is NOT stripped:
+    // the synthesized lowercase loop alias must not mask a C# case mismatch.
+    assert_eq!(
+        common::node_data_path(&out.ir, "OwnBandMismatch"),
+        Some("customers.customers.CompanyName")
+    );
+    assert_ne!(
+        common::node_data_path(&out.ir, "OwnBandMismatch"),
+        Some("customers.CompanyName")
+    );
+    let exact_field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "customers.CompanyName")
+        .expect("exact declared field");
+    assert_eq!(
+        exact_field.model_path.as_deref(),
+        Some("Customers.CompanyName")
+    );
+    let mismatched_field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "customers.companyname")
+        .expect("usage-declared case variant");
+    assert_eq!(mismatched_field.source_id.as_deref(), Some("Customers"));
+    assert_eq!(
+        mismatched_field.model_path.as_deref(),
+        Some("Customers.companyname")
+    );
+
+    // Totals keep the authored mismatched column spelling.
+    assert_eq!(out.ir.totals.len(), 1);
+    assert_eq!(out.ir.totals[0].field_path, "Customers.units");
+
+    // The group condition keeps the mismatched column spelling too.
+    let detail = common::repeat(&out.ir, "Detail").expect("detail repeat");
+    assert_eq!(detail.groups.len(), 1);
+    assert_eq!(detail.groups[0].key_path, "Customers.companyname");
+
+    // A case-mismatched DataMember is not mapped onto Customers; it declares
+    // its own source with its own alias.
+    let lower = common::repeat(&out.ir, "MismatchBand").expect("mismatch band repeat");
+    assert_eq!(lower.collection_path, "customers");
+    assert_ne!(lower.collection_path, "Customers");
+    assert_eq!(lower.alias, "customers2");
+    assert_eq!(
+        common::node_data_path(&out.ir, "LowerBandText"),
+        Some("customers2.CompanyName")
+    );
+
+    // A case-mismatched root source head stays verbatim (no declared source
+    // resolution and no silent canonicalization).
+    assert_eq!(
+        common::node_data_path(&out.ir, "RootMismatch"),
+        Some("CUSTOMERS.CompanyName")
+    );
+    let root_field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "CUSTOMERS.CompanyName")
+        .expect("unresolved root field");
+    assert!(root_field.source_id.is_none());
+    assert!(root_field.model_path.is_none());
+}
+
+#[test]
+fn vb_script_language_refuses_case_only_column_ambiguity() {
+    // Exact matches win; when two declarations differ only by case and the
+    // reference matches neither exactly, VB resolution refuses to guess.
+    let xml = wrap(
+        r#"<ScriptLanguage>VB</ScriptLanguage>
+        <ReportUnit>HundredthsOfInch</ReportUnit>
+        <Dictionary Ref="1" type="Dictionary" isKey="true">
+          <DataSources isList="true" count="1">
+            <Orders type="DataTableSource" isKey="true">
+              <Name>Orders</Name>
+              <Columns isList="true" count="2">
+                <value>Name,System.String</value>
+                <value>name,System.String</value>
+              </Columns>
+            </Orders>
+          </DataSources>
+        </Dictionary>
+        <Pages isList="true" count="1">
+          <Page1 type="Page" isKey="true">
+            <PageWidth>850</PageWidth>
+            <PageHeight>1100</PageHeight>
+            <Margins>40,40,40,40</Margins>
+            <Components isList="true" count="1">
+              <DataBand1 type="DataBand" isKey="true">
+                <Name>Detail</Name>
+                <DataSourceName>ORDERS</DataSourceName>
+                <Components isList="true" count="3">
+                  <Text1 type="Text" isKey="true"><Name>Ambiguous</Name><Text>{orders.NAME}</Text></Text1>
+                  <Text2 type="Text" isKey="true"><Name>ExactUpper</Name><Text>{orders.Name}</Text></Text2>
+                  <Text3 type="Text" isKey="true"><Name>ExactLower</Name><Text>{orders.name}</Text></Text3>
+                </Components>
+              </DataBand1>
+            </Components>
+          </Page1>
+        </Pages>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactUpper"),
+        Some("orders.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactLower"),
+        Some("orders.name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "Ambiguous"),
+        Some("orders.NAME")
+    );
+    let ambiguous = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "orders.NAME")
+        .expect("unresolved ambiguous field");
+    assert!(ambiguous.source_id.is_none());
+    assert!(ambiguous.model_path.is_none());
+    let diagnostic = out
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "decode.field-ambiguous")
+        .expect("ambiguous reference emits a typed diagnostic");
+    assert_eq!(diagnostic.source_ref, "orders.NAME");
+    assert_eq!(
+        diagnostic.severity,
+        rpt_import_core::DiagnosticSeverity::Warning
+    );
+    assert!(
+        diagnostic.message.contains("ambiguous"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        out.ir.losses.iter().all(|loss| {
+            !loss.catalog_id.contains("ambiguous") && !loss.catalog_id.starts_with("loss.decode")
+        }),
+        "{:?}",
+        out.ir.losses
+    );
+    assert!(
+        out.ir
+            .fields
+            .iter()
+            .all(|field| field.model_path.as_deref() != Some("Orders.NAME")),
+        "{:?}",
+        out.ir.fields
+    );
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Orders")
+        .expect("declared source");
+    let columns: Vec<&str> = source
+        .model
+        .as_ref()
+        .expect("model")
+        .root
+        .item
+        .as_ref()
+        .expect("row")
+        .children
+        .as_ref()
+        .expect("columns")
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(columns, vec!["Name", "name"]);
+}

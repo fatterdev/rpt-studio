@@ -313,6 +313,70 @@ function fixture() {
   check("format: boolean", ledger.checkFormatPattern("boolean", "yesNo"));
 }
 
+// --- edit patch (AI-assisted loss resolution) -------------------------------
+{
+  const editIr = fixture();
+  editIr.losses.push({
+    catalogId: "loss.kind.image",
+    status: "open",
+    sourceRef: "Picture4",
+    occurrenceId: "edit-occurrence-1",
+    message: "picture payload is not embeddable",
+    nodeIds: [],
+  });
+  const patch = {
+    kind: "edit",
+    summary: "Annotate the unsupported picture placement",
+    ops: [
+      { op: "set", path: "/document/children/1/notes", value: "AI: payload not embeddable" },
+      { op: "set", path: "/meta/description", value: "annotated" },
+    ],
+  };
+  const resolved = ledger.resolveLossEntry(editIr, "edit-occurrence-1", patch);
+  check("edit patch: resolveLossEntry accepts an edit patch", resolved.ok === true);
+  check(
+    "edit patch: the loss leaves losses[]",
+    !editIr.losses.some((entry) => entry.occurrenceId === "edit-occurrence-1")
+  );
+  check(
+    "edit patch: the decision is recorded with the edit patch",
+    editIr.decisions.length === 1 && editIr.decisions[0].patch.kind === "edit"
+  );
+  check(
+    "edit patch: the edits landed in the document",
+    editIr.document.children[1].notes === "AI: payload not embeddable" &&
+      editIr.meta.description === "annotated"
+  );
+  check(
+    "edit patch: decisionApplies is true and the state is applied",
+    ledger.decisionApplies(editIr, editIr.decisions[0]) === true &&
+      ledger.decisionState(editIr, editIr.decisions[0]) === "applied"
+  );
+  const replayed = ledger.reapplyLossDecisions(fixture(), editIr.decisions);
+  check(
+    "edit patch: re-import replay keeps the decision",
+    replayed.decisions.length === 1 && replayed.decisions[0].patch.kind === "edit"
+  );
+  const bad = fixture();
+  bad.losses.push({
+    catalogId: "loss.kind.image",
+    status: "open",
+    sourceRef: "Picture5",
+    occurrenceId: "edit-occurrence-2",
+    nodeIds: [],
+  });
+  const rejected = ledger.resolveLossEntry(bad, "edit-occurrence-2", {
+    kind: "edit",
+    summary: "bad pointer",
+    ops: [{ op: "set", path: "document/children/0/notes", value: "x" }],
+  });
+  check("edit patch: a malformed pointer is rejected", rejected.ok === false);
+  check(
+    "edit patch: rejected edit leaves the loss in place",
+    bad.losses.some((entry) => entry.occurrenceId === "edit-occurrence-2")
+  );
+}
+
 // --- compile gate (the resolve script patches) ------------------------------
 {
   const importWasm = require(path.join(extRoot, "vendor", "rpt-import", "rpt-import.js"));

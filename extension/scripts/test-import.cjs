@@ -177,6 +177,27 @@ if (!fs.existsSync(crystalSample)) {
       ),
     "ir: decoded table schema projects into the source model"
   );
+  // Crystal resolves table/field references case-insensitively, but the IR is
+  // case-sensitive: every table-headed binding must name a declared model root
+  // or an enclosing repeat alias with the declared case (no lowercase aliases
+  // at report scope).
+  const modelRoots = new Set(modeled.map((source) => source.model.root.name));
+  const repeatAliases = new Set(repeatNodes(out.ir).map((node) => node.repeat.alias));
+  const tableHeads = (out.ir.fields || [])
+    .filter((field) => field.sourceId && field.modelPath)
+    .map((field) => field.modelPath.split(".")[0]);
+  const badBindings = dataPaths(out.ir).filter((binding) => {
+    const head = binding.split(".")[0];
+    return (
+      tableHeads.some((root) => root.toLowerCase() === head.toLowerCase()) &&
+      !modelRoots.has(head) &&
+      !repeatAliases.has(head)
+    );
+  });
+  check(
+    badBindings.length === 0,
+    `ir: table bindings use declared model case or a repeat alias (${badBindings.slice(0, 3).join(", ")})`
+  );
 }
 
 // --- RDL (committed neutral sample) -----------------------------------------

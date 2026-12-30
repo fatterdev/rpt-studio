@@ -28,8 +28,221 @@ use crate::resolve::ResolvedNode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportField {
     pub path: String,
+    /// Absolute model path when the document declares a neutral data model
+    /// (D019). Exporters are case-sensitive: this exact path is matched
+    /// structurally against template bindings (never case-folded).
+    pub model_path: Option<String>,
     pub kind: FieldType,
     pub label: Option<String>,
+}
+
+impl ExportField {
+    /// `true` for a non-bindable formula catalog entry (`@Name`): Crystal
+    /// formulas lower to script bindings (`rs-expr`) and are never data keys
+    /// or model properties. Parameter declarations (`?Name`) stay bindable.
+    pub fn is_formula(&self) -> bool {
+        self.path.starts_with('@')
+    }
+}
+
+/// Splits a first-row access path (`orders[0].qty`) into its collection prefix
+/// and the item-relative rest (`orders`, `qty`). Returns `None` for ordinary
+/// dotted paths.
+pub(crate) fn split_first_row_path(path: &str) -> Option<(&str, &str)> {
+    let index = path.find("[0].")?;
+    let prefix = &path[..index];
+    let rest = &path[index + 4..];
+    (!prefix.is_empty() && !rest.is_empty()).then_some((prefix, rest))
+}
+
+pub(crate) fn path_after_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(prefix)?.strip_prefix('.')?;
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// D022: a root-scope binding into a repeated collection (`Collection.Column`)
+/// becomes an explicit first-row access (`Collection[0].Column`) so Handlebars,
+/// Liquid, Razor, Vue and the list-typed model agree. Bindings inside a repeat
+/// stay authored/alias-relative and are never rewritten.
+fn first_row_path(path: &str, repeats: &[ExportRepeat]) -> Option<String> {
+    for repeat in repeats {
+        for prefix in [&repeat.collection_path, &repeat.alias] {
+            if let Some(rest) = path_after_prefix(path, prefix) {
+                return Some(format!("{prefix}[0].{rest}"));
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_first_row_node(node: &mut ResolvedNode, repeats: &[ExportRepeat], inside_repeat: bool) {
+    let rewrite = |path: &mut Option<String>| {
+        if inside_repeat {
+            return;
+        }
+        if let Some(value) = path.as_deref()
+            && let Some(rewritten) = first_row_path(value, repeats)
+        {
+            *path = Some(rewritten);
+        }
+    };
+    match node {
+        ResolvedNode::Section { children, .. } => {
+            for child in children {
+                rewrite_first_row_node(child, repeats, inside_repeat);
+            }
+        }
+        ResolvedNode::Conditional {
+            condition,
+            children,
+            ..
+        } => {
+            if let Some(condition) = condition
+                && !inside_repeat
+                && let Some(rewritten) = first_row_path(&condition.field_path, repeats)
+            {
+                condition.field_path = rewritten;
+            }
+            for child in children {
+                rewrite_first_row_node(child, repeats, inside_repeat);
+            }
+        }
+        ResolvedNode::Table { table, .. } => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    for child in &mut cell.children {
+                        rewrite_first_row_node(child, repeats, inside_repeat);
+                    }
+                }
+            }
+        }
+        ResolvedNode::Field { path, .. }
+        | ResolvedNode::Checkbox { path, .. }
+        | ResolvedNode::Barcode { path, .. } => rewrite(path),
+        ResolvedNode::Repeat {
+            groups, children, ..
+        } => {
+            for group in groups {
+                if let Some(band) = &mut group.header {
+                    rewrite_first_row_node(band, repeats, true);
+                }
+                if let Some(band) = &mut group.footer {
+                    rewrite_first_row_node(band, repeats, true);
+                }
+            }
+            for child in children {
+                rewrite_first_row_node(child, repeats, true);
+            }
+        }
+        ResolvedNode::Text { .. }
+        | ResolvedNode::Image { .. }
+        | ResolvedNode::Crosstab { .. }
+        | ResolvedNode::Chart { .. }
+        | ResolvedNode::Gauge { .. }
+        | ResolvedNode::Sparkline { .. }
+        | ResolvedNode::Map { .. } => {}
+    }
+}
+
+/// Collects the exact data paths referenced by the resolved document tree
+/// (field/checkbox/barcode bindings, conditions, runs and visual definitions).
+/// Paths are kept verbatim: exporters are case-sensitive and never canonicalize
+/// authored bindings.
+fn collect_resolved_paths(node: &ResolvedNode, out: &mut Vec<String>) {
+    fn push(out: &mut Vec<String>, path: &str) {
+        if !path.is_empty() && !out.iter().any(|existing| existing == path) {
+            out.push(path.to_string());
+        }
+    }
+    match node {
+        ResolvedNode::Section { children, .. } => {
+            for child in children {
+                collect_resolved_paths(child, out);
+            }
+        }
+        ResolvedNode::Conditional {
+            condition,
+            children,
+            ..
+        } => {
+            if let Some(condition) = condition {
+                push(out, &condition.field_path);
+            }
+            for child in children {
+                collect_resolved_paths(child, out);
+            }
+        }
+        ResolvedNode::Text { runs, .. } => {
+            if let Some(runs) = runs {
+                for run in runs {
+                    if let Some(path) = &run.field_path {
+                        push(out, path);
+                    }
+                }
+            }
+        }
+        ResolvedNode::Image { data_path, .. } => {
+            if let Some(path) = data_path {
+                push(out, path);
+            }
+        }
+        ResolvedNode::Table { table, .. } => {
+            for row in &table.rows {
+                for cell in &row.cells {
+                    for child in &cell.children {
+                        collect_resolved_paths(child, out);
+                    }
+                }
+            }
+        }
+        ResolvedNode::Field { path, .. }
+        | ResolvedNode::Checkbox { path, .. }
+        | ResolvedNode::Barcode { path, .. } => {
+            if let Some(path) = path {
+                push(out, path);
+            }
+        }
+        ResolvedNode::Crosstab { def, .. } => {
+            push(out, &def.row_key_path);
+            push(out, &def.col_key_path);
+            push(out, &def.measure_path);
+        }
+        ResolvedNode::Chart { def, .. } => {
+            push(out, &def.category_path);
+            for series in &def.series {
+                push(out, &series.path);
+            }
+        }
+        ResolvedNode::Gauge { def, .. } => push(out, &def.value_path),
+        ResolvedNode::Sparkline { def, .. } => {
+            push(out, &def.category_path);
+            push(out, &def.value_path);
+        }
+        ResolvedNode::Map { def, .. } => {
+            push(out, &def.regions_path);
+            push(out, &def.name_path);
+            push(out, &def.value_path);
+            push(out, &def.geometry_path);
+        }
+        ResolvedNode::Repeat {
+            groups, children, ..
+        } => {
+            for group in groups {
+                if let Some(band) = &group.header {
+                    collect_resolved_paths(band, out);
+                }
+                if let Some(band) = &group.footer {
+                    collect_resolved_paths(band, out);
+                }
+            }
+            for child in children {
+                collect_resolved_paths(child, out);
+            }
+        }
+    }
 }
 
 /// One iteration source, in exporter terms (`repeats[]` in v1, `node.repeat`
@@ -99,7 +312,7 @@ impl ExportDocument {
         let has_runs = resolved_has_dynamic_runs(&root);
         let mut style_when_nodes = std::collections::HashSet::new();
         crate::resolve::collect_style_when_ids(&root, &mut style_when_nodes);
-        Self {
+        let mut document = Self {
             meta_name: ir.meta.name.clone(),
             layout: ir.layout,
             page_setup: ir.page_setup.clone(),
@@ -108,6 +321,7 @@ impl ExportDocument {
                 .iter()
                 .map(|field| ExportField {
                     path: field.path.clone(),
+                    model_path: None,
                     kind: field.kind,
                     label: field.label.clone(),
                 })
@@ -139,7 +353,9 @@ impl ExportDocument {
             has_maps: false,
             has_formats,
             diagnostics: Vec::new(),
-        }
+        };
+        document.apply_first_row_bindings();
+        document
     }
 
     /// Builds the exporter input from a v2 document. `asset_bytes` carries the
@@ -165,7 +381,7 @@ impl ExportDocument {
         let has_runs = resolved_has_dynamic_runs(&root);
         let mut style_when_nodes = std::collections::HashSet::new();
         crate::resolve::collect_style_when_ids(&root, &mut style_when_nodes);
-        Self {
+        let mut document = Self {
             meta_name: ir.meta.name.clone(),
             layout: ir.layout,
             page_setup: export_page_setup(&ir.page_setup),
@@ -174,6 +390,7 @@ impl ExportDocument {
                 .iter()
                 .map(|field| ExportField {
                     path: field.path.clone(),
+                    model_path: field.model_path.clone(),
                     kind: export_field_type(&field.kind),
                     label: field.label.clone(),
                 })
@@ -200,7 +417,26 @@ impl ExportDocument {
             has_maps: !maps.maps.is_empty(),
             has_formats,
             diagnostics: v2_diagnostics(ir),
-        }
+        };
+        document.apply_first_row_bindings();
+        document
+    }
+
+    /// D022: rewrites root-scope bindings over a repeated collection to
+    /// explicit first-row access (`Collection[0].Column`). Repeat-scoped
+    /// bindings (inside a repeat node or group band) stay authored/alias
+    /// relative.
+    fn apply_first_row_bindings(&mut self) {
+        rewrite_first_row_node(&mut self.root, &self.repeats, false);
+    }
+
+    /// The exact data paths referenced by the resolved document tree, in
+    /// document order. The model and sample-data generators use these to match
+    /// template bindings verbatim (case-sensitive; no canonicalization).
+    pub(crate) fn resolved_binding_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_resolved_paths(&self.root, &mut out);
+        out
     }
 }
 

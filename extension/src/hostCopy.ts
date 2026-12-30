@@ -47,6 +47,33 @@ export const HOST_COPY = {
     it: "Elimina l'altro formato",
   },
 
+  // ── sidebar layout presets (W6) ──────────────────────────────────────────
+  layoutPickPlaceholder: {
+    en: "rpt-studio: choose sidebar layout",
+    it: "rpt-studio: scegli il layout della barra laterale",
+  },
+  layoutCurrent: { en: "current", it: "corrente" },
+  layoutAuthorLabel: { en: "Author", it: "Autore" },
+  layoutAuthorDescription: {
+    en: "Design reports: Toolbox, Outline, Bindings, Props and the data model when present",
+    it: "Progetta report: Strumenti, Struttura, Associazioni, Proprietà e modello dati quando presente",
+  },
+  layoutImportLabel: { en: "Import-Migrate", it: "Importa e migra" },
+  layoutImportDescription: {
+    en: "Import legacy reports and review losses, problems, actions and batch runs",
+    it: "Importa report legacy e controlla perdite, problemi, azioni ed esecuzioni batch",
+  },
+  layoutDataLabel: { en: "Data", it: "Dati" },
+  layoutDataDescription: {
+    en: "Work on the data model, bindings and losses",
+    it: "Lavora su modello dati, associazioni e perdite",
+  },
+  layoutAllLabel: { en: "All", it: "Tutto" },
+  layoutAllDescription: {
+    en: "Show every view (VS Code view customization still applies)",
+    it: "Mostra tutte le viste (la personalizzazione delle viste di VS Code resta attiva)",
+  },
+
   // ── image assets (D020 / WP33) ───────────────────────────────────────────
   assetChooseTitle: { en: "Choose an image", it: "Scegli un'immagine" },
   assetFilterImages: { en: "Images", it: "Immagini" },
@@ -95,6 +122,24 @@ export const HOST_COPY = {
   assetPdfUnsafe: {
     en: "rpt-studio: {format} images render in HTML but not in PDF. Use PNG, JPEG or BMP for PDF output.",
     it: "rpt-studio: le immagini {format} vengono visualizzate in HTML ma non nel PDF. Usa PNG, JPEG o BMP per il PDF.",
+  },
+
+  // ── project models and shared sample (D021 / W5) ────────────────────────
+  modelRefProblems: {
+    en: "rpt-studio: {reportset} has {count} project model reference problem(s) — {message}",
+    it: "rpt-studio: {reportset} ha {count} problema/i di riferimento al modello del progetto — {message}",
+  },
+  modelRefProblemsShort: {
+    en: "{count} project model reference problem(s): {message}",
+    it: "{count} problema/i di riferimento al modello del progetto: {message}",
+  },
+  projectSampleInvalid: {
+    en: "rpt-studio: the project shared sample data is invalid — {message}",
+    it: "rpt-studio: i dati di esempio condivisi del progetto non sono validi — {message}",
+  },
+  batchProjectCreated: {
+    en: "rpt-studio: created the project manifest in {path} (models/ and shared sample-data.json).",
+    it: "rpt-studio: creato il manifest di progetto in {path} (models/ e sample-data.json condiviso).",
   },
 
   // ── project configuration (D020 / WP34) ─────────────────────────────────
@@ -290,6 +335,22 @@ export const HOST_COPY = {
   importDoneClean: {
     en: "rpt-studio: imported {source} cleanly.",
     it: "rpt-studio: {source} importato senza perdite.",
+  },
+  aiImportProgress: {
+    en: "rpt-studio: AI-assisted import of {source}…",
+    it: "rpt-studio: importazione assistita AI di {source}…",
+  },
+  aiImportDone: {
+    en: "rpt-studio: AI-assisted import of {source} finished - {rounds} round(s), {resolved} loss(es) resolved, {open} open loss(es) left.",
+    it: "rpt-studio: importazione assistita AI di {source} completata - {rounds} ciclo/i, {resolved} perdita/e risolta/e, {open} perdita/e aperta/e rimasta/e.",
+  },
+  aiImportFailed: {
+    en: "rpt-studio: AI-assisted import failed - {message}",
+    it: "rpt-studio: importazione assistita AI non riuscita - {message}",
+  },
+  aiImportOpenReport: {
+    en: "Open AI import report",
+    it: "Apri report importazione AI",
   },
   importDoneWithLosses: {
     en: "rpt-studio: imported {source} with {count} loss note(s). See import-report.json for the full list.",
@@ -584,8 +645,8 @@ export const HOST_COPY = {
     it: " (annullato — report parziale scritto)",
   },
   batchSummary: {
-    en: "rpt-studio: batch {action} finished{cancelled} — {succeeded} succeeded, {skipped} skipped, {failed} failed.",
-    it: "rpt-studio: {action} batch terminata{cancelled} — {succeeded} riusciti, {skipped} saltati, {failed} non riusciti.",
+    en: "rpt-studio: batch {action} finished{cancelled} — {files} file(s): {succeeded} succeeded, {skipped} skipped, {failed} failed, {losses} loss(es).",
+    it: "rpt-studio: {action} batch terminata{cancelled} — {files} file: {succeeded} riusciti, {skipped} saltati, {failed} non riusciti, {losses} perdite.",
   },
   batchOpenReport: { en: "Open batch report", it: "Apri report batch" },
   batchActionImport: { en: "import", it: "importazione" },
@@ -604,7 +665,49 @@ export const HOST_COPY = {
     en: "rpt-studio: batch import",
     it: "rpt-studio: importazione batch",
   },
-  batchProgress: { en: "{name} ({index}/{total})", it: "{name} ({index}/{total})" },
+  batchProgress: {
+    en: "{name} ({index}/{total}) — {succeeded} ok, {failed} failed",
+    it: "{name} ({index}/{total}) — {succeeded} ok, {failed} non riusciti",
+  },
+  batchSourcePickerTitle: {
+    en: "rpt-studio: choose batch sources",
+    it: "rpt-studio: scegli le sorgenti del batch",
+  },
+  batchSelectFiles: { en: "Select files…", it: "Seleziona file…" },
+  batchSelectFilesDescription: {
+    en: "Pick one or more legacy report files",
+    it: "Scegli uno o più file di report legacy",
+  },
+  batchSelectFolder: { en: "Select folder…", it: "Seleziona cartella…" },
+  batchSelectFolderDescription: {
+    en: "Recursively include every supported report in the folder",
+    it: "Includi ricorsivamente ogni report supportato nella cartella",
+  },
+  batchFolderPickTitle: {
+    en: "rpt-studio: choose a folder of legacy reports",
+    it: "rpt-studio: scegli una cartella di report legacy",
+  },
+  batchNoSources: {
+    en: "rpt-studio: no supported legacy reports found in the selected folder.",
+    it: "rpt-studio: nessun report legacy supportato trovato nella cartella selezionata.",
+  },
+  batchResumeAction: {
+    en: "Resume previous run",
+    it: "Riprendi esecuzione precedente",
+  },
+  batchStartNewAction: { en: "Start a new run", it: "Avvia una nuova esecuzione" },
+  batchResumeOffer: {
+    en: "{action} — {count} completed file(s) will be skipped",
+    it: "{action} — {count} file già completati verranno saltati",
+  },
+  batchResumePlaceholder: {
+    en: "rpt-studio: resume the interrupted batch run?",
+    it: "rpt-studio: riprendere l'esecuzione batch interrotta?",
+  },
+  batchResumeIrMissing: {
+    en: "rpt-studio: cannot resume — the existing project IR is missing: {path}",
+    it: "rpt-studio: impossibile riprendere — manca l'IR del progetto esistente: {path}",
+  },
   batchNoImporter: {
     en: "no importer recognized this file",
     it: "nessun importatore ha riconosciuto questo file",
@@ -622,8 +725,8 @@ export const HOST_COPY = {
     it: "rpt-studio: esportazione batch",
   },
   batchProgressArrow: {
-    en: "{label} → {exporter} ({index}/{total})",
-    it: "{label} → {exporter} ({index}/{total})",
+    en: "{label} → {exporter} ({index}/{total}) — {succeeded} ok, {failed} failed",
+    it: "{label} → {exporter} ({index}/{total}) — {succeeded} ok, {failed} non riusciti",
   },
   batchConvertTitle: {
     en: "rpt-studio: batch convert legacy reports → templates",
@@ -950,6 +1053,121 @@ export const HOST_COPY = {
     en: "rpt-studio: could not apply data-model.json — {message}",
     it: "rpt-studio: impossibile applicare data-model.json — {message}",
   },
+
+  // ── report → data model mapping (W4) ─────────────────────────────────────
+  mapToDataModelNoDesigner: {
+    en: "rpt-studio: open a reportset in the designer first.",
+    it: "rpt-studio: apri prima un reportset nel designer.",
+  },
+  mapToDataModelPickTarget: {
+    en: "rpt-studio: choose the target data model",
+    it: "rpt-studio: scegli il modello dati di destinazione",
+  },
+  mapToDataModelImportOption: {
+    en: "Import model file…",
+    it: "Importa file di modello…",
+  },
+  mapToDataModelImportDescription: {
+    en: "JSON Schema, JSON, XSD, XML, CSV or TSV",
+    it: "JSON Schema, JSON, XSD, XML, CSV o TSV",
+  },
+  mapToDataModelInvalidSource: {
+    en: 'rpt-studio: the target data source id "{id}" is not valid. Use letters, digits, underscores or dashes.',
+    it: 'rpt-studio: l\'id dell\'origine dati di destinazione "{id}" non è valido. Usa lettere, cifre, underscore o trattini.',
+  },
+  mapToDataModelSummaryComplete: {
+    en: "rpt-studio: mapping complete — {mappedTables} table(s) and {mappedFields} field(s) mapped, {warnings} warning(s). Apply the mapping?",
+    it: "rpt-studio: mappatura completa — {mappedTables} tabella/e e {mappedFields} campo/i mappati, {warnings} avviso/i. Applicare la mappatura?",
+  },
+  mapToDataModelSummaryPartial: {
+    en: "rpt-studio: mapping is partial — {mappedTables} table(s) and {mappedFields} field(s) mapped, {unmappedSources} unmapped table(s), {unmappedFields} unmapped field(s), {ambiguous} ambiguous, {warnings} warning(s). Unmapped references keep their legacy sources. Apply the partial mapping?",
+    it: "rpt-studio: mappatura parziale — {mappedTables} tabella/e e {mappedFields} campo/i mappati, {unmappedSources} tabella/e non mappate, {unmappedFields} campo/i non mappati, {ambiguous} ambiguità, {warnings} avviso/i. I riferimenti non mappati mantengono le origini legacy. Applicare la mappatura parziale?",
+  },
+  mapToDataModelSummaryBlocked: {
+    en: "rpt-studio: mapping blocked by {errors} error(s) — {mappedTables} table(s) and {mappedFields} field(s) mapped, {unmappedSources} unmapped table(s), {unmappedFields} unmapped field(s), {ambiguous} ambiguous, {warnings} warning(s). {detail}",
+    it: "rpt-studio: mappatura bloccata da {errors} errore/i — {mappedTables} tabella/e e {mappedFields} campo/i mappati, {unmappedSources} tabella/e non mappate, {unmappedFields} campo/i non mappati, {ambiguous} ambiguità, {warnings} avviso/i. {detail}",
+  },
+  actionApplyMapping: { en: "Apply mapping", it: "Applica mappatura" },
+  actionApplyPartialMapping: {
+    en: "Apply partial mapping",
+    it: "Applica mappatura parziale",
+  },
+  undoMapToDataModel: {
+    en: "Map report to data model",
+    it: "Mappa report su modello dati",
+  },
+  mapToDataModelDone: {
+    en: "rpt-studio: report mapped to data model {source} — {mappedTables} table(s) and {mappedFields} field(s) mapped, {unmappedSources} table(s) and {unmappedFields} field(s) left unmapped, {ambiguous} ambiguous, {warnings} warning(s).",
+    it: "rpt-studio: report mappato al modello dati {source} — {mappedTables} tabella/e e {mappedFields} campo/i mappati, {unmappedSources} tabella/e e {unmappedFields} campo/i non mappati, {ambiguous} ambiguità, {warnings} avviso/i.",
+  },
+  mapToDataModelFailed: {
+    en: "rpt-studio: could not map the report to the data model — {message}",
+    it: "rpt-studio: impossibile mappare il report al modello dati — {message}",
+  },
+  mapToDataModelSaveFailed: {
+    en: "rpt-studio: the mapping was applied, but {file} could not be written — {message}",
+    it: "rpt-studio: la mappatura è stata applicata, ma non è stato possibile scrivere {file} — {message}",
+  },
+  mapToDataModelModelDirInvalid: {
+    en: "the project [data] model_dir is invalid",
+    it: "la model_dir del progetto [data] non è valida",
+  },
+
+  // ── formulas section and editor ─────────────────────────────────────────
+  formulaNoDesigner: {
+    en: "rpt-studio: open a reportset in the designer to edit formulas.",
+    it: "rpt-studio: apri un reportset nel designer per modificare le formule.",
+  },
+  formulaNoExpressions: {
+    en: "rpt-studio: this reportset has no expression bindings to edit.",
+    it: "rpt-studio: questo reportset non ha espressioni da modificare.",
+  },
+  formulaPickPlaceholder: {
+    en: "rpt-studio: choose an expression binding to edit",
+    it: "rpt-studio: scegli un'espressione da modificare",
+  },
+  formulaRunSuffix: { en: " · run {index}", it: " · esecuzione {index}" },
+  formulaEditPrompt: {
+    en: "Rhai source for {node}",
+    it: "Sorgente Rhai per {node}",
+  },
+  formulaEditPlaceholder: {
+    en: "field(\"row.Amount\") * 2",
+    it: "field(\"riga.Importo\") * 2",
+  },
+  formulaEmptyError: {
+    en: "Enter a Rhai expression.",
+    it: "Inserisci un'espressione Rhai.",
+  },
+  formulaLangError: {
+    en: "Only Rhai formulas are supported.",
+    it: "Sono supportate solo formule Rhai.",
+  },
+  formulaCompileError: {
+    en: "The script does not compile: {message}",
+    it: "Lo script non viene compilato: {message}",
+  },
+  formulaInvalidSource: {
+    en: "rpt-studio: invalid formula — {message}",
+    it: "rpt-studio: formula non valida — {message}",
+  },
+  formulaUnresolvedWarning: {
+    en: "rpt-studio: formula `{path}` did not lower to Rhai, so there is no body to edit. See Losses and Problems for the import record.",
+    it: "rpt-studio: la formula `{path}` non è stata tradotta in Rhai, quindi non c'è un corpo da modificare. Vedi Perdite e Problemi per il record di importazione.",
+  },
+  formulaNoBinding: {
+    en: "rpt-studio: the selected block has no formula or expression binding.",
+    it: "rpt-studio: il blocco selezionato non ha formule o espressioni associate.",
+  },
+  formulaNodeNotFound: {
+    en: "rpt-studio: block {nodeId} was not found in the current report.",
+    it: "rpt-studio: il blocco {nodeId} non è stato trovato nel report corrente.",
+  },
+  formulaLangUnsupported: {
+    en: "rpt-studio: this binding uses language {lang}; only Rhai formulas can be edited here.",
+    it: "rpt-studio: questa associazione usa il linguaggio {lang}; qui è possibile modificare solo formule Rhai.",
+  },
+  undoEditFormula: { en: "Edit formula", it: "Modifica formula" },
 } satisfies Catalog;
 
 let locale: Locale = "en";
@@ -959,8 +1177,10 @@ export function setHostCopyLocale(tag: string | undefined): void {
   locale = resolveLocale(tag);
 }
 
+export type HostCopyKey = keyof typeof HOST_COPY;
+
 export function tHost(
-  key: keyof typeof HOST_COPY,
+  key: HostCopyKey,
   params?: Record<string, string | number>
 ): string {
   return translator(HOST_COPY, locale)(key, params);

@@ -80,6 +80,8 @@ interface HostMessage {
   locale?: string;
   /** Validation findings with a node hint (inline markers). */
   problems?: CanvasProblem[];
+  /** Host alias for the same findings (DesignerPanel.postProblems). */
+  items?: CanvasProblem[];
   /** DM3: the declared data model as a designer tree. */
   model?: ModelSourceTree[];
 }
@@ -246,7 +248,14 @@ function clearIssueMarkers(): void {
     .querySelectorAll(`${SHEET_SCOPE} .rs-issue-error, ${SHEET_SCOPE} .rs-issue-warning`)
     .forEach((el) => {
       el.classList.remove("rs-issue-error", "rs-issue-warning");
-      el.removeAttribute("title");
+      // Restore the renderer's original tooltip (e.g. the design-view binding
+      // path); an element without one keeps no title.
+      if (el.hasAttribute("data-rs-title")) {
+        el.setAttribute("title", el.getAttribute("data-rs-title") ?? "");
+        el.removeAttribute("data-rs-title");
+      } else {
+        el.removeAttribute("title");
+      }
     });
 }
 
@@ -257,6 +266,12 @@ function paintIssues(items: CanvasProblem[] | undefined): void {
       continue;
     }
     document.querySelectorAll(`${SHEET_SCOPE} [data-rs-id="${cssEscape(item.nodeId)}"]`).forEach((el) => {
+      if (!el.hasAttribute("data-rs-title")) {
+        const original = el.getAttribute("title");
+        if (original !== null) {
+          el.setAttribute("data-rs-title", original);
+        }
+      }
       el.classList.add(item.severity === "error" ? "rs-issue-error" : "rs-issue-warning");
       el.setAttribute("title", item.message);
     });
@@ -423,10 +438,9 @@ function App() {
   const [precision, setPrecision] = useState<PrecisionConfig | undefined>(undefined);
   const precisionRef = useRef<PrecisionConfig | undefined>(undefined);
   // DM3: the declared data model (Fields panel) and its open state. The panel
-  // opens by itself when a model arrives; a user toggle wins afterwards.
+  // starts closed and opens only on a user toggle (never automatically).
   const [model, setModel] = useState<ModelSourceTree[]>([]);
   const [fieldsOpen, setFieldsOpen] = useState(false);
-  const fieldsTouched = useRef(false);
   const dragPayloadRef = useRef<ModelDragPayload | undefined>(undefined);
   const dropTargetRef = useRef<HTMLElement | null>(null);
   // Zoom (D017 / WP26c2): presentation only. `sheetSize` is the UNSCALED
@@ -1054,13 +1068,6 @@ function App() {
     handleModelDropRef.current = handleModelDrop;
   }, [handleModelDrop]);
 
-  // The panel opens by itself when a model arrives; a user toggle wins.
-  useEffect(() => {
-    if (!fieldsTouched.current && model.length > 0) {
-      setFieldsOpen(true);
-    }
-  }, [model]);
-
   // Drop surface: the chunked sheets container survives re-chunks, so the
   // listeners attach once per canvas. Only our MIME is accepted.
   useEffect(() => {
@@ -1281,8 +1288,9 @@ function App() {
             if (msg.assets) {
               assetsRef.current = msg.assets;
             }
-            if (msg.problems) {
-              problemsRef.current = msg.problems;
+            const problems = msg.problems ?? msg.items;
+            if (problems) {
+              problemsRef.current = problems;
             }
             if (msg.precision) {
               precisionRef.current = msg.precision as PrecisionConfig;
@@ -1334,10 +1342,12 @@ function App() {
             layer()?.refresh(precisionRef.current, irRef.current?.pageSetup, selectionRef.current);
           }
           break;
-        case "problems":
-          problemsRef.current = msg.problems;
-          paintIssues(msg.problems);
+        case "problems": {
+          const problems = msg.problems ?? msg.items;
+          problemsRef.current = problems;
+          paintIssues(problems);
           break;
+        }
         case "assets":
           // D020 / WP33: the reportset asset map changed (add/remove); the
           // canvas re-renders so a just-picked image appears immediately.
@@ -1636,7 +1646,6 @@ function App() {
         title={t("fieldsToggle")}
         onClick={(event) => {
           event.stopPropagation();
-          fieldsTouched.current = true;
           setFieldsOpen((open) => !open);
         }}
       >

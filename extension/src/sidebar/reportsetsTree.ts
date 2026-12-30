@@ -4,7 +4,7 @@ import { displayPath, formShort } from "../userCopy";
 import { workspaceRoot } from "../irStore";
 import { tSidebar } from "./sidebarCopy";
 import { countNodes, ReportsetEntry, scanReportsets } from "./workspaceScan";
-import { setWorkingContextKeys, workingReportset } from "./workingSet";
+import { workingReportset } from "./workingSet";
 
 // Workspace reportsets: the three canonical forms (file/container/sealed) and
 // the read-only legacy layout. The working one is tagged; ambiguity and form
@@ -16,13 +16,16 @@ export class ReportsetsTreeProvider implements vscode.TreeDataProvider<Reportset
   private entries: ReportsetEntry[] = [];
   private workingUri: vscode.Uri | undefined;
 
-  constructor(private readonly context: vscode.ExtensionContext) {}
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly onRefreshed?: (entryCount: number) => void
+  ) {}
 
   public async refresh(): Promise<void> {
     this.entries = await scanReportsets();
     this.workingUri = await workingReportset(this.context);
     this.emitter.fire();
-    await setWorkingContextKeys(this.context, this.entries.length > 0);
+    this.onRefreshed?.(this.entries.length);
   }
 
   public getTreeItem(entry: ReportsetEntry): vscode.TreeItem {

@@ -1907,6 +1907,12 @@ impl Ctx {
         Some(Expr::Total(id))
     }
 
+    /// RDL/SSRS field names are case-sensitive (MS-RDL Field.Name is a
+    /// case-sensitive identifier; SSRS rejects wrong-case `Fields!` references
+    /// with "Letters in the names of fields must use the correct case"). The
+    /// lookup is therefore exact: an exact declared spelling is kept verbatim,
+    /// and a case-mismatched reference stays a usage-declared field instead of
+    /// being canonicalized onto a declared column.
     fn ensure_field(&mut self, name: &str) -> String {
         let path = name.trim().to_string();
         if !self.catalog.contains(&path) {
@@ -1947,6 +1953,12 @@ impl Ctx {
     /// its kind and model path (CE2): the field carries `sourceId` and
     /// `modelPath`, and a column the source uses without declaring joins the
     /// source model (string — the unknown type).
+    ///
+    /// Field resolution is exact (case-sensitive, like SSRS `Fields!` names):
+    /// an exact declared column preserves its declared spelling and model path,
+    /// while a case-mismatched reference is not mapped onto a declared column —
+    /// it joins the source as a usage-declared column under its authored
+    /// spelling.
     fn bind_field(&mut self, name: &str) -> String {
         let column = name.trim().to_string();
         let path = match &self.field_prefix {
@@ -2370,6 +2382,11 @@ impl Ctx {
     /// single/first declared dataset, else a source declared from the tablix's
     /// own columns. The collection is always a declared `dataSources[]` entry
     /// with a model — never a placeholder.
+    ///
+    /// RDL dataset names are case-sensitive identifiers (MS-RDL DataSet.Name /
+    /// Tablix.DataSetName), so the lookup is exact (`index_of`); a
+    /// case-mismatched `DataSetName` is not mapped to a declared dataset and is
+    /// declared on demand with its authored spelling instead.
     fn tablix_scope(&mut self, t: X<'_, '_>, name: &str) -> (String, String) {
         let explicit = child(t, "DataSetName")
             .map(text)

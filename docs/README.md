@@ -26,6 +26,10 @@ project.
 
 - [Import catalog](IMPORTS.md) and [import support](IMPORT-SUPPORT.md).
 - [Loss catalog](LOSS-MAP.md) — the closed construct catalog (D018).
+- [AI-assisted import](AI-ASSISTED-IMPORT.md) — autonomous v2-native repair
+  loop over losses and findings.
+- [Layout parity harness](LAYOUT-PARITY.md) — original `.rpt` (rpt-rs) vs
+  converted `.rptz` (rpt-studio runtime) layout comparison.
 - [Export catalog](EXPORTS.md) — Handlebars, Razor, Liquid, Vue.
 
 ## Operations

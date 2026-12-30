@@ -609,8 +609,14 @@
         "kind": { "type": "string", "minLength": 1, "description": "Open set: sql | nosql | rest | file | host-defined. Documentation only." },
         "description": { "type": "string", "description": "What this source provides, for humans and AI agents." },
         "query": { "type": "string", "description": "Source query/endpoint text as DOCUMENTATION. rpt-studio never executes it." },
-        "model": { "$ref": "#/$defs/dataModel" }
-      }
+        "model": { "$ref": "#/$defs/dataModel" },
+        "modelRef": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Project-scoped model reference (D021, spec §9.1): a model id resolving to <project-root>/<data.model_dir>/<modelRef>.model.json. Mutually exclusive with inline `model` (model.refInlineConflict); the host materializes the referenced model before validation. Additive optional property; absent = no project reference."
+        }
+      },
+      "not": { "required": ["model", "modelRef"] }
     },
     "dataModel": {
       "type": "object",

@@ -485,10 +485,12 @@ formats are covered (an unmapped construct keeps its `Open` row).
 
 `dataSources[]` is **declarative and inert**: `id`, `kind` (open set — `sql`,
 `nosql`, `rest`, `file`, …), `description`, and optionally the source's
-query/endpoint text **as documentation**. rpt-studio never executes it, never
-opens a connection, never resolves a host (D006/D010 unchanged — data stays
-with the host). What it buys: the AI agent sees the data contract in-file;
-importers stop discarding source queries and declare them instead.
+query/endpoint text **as documentation**. A source may also carry a neutral
+data model inline (`model`) or a project-scoped model reference (`modelRef`),
+never both (§9.1). rpt-studio never executes it, never opens a connection,
+never resolves a host (D006/D010 unchanged — data stays with the host). What it
+buys: the AI agent sees the data contract in-file; importers stop discarding
+source queries and declare them instead.
 
 `fields[]` carries `path`, `type` (`string`/`number`/`date`/`boolean`),
 `label`, `description` (human/AI-facing), `sourceId` (must resolve to a
@@ -499,13 +501,18 @@ formatter) and the parameter contract `prompt`/`default`/`multi` (v1 semantics
 unchanged).
 Paths stay non-empty and unique.
 
-### 9.1 Data model (`dataSources[].model`, D019)
+### 9.1 Data model (`dataSources[].model` / `modelRef`, D019 + D021)
 
 A data source may carry a **neutral data model**: the declared shape of the
 data it provides. The model is **inert** — it opens no connection, executes no
 query and holds no values (D006/D010 unchanged) — and it is **optional**: a
 document without a model reads, validates, writes and renders exactly as
 before.
+
+The model lives either inline on the source (`dataSources[].model`, the
+single-report and `.rptz` form) or in the project's shared model folder as a
+**project model reference** (`dataSources[].modelRef`, D021). The two are
+mutually exclusive on one data source; absent both is legal.
 
 ```jsonc
 "dataSources": [{
@@ -558,9 +565,52 @@ sibling names are unique; the nesting depth is at most 32 (root = 1); the model
 contract version is 1. Readers default an absent `version` to 1; producers
 always write it.
 
+**Project model reference (`dataSources[].modelRef`, D021).** Instead of an
+inline copy, a source may reference a shared project model by **model id**:
+
+```jsonc
+"dataSources": [{
+  "id": "sp_NoloVeicolo_Dettaglio",
+  "kind": "sql",
+  "query": "…",                       // inert documentation, never executed
+  "modelRef": "dataset-deck-report"   // → <project-root>/models/dataset-deck-report.model.json
+}]
+```
+
+- `modelRef` is a model id matching `^[A-Za-z0-9_-]+$`, not a path. It resolves
+  to `<project-root>/<data.model_dir>/<modelRef>.model.json` in the nearest
+  project (`rpt-studio.toml`, D020/D021; default `model_dir` is `models`). The
+  model's `root.name` (not the file id) remains the head of `fields[].modelPath`.
+- `model` xor `modelRef`: a source carrying both is rejected with the hard
+  error `model.refInlineConflict`; a malformed id is rejected with
+  `model.refInvalid` (invariant 29). Core validation is local and pure: when a
+  source carries `modelRef` without an inline model, `fields[].modelPath` is
+  validated on the **resolved** IR after the host materializes the referenced
+  model into `dataSources[].model` (and drops `modelRef` in memory).
+- Resolution is host-level (the `vscode`-free project core
+  `extension/src/project/workspace.ts`: `findProject`, `loadProjectModels`,
+  `resolveReportModelRefs`, `restoreModelRefs`; host wiring landing): a
+  reference outside a project or with a missing model file is
+  `model.refUnresolved`; an unreadable, non-JSON or contract-violating model
+  file is `model.refInvalid` (errors carrying the file path). There is no
+  fallback to a farther config or a stale inline copy. A report with an
+  unresolved reference still opens and renders against provided data (the
+  model is inert); model-dependent commands fail with the typed error. The
+  workspace `.rpts` keeps `modelRef`: designer, validation, export and runtime
+  receive the resolved IR with the model materialized inline in memory, saving
+  restores `modelRef` (`restoreModelRefs` or the source IR), and `.rptz`/runtime
+  bundle artifacts materialize the inline model and drop `modelRef` so they
+  stay self-contained. Sample precedence: report override (container/sealed
+  `sample-data.json`) > project `[data] sample_data` (default
+  `sample-data.json`) > model-generated sample on the resolved IR > nothing.
+
 **Root arrays.** An array at the root is represented by a root node
 `kind: "array"` with an explicit name chosen at import (default `data`), so the
-sample stays a JSON object and the runtime evaluation semantics are unchanged.
+sample stays a JSON object keyed by the root name. Path evaluation over a root
+array follows the first-row rule of §12 (D022): `root.column` reads element 0
+when no Repeat alias matches, while a non-negative numeric segment is a
+0-based element index (`root.0.column` = element 0, `root.1.column` =
+element 1) and Repeat aliases keep working.
 
 **XML mapping.** Attributes become `@name` children, element text becomes a
 `#text` leaf, repeated elements become an `array` whose `item` is the element
@@ -569,17 +619,38 @@ grammar carries both segments: `order.@id` and `order.#text` resolve like any
 other child.
 
 **Projection into `fields[]`** (invariant 27): the model is the structural
-source; `fields[]` is the bindable view. `fields[].path` stays the path the
-runtime binds (inside a repeat it is relative to the alias: `item.sku`), while
-`fields[].modelPath` is the absolute path in the model of the field's
-`sourceId` (`order.lines.sku`). A `modelPath` requires `sourceId`, resolves
-through `children` and array `item`s, and must end at a leaf whose kind matches
-the field `type` (`mixed` accepts any type; every other kind requires the exact
-match). One model leaf may back several aliases (`item.sku`, `line.sku`) with
-the same `modelPath`, and the display format may differ per alias. An array of
-scalars has no named leaf: it is bound through the repeat alias, never through
-`modelPath`. `modelPath` is optional and validated only when present; a
-document without a model keeps its `fields[]` semantics unchanged.
+source; `fields[]` is the bindable view. `fields[].path` is the runtime binding
+path: inside a repeat it is relative to the loop alias (`item.sku`), outside a
+repeat it uses the model root (`Command.name`). Binding lookup at evaluation
+time is **exact/case-sensitive** (D023, `FORMAT.md` §Evaluation semantics): the
+engine has no case-insensitive fallback, so a path that differs only by case
+resolves to nothing. Case-insensitivity is an **import-side correction** with
+an implemented per-importer rule: **Crystal Reports** and **FastReport (FRX)**
+are case-insensitive and canonicalize table/column bindings to the declared
+model case (scope-aware); **Stimulsoft (MRT)** canonicalizes only when
+`ScriptLanguage` is VB/Basic (`VB`, `VisualBasic`, `Basic`) and is exact for
+`CSharp`, `Platform`, `JavaScript`, `Blockly`, or missing/unknown;
+**SSRS/RDL**, **JasperReports/JRXML**, **BIRT** and **DevExpress/REPX**
+preserve exact matching (field identifiers are case-sensitive; REPX operators
+are case-insensitive but field identifiers are exact) and must not silently
+map case mismatches; an ambiguous source reference stays unresolved / is an
+importer error, never a guess. Binding paths may carry a 0-based numeric
+segment for array element access (`table.0.column` reads element 0,
+`table.1.column` element 1); binding validation accepts that form, while
+`fields[].modelPath` stays the index-free model leaf (`table.column`).
+`fields[].modelPath` is the absolute path in
+the model of the field's `sourceId` (`order.lines.sku`), written in the
+model's canonical declared names: it requires `sourceId`, resolves **exactly**
+(case-sensitive — no case folding) through `children` and array `item`s, and
+must end at a leaf whose kind matches the field `type` (`mixed` accepts any
+type; every other kind requires the exact match). Core validation enforces
+this canonical `modelPath` contract exactly (`rpt-core::validate`,
+`crates/rpt-core/src/v2/validate.rs`). One model leaf may back several aliases
+(`item.sku`, `line.sku`) with the same `modelPath`, and the display format may
+differ per alias. An array of scalars has no named leaf: it is bound through
+the repeat alias, never through `modelPath`. `modelPath` is optional and
+validated only when present; a document without a model keeps its `fields[]`
+semantics unchanged.
 
 ## 10. Migration (v0/v1 → v2)
 
@@ -638,20 +709,24 @@ Legacy node payloads (`runs`, `table`, `checkbox`, `barcode`, `crosstab`,
 | 24 | `filter` carries a supported lang and a non-empty source |
 | 25 | `$schema` is informational; readers ignore its value |
 | 26 | `dataSources[].model` (when present): `version` is the supported contract version (1); names match the segment grammar (or `#text`); sibling names are unique; `object` ⇔ non-empty `children` and no `item`; `array` ⇔ `item` and no `children`; leaves carry neither; depth ≤ 32 (root = 1); `nullable` on leaves only; `sourcePath` non-empty when present |
-| 27 | `fields[].modelPath` (when present) requires `sourceId`, resolves in that source's model through `children`/array `item`s, and ends at a leaf (`string`/`number`/`date`/`boolean`/`mixed`) whose kind matches the field `type` (`mixed` accepts any); absent `modelPath` and absent models are legal |
+| 27 | `fields[].modelPath` (when present) requires `sourceId`, resolves **exactly** (canonical declared names, case-sensitive — no case folding) in that source's model through `children`/array `item`s, and ends at a leaf (`string`/`number`/`date`/`boolean`/`mixed`) whose kind matches the field `type` (`mixed` accepts any); absent `modelPath` and absent models are legal. When the source carries `modelRef` without inline `model`, resolution is deferred to the host-materialized model (invariant 29). Evaluation-time binding lookup (`fields[].path`, node `fieldPath`) is exact/case-sensitive (D023 — no case-insensitive fallback); case-insensitive legacy formats are canonicalized by their importer at import. A binding path may carry a 0-based numeric segment for array element access (`table.0.column`); `modelPath` itself has no index segment |
+| 29 | `dataSources[].modelRef` (when present) matches the model-id grammar `^[A-Za-z0-9_-]+$` (non-empty; malformed → `model.refInvalid`) and never coexists with inline `dataSources[].model` (`model.refInlineConflict`); absent both is legal. Project resolution (`model.refUnresolved` when outside a project or the model file is missing; `model.refInvalid` when the model file is unreadable, not JSON or fails invariant 26) is host-level and materializes the model inline before core validation (D021, §9.1) |
 
 ## 12. Evaluation semantics (v2 deltas only)
 
 Everything in `docs/FORMAT.md` §Evaluation semantics still binds, verbatim:
-field resolution, repeat iteration, unbound fields (`field.unbound` error),
-`styleHints` mapping, `pageSetup` → `@page`, totals accumulation, expression
-evaluation. The v2 additions:
+field resolution (including exact/case-sensitive binding lookup per D023 and
+the D022 root-array first-row rule), repeat iteration, unbound fields
+(`field.unbound` error), `styleHints` mapping, `pageSetup` → `@page`, totals
+accumulation, expression evaluation. The v2 additions:
 
 | Construct | Rule |
 |---|---|
+| Binding lookup (case-sensitivity, D023) | Data-path lookup (`field` nodes, dynamic runs, conditionals, guards, expressions, formatter, totals/crosstab/chart/map paths, exporter sample data, model validation) is **exact/case-sensitive**; there is **no case-insensitive fallback** — a key or segment that differs only by case resolves to nothing. Scope convention: inside a Repeat the loop alias is the scope head (`line.sku`), outside a Repeat the model root is used (`Command.name`). Only **import** handles case-insensitivity as an import correction: Crystal Reports and FastReport (FRX) canonicalize references to the declared model case (scope-aware); Stimulsoft (MRT) canonicalizes only when `ScriptLanguage` is VB/Basic and is exact for `CSharp`/`Platform`/`JavaScript`/`Blockly`/missing; SSRS/RDL, JasperReports/JRXML, BIRT and DevExpress/REPX preserve exact matching and never silently map case mismatches; ambiguity stays unresolved / is an importer error. Pre-fix converted files with non-canonical bindings require re-import. `fields[].modelPath` is canonical and validated **exactly** by `rpt-core::validate` (invariant 27; §9.1) |
 | `image` node | HTML: `<img>` + `object-fit`; PDF: real XObjects when the bytes are available (JPEG/PNG/BMP), empty value + `unsupportedImage` for undecodable media; exporters emit the reference in their target idiom. A missing asset degrades like an unbound field - empty box + `value.missing` warning, never a broken render |
 | `repeat.groups[]` | The WP8 evaluator (sort, break, bands, reprints, group totals) — evaluated, not shape-only |
 | `repeat.filter` | The WP11 row selection — executed by every row walker |
+| Root-array path walk (D022) | A data-root walk over a root array with a non-numeric segment reads element 0 (`root.column` → `data[root][0][column]`); a non-negative numeric segment is a 0-based element index (`root.0.column` = element 0, `root.1.column` = element 1; out-of-range/empty stays unbound); an empty array or missing key stays unbound (`value.missing` / `value.required`); key lookup is exact/case-sensitive (D023); Repeat aliases and row-relative resolution are unchanged. Full rule: `FORMAT.md` §Evaluation semantics |
 | `behavior` | Defaults = v1 semantics; unknown values → defaults + warning, never a failure |
 | `gridRef` | No evaluation semantics at all — it is checked metadata about `frame`; consumers may ignore it beyond validation |
 | Inert roles | No evaluation semantics; consumers may use them for labels/outlines only |
@@ -730,3 +805,9 @@ evaluation. The v2 additions:
   key (`additionalProperties: false`) and the explicit state never hides a
   construct outside the closed shape (those keep their `Open` row). Invariant
   18; §5.8.
+- **Additive: project model reference (D021)** - optional
+  `dataSources[].modelRef` (model id, `^[A-Za-z0-9_-]+$`), mutually exclusive
+  with inline `dataSources[].model` (`model.refInlineConflict`); host-level
+  project resolution yields `model.refUnresolved` / `model.refInvalid` and
+  materializes the model inline before validation. Same `schemaVersion`; old
+  readers ignore the key. Invariant 29; §9.1.

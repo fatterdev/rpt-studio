@@ -376,7 +376,7 @@ pub fn walk(document: &ExportDocument) -> Vec<Ev> {
         match role {
             Some(SectionRole::PageHeader) => header_src.push(node),
             Some(SectionRole::PageFooter) => footer_src.push(node),
-            None => body_src.push(node),
+            _ => body_src.push(node),
         }
     }
 
