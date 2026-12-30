@@ -20,6 +20,14 @@ the source.
 the vendor format has no complete public specification. Every unsupported
 construct is a structured diagnostic; it is never a silent placeholder.
 
+Identifier case is handled at import (D023): **Crystal Reports** and
+**FastReport (`.frx`)** are case-insensitive and canonicalize references to the
+declared case; **Stimulsoft (`.mrt`)** canonicalizes only when `ScriptLanguage`
+is VB/Basic and is exact for C#/Platform/JavaScript/Blockly/missing; **SSRS/RDL**,
+**JasperReports/JRXML**, **BIRT** and **DevExpress/REPX** are exact and never
+silently map case mismatches. The engine itself is case-sensitive; re-import
+files converted before this rule.
+
 ## Coverage or error
 
 This is the contract (D018):
@@ -67,16 +75,34 @@ diagnostics, not report content. The diagnostics command never includes them.
 
 ## Batch import and convert
 
-- **Batch Import Legacy Reports…** — multi-select files; one project per source
-  under the batch folder (`rpt-studio.batchDir`, default `imports`).
+- **Batch Import Legacy Reports…** — pick files or a folder (recursive); each
+  source becomes one project folder under the batch folder
+  (`rpt-studio.batchDir`, default `imports/`).
 - **Batch Convert Legacy Reports…** — import and export in one pass.
 - **Batch Export Projects…** — export several reportsets to several exporters.
 
-Each run writes a JSON envelope (`batch-import-report.json`,
-`batch-convert-report.json`, `batch-export-report.json`) with one entry per unit
-of work, including skipped and failed entries. Cancelling stops the run and
-still writes the partial report. See [docs/IMPORTS.md](../IMPORTS.md) for the
-routing and overwrite rules.
+Every run is recorded incrementally in `<batchDir>/runs/<runId>/`: `run.json`
+(status, counts, timestamps) and `entries.jsonl` (one entry per processed
+file/exporter, with `sourcePath`, the `losses` breakdown and `elapsedMs`). An
+interrupted run stays readable and the next command offers **Resume previous
+run** (completed files and exporter entries are skipped; failed and skipped
+ones are retried) or **Start new**. Duplicate source basenames get a
+deterministic `-<hash8>` suffix instead of overwriting each other; unique stems
+keep the historical `<batchDir>/<stem>/<stem>.rpts` layout. The summary counts
+distinct files (not exporter rows) with a loss breakdown, and the **Batch runs**
+sidebar view shows each run's summary, aggregated losses, failures and
+entries. Cancelling stops the run and keeps the partial record. A compatibility
+`batch-*-report.json` envelope is still written.
+
+Batch imports run in a worker thread with a per-file timeout:
+`rpt-studio.batchTimeoutMs` (default `30000` ms, minimum `1000`, overridable by
+the `RPT_STUDIO_BATCH_TIMEOUT_MS` environment variable). A timed-out file fails
+its own entry with a timeout message while the run continues with a fresh
+worker; when the worker is unavailable the importer falls back in-process. In
+large workspaces the Reportsets scan caps each pattern at `10000` results
+(`RPT_STUDIO_SCAN_LIMIT` override) and loads reportset IR lazily. See
+[docs/IMPORTS.md](../IMPORTS.md) for routing, overwrite, entry schema and the
+per-importer case rules.
 
 ## When the source is not a report
 

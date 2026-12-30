@@ -45,6 +45,175 @@ fn renders_bound_fields_from_data() {
 }
 
 #[test]
+fn case_mismatched_data_keys_do_not_resolve() {
+    let ir = fixture_ir();
+    let out = render(
+        &ir,
+        json!({
+            "Customer": { "Name": "Ada", "Country": "UK" },
+            "Items": [{ "SKU": "A-1", "Qty": 3 }]
+        }),
+    );
+    assert!(!out.ok, "{:?}", out.errors);
+    assert!(
+        out.errors.iter().any(|e| {
+            e.code == rpt_runtime_core::codes::REPEAT_SOURCE && e.node_id == "itemsBlock"
+        }),
+        "{:?}",
+        out.errors
+    );
+    assert!(!out.html.contains(">Ada</span>"), "{}", out.html);
+    assert!(!out.html.contains(">UK</span>"), "{}", out.html);
+    assert!(!out.html.contains(">A-1</span>"), "{}", out.html);
+    assert!(!out.html.contains(">3</span>"), "{}", out.html);
+    for node in ["customerName", "customerCountry"] {
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| { w.code == rpt_runtime_core::codes::VALUE_MISSING && w.node_id == node }),
+            "{node}: {:?}",
+            out.warnings
+        );
+    }
+
+    // Exact keys still resolve when a case variant coexists with them.
+    let exact = render(
+        &ir,
+        json!({
+            "customer": { "name": "exact", "country": "UK" },
+            "Customer": { "name": "variant", "country": "US" },
+            "items": [{ "sku": "A-1", "qty": 3 }]
+        }),
+    );
+    assert!(exact.ok, "{:?}", exact.errors);
+    assert!(exact.html.contains(">exact</span>"), "{}", exact.html);
+    assert!(!exact.html.contains(">variant</span>"), "{}", exact.html);
+}
+
+#[test]
+fn array_path_root_fields_read_first_row_while_repeats_stay_row_scoped() {
+    let mut ir = fixture_ir();
+    for (id, path) in [
+        ("detailTarga", "sp_NoloVeicolo_Dettaglio.targa"),
+        ("foldedTarga", "SP_NOLOVEICOLO_DETTAGLIO.TARGA"),
+        ("secondSku", "items.1.sku"),
+    ] {
+        ir.document
+            .children
+            .as_mut()
+            .unwrap()
+            .push(Node::field(id).unwrap());
+        ir.bindings.push(Binding {
+            node_id: NodeId::new(id).unwrap(),
+            field_path: path.to_string(),
+            expr: None,
+        });
+    }
+    let data = json!({
+        "customer": { "name": "Ada", "country": "UK" },
+        "items": [
+            { "sku": "A-1", "qty": 1 },
+            { "sku": "B-2", "qty": 2 }
+        ],
+        "sp_NoloVeicolo_Dettaglio": [
+            { "targa": "AB123" },
+            { "targa": "CD456" }
+        ]
+    });
+    let out = render(&ir, data);
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(
+        out.html
+            .contains("data-node-id=\"detailTarga\">AB123</span>"),
+        "{}",
+        out.html
+    );
+    assert!(
+        out.html.contains("data-node-id=\"foldedTarga\"></span>"),
+        "case-mismatched root array path renders empty: {}",
+        out.html
+    );
+    assert!(
+        out.warnings.iter().any(|w| {
+            w.code == rpt_runtime_core::codes::VALUE_MISSING && w.node_id == "foldedTarga"
+        }),
+        "{:?}",
+        out.warnings
+    );
+    assert!(
+        out.html.contains("data-node-id=\"secondSku\">B-2</span>"),
+        "numeric path indexes row 1: {}",
+        out.html
+    );
+    assert!(!out.html.contains("CD456"), "{}", out.html);
+    // The repeat still resolves each row's own alias fields.
+    assert_eq!(out.html.matches("class=\"rs-repeat\"").count(), 2);
+    assert!(out.html.contains(">A-1</span>"), "{}", out.html);
+    assert!(out.html.contains(">B-2</span>"), "{}", out.html);
+}
+
+#[test]
+fn array_path_root_field_with_empty_array_renders_missing() {
+    let mut ir = fixture_ir();
+    ir.document
+        .children
+        .as_mut()
+        .unwrap()
+        .push(Node::field("emptyTarga").unwrap());
+    ir.bindings.push(Binding {
+        node_id: NodeId::new("emptyTarga").unwrap(),
+        field_path: "sp_NoloVeicolo_Dettaglio.targa".to_string(),
+        expr: None,
+    });
+    let out = render(
+        &ir,
+        json!({
+            "customer": { "name": "Ada", "country": "UK" },
+            "items": [],
+            "sp_NoloVeicolo_Dettaglio": []
+        }),
+    );
+    assert!(out.ok, "{:?}", out.errors);
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert_eq!(out.warnings[0].code, rpt_runtime_core::codes::VALUE_MISSING);
+    assert_eq!(out.warnings[0].node_id, "emptyTarga");
+    assert!(
+        out.html.contains("data-node-id=\"emptyTarga\"></span>"),
+        "{}",
+        out.html
+    );
+}
+
+#[test]
+fn repeat_alias_requires_exact_case() {
+    let mut ir = fixture_ir();
+    // The bindings stay lowercase (`item.sku`/`item.qty`); the repeat alias is
+    // mixed case. The alias does not match, so the paths fall through to the
+    // root data and resolve nothing (no case-insensitive alias fallback).
+    ir.repeats[0].alias = "ITEM".to_string();
+    let out = render(
+        &ir,
+        json!({
+            "customer": { "name": "Ada", "country": "UK" },
+            "items": [
+                { "sku": "A-1", "qty": 1 },
+                { "sku": "B-2", "qty": 2 }
+            ]
+        }),
+    );
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(!out.html.contains(">A-1</span>"), "{}", out.html);
+    assert!(!out.html.contains(">B-2</span>"), "{}", out.html);
+    assert!(
+        out.warnings.iter().any(|w| {
+            w.code == rpt_runtime_core::codes::VALUE_MISSING && w.node_id == "itemSku"
+        }),
+        "{:?}",
+        out.warnings
+    );
+}
+
+#[test]
 fn number_formatting_is_js_integral() {
     let ir = fixture_ir();
     let data = json!({ "items": [{ "sku": "x", "qty": 12.5 }, { "sku": "y", "qty": 7.0 }] });

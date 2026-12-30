@@ -49,7 +49,7 @@ launch command and the workspace root for manual clients.
 | `initialize` | Returns `{ protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "rpt-studio", version } }`. A client version in `2024-11-05`, `2025-03-26`, `2025-06-18` is echoed; anything else gets `2025-06-18` |
 | `notifications/initialized` | No response |
 | `ping` | `{}` |
-| `tools/list` | The seven tools with JSON Schema input schemas |
+| `tools/list` | The eight tools with JSON Schema input schemas |
 | `tools/call` | `{ name, arguments }` → `{ content: [{ type: "text", text: <JSON> }] }`; failures set `isError: true` and carry the structured findings |
 | `resources/list` | The schema + `definition` / `semantic-view` / `artifact` for every reportset |
 | `resources/templates/list` | The node-level template `reports://{id}/nodes/{nodeId}` |
@@ -63,7 +63,7 @@ ambiguity, validation error) is **not** a transport error: it is a successful
 `tools/call` response with `isError: true` and a findings payload. A resource
 failure (dangling node id, ambiguous id) is a JSON-RPC error.
 
-## 2. The seven tools
+## 2. The eight tools
 
 All tools operate on the workspace and are **form-transparent**: the caller
 addresses a reportset by `id` and never branches on file/container/sealed.
@@ -188,6 +188,34 @@ writes the canonical form and returns
 `{ id, dataSources, fields, declaredFields, sample, semanticView }`, where
 `sample` is the deterministic model sample (`model_sample_data`, D019 §2.4).
 Parser failures are structured (`model.parse`, message `code at path: …`).
+
+### `assisted_import_report`
+
+```jsonc
+{
+  "sourcePath": "legacy/orders.rpt",   // workspace-relative legacy report
+  "id": "orders",                      // optional (default: sanitized source stem)
+  "format": "file",                    // "file" (default) | "sealed"
+  "provider": "heuristic",             // "heuristic" | "openai" | "heuristic+openai"
+  "baseUrl": "http://127.0.0.1:8080/v1", // optional OpenAI-compatible endpoint
+  "model": "qwen3.8-27b",              // optional
+  "maxRounds": 4,
+  "overwrite": false
+}
+```
+
+Runs the AI-assisted import flow ([AI-ASSISTED-IMPORT.md](AI-ASSISTED-IMPORT.md))
+on a legacy report inside the workspace: imports the source, presents the v2
+semantic view, open losses, validation/render diagnostics and optional source
+context to the deterministic solver and/or an OpenAI-compatible model, applies
+proposed v2 edits on a scratch copy, validates/renders/recomputes the grid, and
+keeps only improvements. Writes the canonical reportset (`<workspace>/<id>/<id>.rpts`
+or `<id>.rptz`), `loss-ledger.md`, `import-report.json` and the auditable
+`ai-import-report.json`. Out-of-scope losses are never touched; every resolved
+loss is recorded in `decisions[]`. `sourcePath` is confined to the workspace,
+unsupported extensions and existing ids are loud errors, and an existing id is
+only replaced with `overwrite: true`. Result: `{ id, form, path, initial,
+final, rounds, resolvedLosses, remainingOpenLosses, reportPath, ledgerPath }`.
 
 ### `validate_report`
 
@@ -376,7 +404,7 @@ is written as the file form on save.
 ## 7. Manual smoke
 
 The stdio test (`extension/scripts/test-mcp.cjs`, part of `npm test`) spawns
-the bundled server and covers the protocol, the seven tools, the resources, the
+the bundled server and covers the protocol, the eight tools, the resources, the
 three forms, ambiguity and the one-canonical-form/ledger rules. A manual
 client can speak the same protocol:
 

@@ -38,6 +38,20 @@ const mcpCtx = await esbuild.context({
   logLevel: "info",
 });
 
+// The AI-assisted import CLI: plain Node, same wasm facades, no `vscode`.
+const aiImportCtx = await esbuild.context({
+  entryPoints: ["src/aiImportCli.ts"],
+  bundle: true,
+  format: "cjs",
+  platform: "node",
+  target: "node18",
+  outfile: "dist/ai-import.cjs",
+  sourcemap: !production,
+  minify: production,
+  charset: "utf8",
+  logLevel: "info",
+});
+
 // `reports://schema/v2` serves the canonical schema from the bundle folder.
 mkdirSync(path.join(extensionRoot, "dist"), { recursive: true });
 copyFileSync(
@@ -46,8 +60,8 @@ copyFileSync(
 );
 
 if (watch) {
-  await Promise.all([extensionCtx.watch(), mcpCtx.watch()]);
+  await Promise.all([extensionCtx.watch(), mcpCtx.watch(), aiImportCtx.watch()]);
 } else {
-  await Promise.all([extensionCtx.rebuild(), mcpCtx.rebuild()]);
-  await Promise.all([extensionCtx.dispose(), mcpCtx.dispose()]);
+  await Promise.all([extensionCtx.rebuild(), mcpCtx.rebuild(), aiImportCtx.rebuild()]);
+  await Promise.all([extensionCtx.dispose(), mcpCtx.dispose(), aiImportCtx.dispose()]);
 }

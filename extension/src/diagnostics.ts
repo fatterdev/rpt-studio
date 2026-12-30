@@ -80,9 +80,12 @@ function safe(value: string | undefined): string {
   return value === undefined ? "" : redactSecrets(value);
 }
 
-/** A table cell: redacted, with pipes and line breaks flattened. */
+/** A table cell: redacted, with backslashes, pipes and line breaks flattened. */
 function cell(value: string | undefined): string {
-  return safe(value).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  return safe(value)
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ");
 }
 
 /** Counts by status and by catalog id (the loss summary in the bundle). */

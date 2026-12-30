@@ -317,6 +317,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "metafile"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,7 +514,7 @@ checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rpt-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "serde",
@@ -519,8 +524,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpt-data"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+dependencies = [
+ "rpt-formula",
+ "rpt-model",
+ "thiserror",
+]
+
+[[package]]
 name = "rpt-export-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rpt-core",
  "serde",
@@ -529,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-export-wasm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rpt-core",
  "rpt-export-core",
@@ -540,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-expr"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "rhai",
@@ -550,8 +565,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpt-format-value"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+
+[[package]]
+name = "rpt-formula"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+dependencies = [
+ "rpt-format-value",
+]
+
+[[package]]
 name = "rpt-import-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "roxmltree",
  "rpt-core",
@@ -566,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-import-wasm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "rpt-core",
@@ -580,16 +608,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpt-layout"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+dependencies = [
+ "metafile",
+ "rpt-data",
+ "rpt-format-value",
+ "rpt-formula",
+ "rpt-model",
+ "rpt-pages",
+]
+
+[[package]]
+name = "rpt-layout-parity"
+version = "0.3.0"
+dependencies = [
+ "rpt-core",
+ "rpt-data",
+ "rpt-format-value",
+ "rpt-formula",
+ "rpt-import-core",
+ "rpt-layout",
+ "rpt-model",
+ "rpt-pages",
+ "rpt-reader",
+ "rpt-runtime-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rpt-model"
 version = "0.4.0"
 source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "rpt-model-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "roxmltree",
  "rpt-core",
+ "serde_json",
+]
+
+[[package]]
+name = "rpt-pages"
+version = "0.4.0"
+source = "git+https://github.com/MrSrsen/rpt-rs?rev=3f5beb51dd34d36c4a4326280d25f473b44889d1#3f5beb51dd34d36c4a4326280d25f473b44889d1"
+dependencies = [
+ "rpt-model",
+ "serde",
  "serde_json",
 ]
 
@@ -606,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-runtime-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "qrcode",
@@ -621,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-runtime-wasm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "rpt-core",

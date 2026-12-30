@@ -94,7 +94,7 @@ pub fn chart_points(
         );
         return empty_points(def.kind);
     };
-    let Some(Value::Array(rows)) = data.get(&source.collection_path) else {
+    let Some(rows) = crate::eval::collection_rows(data, &source.collection_path) else {
         diagnostics.push(
             Diagnostic::error(
                 codes::CHART_FAILED,

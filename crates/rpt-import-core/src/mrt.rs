@@ -69,7 +69,7 @@ const DOTNET_DIALECT: crate::expr::parser::Dialect = crate::expr::parser::Dialec
     token_dotnet: true,
 };
 
-use crate::source::{self, Sources};
+use crate::source::{self, ColumnMatch, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_height_um, band_role_section, band_section, content_box_mm, decode_text,
@@ -93,6 +93,38 @@ fn mrt_aggregate_kind(function: &str) -> Option<TotalKind> {
 
 pub struct MrtImportOptions {
     pub source_name: String,
+}
+
+/// Stimulsoft report script language → identifier case rule. The Stimulsoft
+/// expression documentation states: "If the report language is C#, then names
+/// are case sensitive. If the report language is VB.Net, then names are not
+/// case sensitive." The `.mrt` serializes the choice in `<ScriptLanguage>`
+/// (JSON `ScriptLanguage`): `CSharp` (default for new reports), `Platform`
+/// (legacy: C# on .NET), `JavaScript` and `Blockly` are exact; `VB` /
+/// `VisualBasic` is case-insensitive. Missing or unknown values keep the
+/// historical C# exact rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentifierCase {
+    Sensitive,
+    Insensitive,
+}
+
+fn identifier_case(root: X<'_, '_>) -> IdentifierCase {
+    let raw = child(root, "ScriptLanguage")
+        .and_then(|node| node.text())
+        .or_else(|| child(root, "Language").and_then(|node| node.text()))
+        .map(str::trim)
+        .unwrap_or("");
+    let normalized: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if normalized.starts_with("vb") || normalized.contains("visualbasic") || normalized == "basic" {
+        IdentifierCase::Insensitive
+    } else {
+        IdentifierCase::Sensitive
+    }
 }
 
 /// Probe: `Ok(())` when the bytes parse as a Stimulsoft template (XML or JSON
@@ -407,9 +439,23 @@ impl FieldCatalog {
     }
 
     /// Registers a fully built field (source/model projection); the path key
-    /// decides duplicates.
+    /// decides duplicates. A canonical projected entry replaces an earlier
+    /// unresolved/root entry that landed on the same path, so `fields[]`
+    /// carries `sourceId`/`modelPath` without duplicating the path.
     fn push_field(&mut self, field: Field) -> bool {
-        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+        if field.path.trim().is_empty() {
+            return false;
+        }
+        if let Some(index) = self
+            .fields
+            .iter()
+            .position(|existing| existing.path == field.path)
+        {
+            if self.fields[index].source_id.is_none() && field.source_id.is_some() {
+                self.by_path
+                    .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+                self.fields[index] = field;
+            }
             return false;
         }
         self.by_path
@@ -444,6 +490,9 @@ struct Ctx {
     /// The data source the loop alias belongs to while the band lowers: the
     /// column type and the model path resolve against it (CE2).
     field_source: Option<String>,
+    /// Identifier case rule declared by the report script language: C# is
+    /// exact, VB.NET is case-insensitive (see [`identifier_case`]).
+    identifier_case: IdentifierCase,
     /// Constructs the import cannot lower (D018: fail loudly, never drop).
     errors: Vec<ImportError>,
     conditions_noted: bool,
@@ -745,41 +794,250 @@ impl Ctx {
             .add_column(source, column, v2build::field_type(kind));
     }
 
+    fn case_insensitive(&self) -> bool {
+        self.identifier_case == IdentifierCase::Insensitive
+    }
+
+    /// Resolve a reference head against the declared sources under the
+    /// report's language rule: VB.NET uses exact-first/unique CI; C#/Platform
+    /// stays exact against the declared source id (the synthetic loop alias
+    /// never masks a case-mismatched source reference).
+    fn source_index_for_head(&self, head: &str) -> Option<usize> {
+        if self.case_insensitive() {
+            self.sources.index_of_head(head)
+        } else {
+            self.sources.index_of(head)
+        }
+    }
+
+    /// Resolve a column against one source under the report's language rule.
+    fn column_match_for(&self, index: usize, column: &str) -> ColumnMatch<'_> {
+        if self.case_insensitive() {
+            self.sources.column_match(index, column)
+        } else {
+            match self.sources.column_name(index, column) {
+                Some(name) => ColumnMatch::Declared(name),
+                None => ColumnMatch::Missing,
+            }
+        }
+    }
+
+    /// Unique declared column spelling across every source (for VB.NET
+    /// root-level references without a source-qualified head).
+    fn declared_column_spelling(&self, column: &str) -> Option<String> {
+        let fields = self.sources.fields();
+        let columns: Vec<&str> = fields
+            .iter()
+            .filter_map(|field| field.path.split_once('.').map(|(_, rest)| rest))
+            .collect();
+        if columns.contains(&column) {
+            return Some(column.to_string());
+        }
+        let mut matches = columns
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.eq_ignore_ascii_case(column));
+        let first = matches.next()?;
+        if matches.any(|candidate| candidate != first) {
+            return None;
+        }
+        Some(first.to_string())
+    }
+
+    /// True when at least two declared columns match `column` case-insensitively
+    /// with different spellings and none matches exactly (a case-only
+    /// ambiguity in VB.NET report scope).
+    fn column_is_case_ambiguous(&self, column: &str) -> bool {
+        let fields = self.sources.fields();
+        let mut spelling: Option<&str> = None;
+        for field in &fields {
+            let Some((_, candidate)) = field.path.split_once('.') else {
+                continue;
+            };
+            if candidate == column || !candidate.eq_ignore_ascii_case(column) {
+                continue;
+            }
+            match spelling {
+                None => spelling = Some(candidate),
+                Some(first) if first != candidate => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A case-only ambiguous reference is never guessed: emit a typed
+    /// diagnostic and keep the reference unresolved.
+    fn note_ambiguous_field(&mut self, source: &str, column: &str, path: &str) {
+        self.ledger.diagnostic(
+            "decode.field-ambiguous",
+            path.to_string(),
+            format!(
+                "field reference '{column}' is ambiguous for '{source}': declared columns differ only by case; the reference stays unresolved"
+            ),
+        );
+    }
+
+    /// Canonical root binding form of one report reference (`Source.Column`
+    /// with the declared source id and, for VB.NET, the declared column case).
+    /// Exact C# references keep their authored spelling unless they match a
+    /// declaration exactly; unresolved/ambiguous references stay verbatim.
+    fn canonical_root_ref(&mut self, reference: &str) -> String {
+        let reference = reference.trim();
+        if let Some((head, rest)) = reference.split_once('.')
+            && let Some(index) = self.source_index_for_head(head)
+        {
+            let resolved = match self.column_match_for(index, rest) {
+                ColumnMatch::Declared(name) => Ok(name.to_string()),
+                ColumnMatch::Missing => Ok(rest.to_string()),
+                ColumnMatch::Ambiguous => Err(()),
+            };
+            let source_id = self.sources.id(index).to_string();
+            return match resolved {
+                Ok(column) => format!("{source_id}.{column}"),
+                Err(()) => {
+                    self.note_ambiguous_field(&source_id, rest, reference);
+                    reference.to_string()
+                }
+            };
+        }
+        if self.case_insensitive() {
+            if let Some(spelling) = self.declared_column_spelling(reference) {
+                return spelling;
+            }
+            if self.column_is_case_ambiguous(reference) {
+                self.note_ambiguous_field("report scope", reference, reference);
+            }
+        }
+        reference.to_string()
+    }
+
+    fn variable_name_for(&self, token: &str) -> Option<String> {
+        if self.variables.contains_key(token) {
+            return Some(token.to_string());
+        }
+        if !self.case_insensitive() {
+            return None;
+        }
+        let mut matches = self
+            .variables
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case(token));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.clone())
+    }
+
     // Bind a data source column: inside a repeat the path carries the loop
     // alias (`{alias}.{column}`), matching the evaluation/sample-data contract.
     // A declared column keeps its kind and model path (CE2); a column the
-    // source uses without declaring joins the source model (string).
+    // source uses without declaring joins the source model (string). VB.NET
+    // reports resolve names case-insensitively to the declared case; C#
+    // reports keep exact-only matching (a case mismatch is a usage-declared
+    // column, never silently mapped).
     fn bind_field(&mut self, column: &str) -> String {
-        let column = column.trim().to_string();
-        let path = match &self.field_prefix {
-            Some(alias) => format!("{alias}.{column}"),
-            None => column.clone(),
+        let raw = column.trim().to_string();
+        let Some(source_id) = self.field_source.clone() else {
+            return self.bind_root_field(&raw);
         };
-        if !self.catalog.contains(&path) {
-            match self.field_source.clone() {
-                Some(source_id) => {
-                    let kind = match self.sources.kind_of_source(&source_id, &column) {
-                        Some(kind) => kind,
-                        None => {
-                            if let Some(index) = self.sources.index_of(&source_id) {
-                                self.sources.add_column(index, &column, V2FieldType::String);
-                            }
-                            V2FieldType::String
-                        }
-                    };
-                    let alias = self.field_prefix.clone().unwrap_or_default();
-                    self.catalog
-                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
-                }
-                None => {
-                    let kind = self
-                        .sources
-                        .unique_kind(&column)
-                        .map(|kind| v2build::legacy_field_type(&kind))
-                        .unwrap_or(FieldType::String);
-                    self.catalog.add(path.clone(), kind, None);
+        let alias = self.field_prefix.clone().unwrap_or_default();
+        let index = self.sources.index_of(&source_id);
+        let (column, ambiguous) = match index {
+            Some(index) => match self.column_match_for(index, &raw) {
+                ColumnMatch::Declared(name) => (name.to_string(), false),
+                ColumnMatch::Missing => (raw.clone(), false),
+                ColumnMatch::Ambiguous => (raw.clone(), true),
+            },
+            None => (raw.clone(), false),
+        };
+        let path = format!("{alias}.{column}");
+        if ambiguous {
+            if let Some(index) = index {
+                let source_id = self.sources.id(index).to_string();
+                self.note_ambiguous_field(&source_id, &column, &path);
+            }
+            if !self.catalog.contains(&path) {
+                self.catalog.add(path.clone(), FieldType::String, None);
+            }
+            return path;
+        }
+        match index {
+            Some(index) => {
+                let kind = match self.sources.kind(index, &column) {
+                    Some(kind) => kind,
+                    None => {
+                        self.sources.add_column(index, &column, V2FieldType::String);
+                        V2FieldType::String
+                    }
+                };
+                self.catalog
+                    .push_field(source::projected_field(&alias, &source_id, &column, kind));
+            }
+            None => {
+                if !self.catalog.contains(&path) {
+                    self.catalog.add(path.clone(), FieldType::String, None);
                 }
             }
+        }
+        path
+    }
+
+    /// Root-scope (no repeat) binding. A declared source-qualified reference
+    /// keeps the absolute `Source.Column` binding form while its catalog entry
+    /// is the canonical alias-relative projection (`sources.fields()`), so the
+    /// same column referenced from a band and from a page band shares one
+    /// `fields[]` entry. A source head is resolved under the report language
+    /// rule (exact id in C#, exact-first unique CI in VB.NET).
+    fn bind_root_field(&mut self, raw: &str) -> String {
+        if let Some((head, rest)) = raw.split_once('.')
+            && let Some(index) = self.source_index_for_head(head)
+        {
+            let (column, ambiguous) = match self.column_match_for(index, rest) {
+                ColumnMatch::Declared(name) => (name.to_string(), false),
+                ColumnMatch::Missing => (rest.to_string(), false),
+                ColumnMatch::Ambiguous => (rest.to_string(), true),
+            };
+            let source_id = self.sources.id(index).to_string();
+            let alias = self.sources.alias(index).to_string();
+            let path = format!("{source_id}.{column}");
+            if ambiguous {
+                self.note_ambiguous_field(&source_id, &column, &path);
+                if !self.catalog.contains(&path) {
+                    self.catalog.add(path.clone(), FieldType::String, None);
+                }
+                return path;
+            }
+            let kind = match self.sources.kind(index, &column) {
+                Some(kind) => kind,
+                None => {
+                    self.sources.add_column(index, &column, V2FieldType::String);
+                    V2FieldType::String
+                }
+            };
+            self.catalog
+                .push_field(source::projected_field(&alias, &source_id, &column, kind));
+            return path;
+        }
+        let path = if self.case_insensitive() && self.sources.unique_kind_ci(raw).is_some() {
+            self.declared_column_spelling(raw)
+                .unwrap_or_else(|| raw.to_string())
+        } else {
+            if self.case_insensitive() && self.column_is_case_ambiguous(raw) {
+                self.note_ambiguous_field("report scope", raw, raw);
+            }
+            raw.to_string()
+        };
+        if !self.catalog.contains(&path) {
+            let kind = if self.case_insensitive() {
+                self.sources.unique_kind_ci(&path)
+            } else {
+                self.sources.unique_kind(&path)
+            }
+            .map(|kind| v2build::legacy_field_type(&kind))
+            .unwrap_or(FieldType::String);
+            self.catalog.add(path.clone(), kind, None);
         }
         path
     }
@@ -787,14 +1045,25 @@ impl Ctx {
     // Dotted Stimulsoft expressions keep the full relation path (CE2): a
     // leading `{Source}.` head is the loop's own source and is stripped (the
     // alias re-prefixes it), every other segment stays — the model nests the
-    // relation object.
+    // relation object. Under VB.NET the head resolves case-insensitively; in
+    // C# only the exact declared source id is stripped (a case-mismatched head
+    // stays a relation path segment).
     fn relation_path(&mut self, reference: &str) -> String {
         let reference = reference.trim();
-        if let (Some(source), Some((head, tail))) =
-            (self.field_source.as_deref(), reference.split_once('.'))
-            && (head == source || Some(head) == self.field_prefix.as_deref())
+        if let Some((head, tail)) = reference.split_once('.')
+            && let Some(source_id) = self.field_source.as_deref()
         {
-            return tail.to_string();
+            let source_index = self.sources.index_of(source_id);
+            let resolved = self.source_index_for_head(head);
+            let head_is_scope = match resolved {
+                Some(index) => source_index == Some(index),
+                None => false,
+            };
+            let alias_is_scope =
+                self.case_insensitive() && self.field_prefix.as_deref() == Some(head);
+            if head_is_scope || alias_is_scope {
+                return tail.to_string();
+            }
         }
         reference.to_string()
     }
@@ -808,7 +1077,7 @@ impl Ctx {
             .map(str::trim)
             .filter(|d| !d.is_empty())
         {
-            Some(ds) => match self.sources.index_of(ds) {
+            Some(ds) => match self.source_index_for_head(ds) {
                 Some(index) => index,
                 None => self.sources.declare(
                     &mut self.data_sources,
@@ -847,7 +1116,11 @@ impl Ctx {
         for field in self.sources.fields() {
             self.catalog.push_field(field);
         }
-        self.sources.stamp_model_paths(&mut self.catalog.fields);
+        if self.case_insensitive() {
+            self.sources.stamp_model_paths_ci(&mut self.catalog.fields);
+        } else {
+            self.sources.stamp_model_paths(&mut self.catalog.fields);
+        }
     }
 
     fn map_token(&mut self, token: &str, owner: &str) -> Expr {
@@ -904,11 +1177,11 @@ impl Ctx {
             return self.lower_formula(token, owner);
         }
         if !token.contains('.') {
-            if self.variables.contains_key(token) {
+            if let Some(name) = self.variable_name_for(token) {
                 // D018 / CE3: a variable usage lowers to the engine call by id
                 // — the definition stays the single evaluation point (never
                 // the inlined source text).
-                let id = crate::totals::sanitize_total_id(token);
+                let id = crate::totals::sanitize_total_id(&name);
                 return Expr::Script(format!("variable(\"{id}\")"));
             }
             let param = format!("?{token}");
@@ -1135,7 +1408,7 @@ impl Ctx {
                 .with_payload(format!("{{{token}}}"));
             return Some(Expr::Dropped);
         }
-        let field = refs.into_iter().next().expect("exactly one ref");
+        let field = self.canonical_root_ref(&refs.into_iter().next().expect("exactly one ref"));
         // The ref keeps the source-qualified head (`OrderLines.Qty`) — the
         // runtime row-source rule strips it against the repeat's collection.
         let shape = format!("{}|{field}|report|", kind.as_str());
@@ -2218,7 +2491,11 @@ impl Ctx {
                 // Condition); a footer band pairs to its header level by name
                 // and inherits the key.
                 let key = if is_header {
-                    match condition.as_ref().and_then(|c| mrt_group_key(c)) {
+                    match condition
+                        .as_ref()
+                        .and_then(|c| mrt_group_key(c))
+                        .map(|key| self.canonical_root_ref(&key))
+                    {
                         Some(key) => Some(key),
                         None => {
                             match condition {
@@ -2262,7 +2539,7 @@ impl Ctx {
                 // declared source.
                 let (prefix, source) = match group_band_member(el, is_header) {
                     Some(member) => {
-                        let index = match self.sources.index_of(&member) {
+                        let index = match self.source_index_for_head(&member) {
                             Some(index) => index,
                             None => self.sources.declare(
                                 &mut self.data_sources,
@@ -2412,6 +2689,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, Im
         unit_factors: units::HUNDREDTH_INCH,
         field_prefix: None,
         field_source: None,
+        identifier_case: identifier_case(root),
         errors: Vec::new(),
         conditions_noted: false,
         style_map_noted: std::collections::HashSet::new(),

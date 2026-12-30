@@ -451,6 +451,14 @@ pub struct DataSource {
     /// readers ignore the key (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<DataModel>,
+    /// Project-scoped model reference (D021, §9.1): a model id matching
+    /// `^[A-Za-z0-9_-]+$` that resolves to
+    /// `<project-root>/<data.model_dir>/<modelRef>.model.json`. Mutually
+    /// exclusive with inline `model` (`model.refInlineConflict`); the host
+    /// materializes the referenced model before validation. Additive optional
+    /// property: absent = no project reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_ref: Option<String>,
 }
 
 /// The evaluation scope of a [`VariableDef`] (docs/FORMAT.md §Variables).

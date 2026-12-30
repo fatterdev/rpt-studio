@@ -313,6 +313,9 @@ fn data_sources_value(ir: &ProjectIr, depth: u32) -> Value {
                 if let Some(model) = &source.model {
                     value.insert("model".to_string(), model_value(model, depth));
                 }
+                if let Some(model_ref) = &source.model_ref {
+                    value.insert("modelRef".to_string(), json!(model_ref));
+                }
                 Value::Object(value)
             })
             .collect(),

@@ -428,15 +428,27 @@ fn data_parts(data: Option<&core2::NodeData>) -> (Option<String>, Option<String>
     }
 }
 
-/// The declared display format of a path: exact catalog match first, then the
-/// path with its first segment (loop alias / table qualifier) stripped — the
-/// v1 `field_format_for` rule (docs/FORMAT.md §Formatting).
+/// The declared display format of a path: exact `fields[].path`, then exact
+/// `fields[].modelPath`, then the same two checks after stripping the first
+/// path segment (loop alias / table qualifier). Exact matches stop even when
+/// they declare no format; exporters are case-sensitive (no case folding).
 fn format_for(fields: &[core2::Field], path: &str) -> Option<FieldFormat> {
-    let exact = fields.iter().find(|field| field.path == path);
-    let field = exact.or_else(|| {
-        let (_, rest) = path.split_once('.')?;
-        fields.iter().find(|field| field.path == rest)
-    })?;
+    if let Some(field) = fields.iter().find(|field| field.path == path) {
+        return export_format(field.format.as_ref()?);
+    }
+    if let Some(field) = fields
+        .iter()
+        .find(|field| field.model_path.as_deref() == Some(path))
+    {
+        return export_format(field.format.as_ref()?);
+    }
+    let (_, rest) = path.split_once('.')?;
+    if let Some(field) = fields.iter().find(|field| field.path == rest) {
+        return export_format(field.format.as_ref()?);
+    }
+    let field = fields
+        .iter()
+        .find(|field| field.model_path.as_deref() == Some(rest))?;
     export_format(field.format.as_ref()?)
 }
 
@@ -506,5 +518,94 @@ fn export_role(role: &core2::Role) -> Option<SectionRole> {
         | core2::Role::GroupFooter
         | core2::Role::Detail
         | core2::Role::Other(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_for;
+    use rpt_core::v2::{Field, FieldFormat, FieldType, FormatKind};
+
+    fn field(path: &str, model_path: Option<&str>, pattern: Option<&str>) -> Field {
+        Field {
+            path: path.to_string(),
+            kind: FieldType::Number,
+            label: None,
+            description: None,
+            source_id: model_path.map(|_| "Source".to_string()),
+            model_path: model_path.map(str::to_string),
+            format: pattern.map(|pattern| FieldFormat::new(FormatKind::Number, pattern)),
+            prompt: None,
+            default: None,
+            multi: None,
+        }
+    }
+
+    #[test]
+    fn format_lookup_exact_path_then_model_path_then_stripped() {
+        let fields = vec![field("qty", None, Some("0.00"))];
+        assert_eq!(
+            format_for(&fields, "qty").map(|f| f.pattern),
+            Some("0.00".to_string())
+        );
+        assert_eq!(
+            format_for(&fields, "orders.qty").map(|f| f.pattern),
+            Some("0.00".to_string()),
+            "first segment is stripped when no exact match exists"
+        );
+
+        let canonical = vec![field(
+            "command.Amount",
+            Some("Command.Amount"),
+            Some("#,##0.00"),
+        )];
+        assert_eq!(
+            format_for(&canonical, "Command.Amount").map(|f| f.pattern),
+            Some("#,##0.00".to_string()),
+            "exact modelPath matches the canonical root binding"
+        );
+        assert_eq!(
+            format_for(&canonical, "row.Command.Amount").map(|f| f.pattern),
+            Some("#,##0.00".to_string()),
+            "stripped path matches the exact modelPath too"
+        );
+        assert!(
+            format_for(&canonical, "command.amount").is_none(),
+            "case-sensitive"
+        );
+    }
+
+    #[test]
+    fn format_lookup_exact_matches_without_format_stop_fallthrough() {
+        let fields = vec![
+            field("orders.qty", None, None),
+            field("qty", None, Some("0.00")),
+        ];
+        assert!(format_for(&fields, "orders.qty").is_none());
+        let fields = vec![
+            field("qty", None, None),
+            field("other", Some("orders.qty"), Some("0.0")),
+        ];
+        assert_eq!(
+            format_for(&fields, "orders.qty").map(|f| f.pattern),
+            Some("0.0".to_string()),
+            "exact modelPath matches before the stripped fallback"
+        );
+        let fields = vec![
+            field("qty", None, Some("0.00")),
+            field("other", Some("orders.qty"), None),
+        ];
+        assert!(
+            format_for(&fields, "orders.qty").is_none(),
+            "exact modelPath without format stops before the stripped fallback"
+        );
+        let fields = vec![
+            field("orders.qty", None, None),
+            field("other", Some("orders.qty"), Some("0.0")),
+        ];
+        assert!(
+            format_for(&fields, "orders.qty").is_none(),
+            "exact field.path without format wins and stops before modelPath"
+        );
     }
 }

@@ -98,7 +98,8 @@ const view = {
   acceptDocumentIr: (ir) => events.push({ type: "ir", name: ir.meta.name }),
   acceptDocumentState: (state) =>
     events.push({ type: "state", name: state.ir.meta.name, ref: state.reportset.id }),
-  acceptSampleData: (sample) => events.push({ type: "sample", name: sample?.customer?.name }),
+  acceptSampleData: (sample, projectSample) =>
+    events.push({ type: "sample", name: sample?.customer?.name, project: projectSample?.project }),
 };
 document.attach(view);
 check("attach counts the view", document.viewCount() === 1);
@@ -193,6 +194,84 @@ check(
   savedCall.manifestText === '{"raw":true}' && cleanDoc.manifestText === '{"raw":true}'
 );
 cleanDoc.dispose();
+
+console.log("linked project models (D021):");
+const linkedModel = {
+  version: 1,
+  root: { name: "ReportDataSet", kind: "object", children: [{ name: "id", kind: "number" }] },
+};
+const linkedSourceIr = {
+  ...clone(irA),
+  dataSources: [{ id: "s1", kind: "sql", modelRef: "shared" }],
+};
+const materializedIr = {
+  ...clone(irA),
+  dataSources: [{ id: "s1", kind: "sql", model: linkedModel }],
+};
+const linkedLoaded = {
+  ...loaded,
+  ir: clone(materializedIr),
+  sourceIr: clone(linkedSourceIr),
+  projectSample: { project: true },
+  manifestText: '{"linked":true}',
+};
+const linkedDoc = new docModule.DesignerDocument(uri, loaded.ref, linkedLoaded, io);
+check("linked document knows its source is linked", linkedDoc.hasLinkedModelRefs() === true);
+check(
+  "workspaceIr restores modelRef and drops the materialized inline model",
+  linkedDoc.workspaceIr().dataSources[0].modelRef === "shared" &&
+    linkedDoc.workspaceIr().dataSources[0].model === undefined &&
+    linkedDoc.ir.dataSources[0].model?.version === 1
+);
+const linkedEdited = clone(materializedIr);
+linkedEdited.meta.name = "Linked edited";
+linkedDoc.applyEdit(clone(materializedIr), linkedEdited, "Edit linked");
+await linkedDoc.save();
+check(
+  "saving a linked report keeps modelRef and drops the inline model",
+  savedCall.ir.meta.name === "Linked edited" &&
+    savedCall.ir.dataSources[0].modelRef === "shared" &&
+    savedCall.ir.dataSources[0].model === undefined
+);
+check(
+  "linked save canonical manifest text is the workspace linked form",
+  JSON.parse(linkedDoc.manifestText).dataSources[0].modelRef === "shared" &&
+    JSON.parse(linkedDoc.manifestText).dataSources[0].model === undefined
+);
+check("linked save clears dirty and keeps the materialized view IR", linkedDoc.dirty === false && linkedDoc.ir.dataSources[0].model?.version === 1);
+await linkedDoc.backup();
+check(
+  "hot-exit backup of a linked report packs the materialized inline model",
+  packedCall.ir.dataSources[0].model?.version === 1 &&
+    packedCall.manifestText !== undefined &&
+    JSON.parse(packedCall.manifestText).dataSources[0].modelRef === undefined &&
+    JSON.parse(packedCall.manifestText).dataSources[0].model?.version === 1
+);
+linkedDoc.attach(view);
+linkedDoc.setProjectSample({ project: "fallback" });
+check(
+  "project sample changes broadcast to views",
+  events.some((e) => e.type === "sample" && e.project === "fallback")
+);
+linkedDoc.applyState(
+  {
+    reportset: loaded.ref,
+    ir: clone(materializedIr),
+    sourceIr: clone(linkedSourceIr),
+    assets: {},
+    sampleData: undefined,
+    projectSample: { project: true },
+    manifestText: '{"linked":true}',
+  },
+  false
+);
+check(
+  "applyState keeps the linked topology and project sample",
+  linkedDoc.hasLinkedModelRefs() === true &&
+    linkedDoc.projectSample?.project === true &&
+    linkedDoc.workspaceIr().dataSources[0].modelRef === "shared"
+);
+linkedDoc.dispose();
 
 document.detach(view);
 check("detach removes the view", document.viewCount() === 0);

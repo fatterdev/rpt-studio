@@ -32,7 +32,16 @@ export interface LossFilters {
   importer: string;
 }
 
-/** One resolve patch: the closed set of capability-backed fixes (WP12). */
+/** One RFC 6901 JSON-pointer edit (the `edit` patch kind below). */
+export type LossEditOp =
+  | { op: "set"; path: string; value: unknown }
+  | { op: "add"; path: string; value: unknown }
+  | { op: "remove"; path: string };
+
+/** One resolve patch: the closed set of capability-backed fixes (WP12) plus
+ * the audited `edit` patch the AI-assisted import flow uses for losses whose
+ * resolution is a concrete document change rather than a single capability
+ * (the edits are recorded verbatim in `decisions[]` and replayed on re-import). */
 export type LossPatch =
   | { kind: "binding"; nodeId: string; expr: IrExpr }
   | { kind: "filter"; nodeId: string; filter: IrExpr }
@@ -49,7 +58,8 @@ export type LossPatch =
       multi?: boolean;
     }
   | { kind: "groupKey"; nodeId: string; groupId: string; keyPath: string; sortDir?: IrSortDir }
-  | { kind: "barcode"; nodeId: string; symbology: IrBarcodeSymbology };
+  | { kind: "barcode"; nodeId: string; symbology: IrBarcodeSymbology }
+  | { kind: "edit"; summary: string; ops: LossEditOp[] };
 
 const FINAL_AGGS: IrCrosstabAgg[] = [
   "sum",
@@ -633,11 +643,146 @@ function validateStyleHints(style: IrNodeStyle): string | undefined {
 
 /** Applies one capability-backed patch to the IR in place. The caller owns the
  * clone; a rejected patch leaves the IR untouched. */
+function pointerTokens(path: string): string[] | undefined {
+  if (!path.startsWith("/")) {
+    return undefined;
+  }
+  return path
+    .slice(1)
+    .split("/")
+    .map((token) => token.replace(/~1/g, "/").replace(/~0/g, "~"));
+}
+
+function pointerParent(
+  root: unknown,
+  tokens: string[]
+): { parent: unknown; key: string } | undefined {
+  let current: unknown = root;
+  for (const token of tokens.slice(0, -1)) {
+    if (Array.isArray(current)) {
+      const index = Number(token);
+      if (!Number.isInteger(index) || index < 0 || index >= current.length) {
+        return undefined;
+      }
+      current = current[index];
+    } else if (current && typeof current === "object") {
+      if (!Object.prototype.hasOwnProperty.call(current, token)) {
+        return undefined;
+      }
+      current = (current as Record<string, unknown>)[token];
+    } else {
+      return undefined;
+    }
+  }
+  return { parent: current, key: tokens[tokens.length - 1] };
+}
+
+/** Resolves one RFC 6901 JSON pointer against a document. */
+export function getJsonPointer(root: unknown, path: string): { found: boolean; value?: unknown } {
+  const tokens = pointerTokens(path);
+  if (!tokens || tokens.length === 0) {
+    return { found: false };
+  }
+  let current: unknown = root;
+  for (const token of tokens) {
+    if (Array.isArray(current)) {
+      const index = Number(token);
+      if (!Number.isInteger(index) || index < 0 || index >= current.length) {
+        return { found: false };
+      }
+      current = current[index];
+    } else if (current && typeof current === "object") {
+      if (!Object.prototype.hasOwnProperty.call(current, token)) {
+        return { found: false };
+      }
+      current = (current as Record<string, unknown>)[token];
+    } else {
+      return { found: false };
+    }
+  }
+  return { found: true, value: current };
+}
+
+/** Applies the `edit` patch operations to a cloned document. */
+export function applyJsonPointerOps(
+  root: unknown,
+  ops: LossEditOp[]
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return fail("edit patch needs at least one operation");
+  }
+  const next = structuredClone(root);
+  for (const [index, op] of ops.entries()) {
+    if (!op || typeof op !== "object" || typeof op.path !== "string") {
+      return fail(`edit op ${index} is malformed`);
+    }
+    const tokens = pointerTokens(op.path);
+    if (!tokens || tokens.length === 0) {
+      return fail(`edit op ${index} has an invalid JSON pointer ${JSON.stringify(op.path)}`);
+    }
+    const location = pointerParent(next, tokens);
+    if (!location) {
+      return fail(`edit op ${index} path ${op.path} does not resolve`);
+    }
+    const { parent, key } = location;
+    if (Array.isArray(parent)) {
+      if (op.op === "add") {
+        const at = key === "-" ? parent.length : Number(key);
+        if (!Number.isInteger(at) || at < 0 || at > parent.length) {
+          return fail(`edit op ${index} array index ${key} is out of range`);
+        }
+        parent.splice(at, 0, structuredClone(op.value));
+      } else {
+        const at = Number(key);
+        if (!Number.isInteger(at) || at < 0 || at >= parent.length) {
+          return fail(`edit op ${index} array index ${key} is out of range`);
+        }
+        if (op.op === "remove") {
+          parent.splice(at, 1);
+        } else {
+          parent[at] = structuredClone(op.value);
+        }
+      }
+    } else if (parent && typeof parent === "object") {
+      const record = parent as Record<string, unknown>;
+      if (op.op === "remove") {
+        if (!Object.prototype.hasOwnProperty.call(record, key)) {
+          return fail(`edit op ${index} cannot remove missing path ${op.path}`);
+        }
+        delete record[key];
+      } else {
+        record[key] = structuredClone(op.value);
+      }
+    } else {
+      return fail(`edit op ${index} parent of ${op.path} is not a container`);
+    }
+  }
+  return { ok: true, value: next };
+}
+
 export function applyLossPatch(
   ir: ProjectIR,
   patch: LossPatch
 ): { ok: true } | { ok: false; error: string } {
   switch (patch.kind) {
+    case "edit": {
+      if (typeof patch.summary !== "string" || patch.summary.trim().length === 0) {
+        return fail("edit patch needs a non-empty summary");
+      }
+      const applied = applyJsonPointerOps(ir, patch.ops);
+      if (!applied.ok) {
+        return applied;
+      }
+      if (!applied.value || typeof applied.value !== "object") {
+        return fail("edit patch produced a non-object document");
+      }
+      // Replace the caller's object in place so callers keep their reference.
+      for (const key of Object.keys(ir)) {
+        delete (ir as unknown as Record<string, unknown>)[key];
+      }
+      Object.assign(ir, applied.value as Record<string, unknown>);
+      return { ok: true };
+    }
     case "binding": {
       const node = findNodeAnywhere(ir, patch.nodeId);
       if (!node) {
@@ -902,10 +1047,29 @@ function sameValue(a: unknown, b: unknown): boolean {
 /** Whether the IR currently carries the state a decision's patch asks for. */
 export function decisionApplies(ir: ProjectIR, decision: IrLossDecision): boolean {
   const patch = decision.patch as LossPatch;
-  if (!patch || typeof patch !== "object" || patchKindForCatalog(decision.catalogId) !== patch.kind) {
+  if (
+    !patch ||
+    typeof patch !== "object" ||
+    (patch.kind !== "edit" && patchKindForCatalog(decision.catalogId) !== patch.kind)
+  ) {
     return false;
   }
   switch (patch.kind) {
+    case "edit": {
+      if (!Array.isArray(patch.ops) || patch.ops.length === 0) {
+        return false;
+      }
+      return patch.ops.every((op) => {
+        if (!op || typeof op !== "object" || typeof op.path !== "string") {
+          return false;
+        }
+        const current = getJsonPointer(ir, op.path);
+        if (op.op === "remove") {
+          return !current.found;
+        }
+        return current.found && sameValue(current.value, op.value);
+      });
+    }
     case "binding": {
       if (!isExpr(patch.expr)) {
         return false;
@@ -1036,12 +1200,21 @@ export function resolveLossEntry(
   if (!entry) {
     return fail(`unknown loss occurrence ${occurrenceId}`);
   }
-  const expected = patchKindForCatalog(entry.catalogId);
-  if (!expected) {
-    return fail(`${entry.catalogId} has no capability-backed resolve patch`);
-  }
-  if (patch?.kind !== expected) {
-    return fail(`${entry.catalogId} resolves with a ${expected} patch, not ${String(patch?.kind)}`);
+  if (patch.kind === "edit") {
+    if (typeof patch.summary !== "string" || patch.summary.trim().length === 0) {
+      return fail("edit patch needs a non-empty summary");
+    }
+    if (!Array.isArray(patch.ops) || patch.ops.length === 0) {
+      return fail("edit patch needs at least one operation");
+    }
+  } else {
+    const expected = patchKindForCatalog(entry.catalogId);
+    if (!expected) {
+      return fail(`${entry.catalogId} has no capability-backed resolve patch`);
+    }
+    if (patch.kind !== expected) {
+      return fail(`${entry.catalogId} resolves with a ${expected} patch, not ${String(patch.kind)}`);
+    }
   }
   const applied = applyLossPatch(ir, patch);
   if (!applied.ok) {
@@ -1081,10 +1254,14 @@ export function reapplyLossDecisions(
       continue; // orphan: conserved, the ledger projection names it
     }
     const entry = losses[index];
-    if (patchKindForCatalog(entry.catalogId) !== (decision.patch as LossPatch)?.kind) {
+    const decisionPatch = decision.patch as LossPatch;
+    if (
+      decisionPatch?.kind !== "edit" &&
+      patchKindForCatalog(entry.catalogId) !== decisionPatch?.kind
+    ) {
       continue; // pending: the row keeps its Open entry
     }
-    const applied = applyLossPatch(next, decision.patch as LossPatch);
+    const applied = applyLossPatch(next, decisionPatch);
     if (!applied.ok) {
       continue;
     }

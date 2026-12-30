@@ -19,6 +19,27 @@
   padding: 0 3px;
 }
 
+/* Design-mode placeholders only (data values/preview keep normal wrapping):
+   the outer field stays overflow-visible so the selection badge above it is
+   never clipped, while the inner text clips inside the frame. */
+.rs-field--design {
+  box-sizing: border-box;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.rs-field--design > .rs-field-text {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-abs.rs-field--design > .rs-field-text {
+  width: 100%;
+}
+
 .rs-field--unset {
   color: var(--vscode-descriptionForeground, #888);
   font-style: italic;

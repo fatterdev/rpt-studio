@@ -68,7 +68,25 @@ check("open reads as needs attention", copy.lossStatusLabel("open") === "Needs a
 check("out of scope reads as not portable", copy.lossStatusLabel("outOfScope") === "Not portable");
 check("status help explains both states", copy.lossStatusHelp("open").length > 20 && copy.lossStatusHelp("outOfScope").length > 20);
 
-check("host data reason is plain", copy.lossOutOfScopeReason("hostData").includes("host application"));
+const hostDataEn = copy.lossOutOfScopeReason("hostData");
+check("host data reason is plain", hostDataEn.includes("host application"));
+check(
+  "host data reason names the neutral data model",
+  hostDataEn.includes("neutral data model") && hostDataEn.includes("runtime")
+);
+check("host data reason keeps the no-database boundary", hostDataEn.includes("never connects to a database"));
+check(
+  "host data reason accepts the importer message form",
+  copy.lossOutOfScopeReason("hostData: connection stays with the host").includes("neutral data model")
+);
+check(
+  "reason source prefers a valid message over a blank/legacy payload",
+  copy.lossOutOfScopeReasonSource({ message: "hostData: connection", payload: "" }) ===
+    "hostData: connection" &&
+    copy.lossOutOfScopeReasonSource({ payload: "hostData" }) === "hostData" &&
+    copy.lossOutOfScopeReasonSource({ message: "hostData: connection", payload: "other" }) ===
+      "hostData: connection"
+);
 check("font reason is plain", copy.lossOutOfScopeReason("fontLicense").includes("licensing"));
 check("foreign runtime reason is plain", copy.lossOutOfScopeReason("foreignRuntime").includes(".NET"));
 check("native library reason is plain", copy.lossOutOfScopeReason("nativeLibrary").includes("native library"));
@@ -102,7 +120,11 @@ check(
   copy.lossCatalogCopy("loss.kind.chart", "it").title !== copy.lossCatalogCopy("loss.kind.chart", "en").title
 );
 check("Italian status label", copy.lossStatusLabel("open", "it") === "Da controllare");
-check("Italian out-of-scope reason", copy.lossOutOfScopeReason("hostData", "it").includes("database"));
+const hostDataIt = copy.lossOutOfScopeReason("hostData", "it");
+check(
+  "Italian out-of-scope reason",
+  hostDataIt.includes("database") && hostDataIt.includes("modello dati neutro")
+);
 check("Italian provenance", copy.lossProvenance({ sourceRef: "Chart1" }, "rdl", "it") === 'Da "Chart1" nel report rdl');
 check("Italian decision state", copy.decisionStateLabel("orphan", "it") === "Non corrisponde più");
 

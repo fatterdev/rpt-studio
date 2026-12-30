@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # Keep the full-length SHA pins in .github/workflows current. Dependabot
+  # rewrites the SHA and the trailing "# vX" comment in one PR.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Rome"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 5

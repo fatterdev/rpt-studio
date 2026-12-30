@@ -19,6 +19,7 @@ pub mod map;
 pub mod pdf;
 mod positioned;
 pub mod render;
+pub mod snapshot;
 pub mod sparkline;
 pub mod template;
 mod totals;
@@ -32,8 +33,12 @@ pub use totals::{ComputeTotalsResult, compute_totals};
 // v2 template loading (D015 / WP16): `"0"`/`"1"` migrate in memory, `"2"`
 // executes directly; the adapter feeds the same engine, so parity with the
 // legacy path is structural.
+pub use snapshot::{
+    LayoutSnapshot, SnapshotOp, SnapshotPage, decode_winansi, snapshot_from_pages, snapshot_page,
+};
 pub use template::{
-    RuntimeTemplate, compute_template_totals, render_template_to_html, render_template_to_pdf,
+    RuntimeTemplate, compute_template_totals, render_template_to_html, render_template_to_layout,
+    render_template_to_pdf,
 };
 // The expression facade (D014 / WP5): the designer preview calls the same
 // engine the runtime renders with — one source of truth, no TS mirror.

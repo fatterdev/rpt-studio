@@ -34,11 +34,11 @@ use rpt_model::{
 };
 
 use crate::expr;
-use crate::source::Sources;
+use crate::source::{ColumnMatch, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_role_section, band_section, content_box_mm, frame_um, framed_section, mm,
-    non_empty, page_size, round1, sanitize_alias,
+    non_empty, page_size, round1,
 };
 use crate::v2build;
 use crate::{ImportError, ImportedProject, LossLedger, out_of_scope};
@@ -210,7 +210,7 @@ fn import_at_depth(
     ctx.catalog.sources.finish(&mut ctx.data_sources);
     ctx.catalog
         .sources
-        .stamp_model_paths(&mut ctx.catalog.fields);
+        .stamp_model_paths_ci(&mut ctx.catalog.fields);
 
     let ir = v2build::project(v2build::ProjectParts {
         meta,
@@ -297,15 +297,14 @@ impl Ctx<'_> {
     /// totals and summaries reset on a group change — WP8). Field references
     /// are case-insensitive in Crystal.
     fn group_level_by_key(&self, raw_key: &str) -> Option<usize> {
-        let key = normalize_ref(raw_key);
+        let key = self.canonical_root_path(raw_key);
         if key.is_empty() {
             return None;
         }
-        self.report
-            .data_definition
-            .groups
-            .iter()
-            .position(|g| normalize_ref(&g.condition_field).eq_ignore_ascii_case(&key))
+        self.report.data_definition.groups.iter().position(|g| {
+            self.canonical_root_path(&g.condition_field)
+                .eq_ignore_ascii_case(&key)
+        })
     }
 
     fn special_type_for(&self, raw: &str) -> Option<SpecialFieldType> {
@@ -341,6 +340,27 @@ impl Ctx<'_> {
         self.links
             .iter()
             .find(|link| link.param.trim_start_matches('?').eq_ignore_ascii_case(key))
+    }
+
+    /// `true` while a repeat-scoped band maps (detail, group header/footer):
+    /// field bindings use the loop alias (`command.name`); outside repeat
+    /// scope they use the declared source id / model root (`Command.name`).
+    fn in_repeat_scope(&self) -> bool {
+        self.mapping_detail || self.mapping_group_level.is_some()
+    }
+
+    /// Canonicalize one field reference for the current mapping scope and
+    /// ensure its catalog entry exists. Returns the node binding path.
+    fn ensure_path(&mut self, raw: &str, field: &FieldObject) -> String {
+        let in_repeat = self.in_repeat_scope();
+        self.catalog
+            .ensure_path(raw, field, &mut self.ledger, in_repeat)
+    }
+
+    /// Canonical declared-root form of one Crystal reference (used by totals,
+    /// group keys and resetOn, which are resolved against the model root).
+    fn canonical_root_path(&self, raw: &str) -> String {
+        self.catalog.canonical_root_path(&normalize_ref(raw))
     }
 
     fn areas(&mut self) -> Vec<Node> {
@@ -506,8 +526,15 @@ impl Ctx<'_> {
             .chain(footer_bands.iter())
             .any(|band| band.is_some());
         // The record selection (D014 / WP11, docs/FORMAT.md §Filters): the
-        // report-level boolean lowers into the detail repeat's row filter.
-        let record_filter = self.record_selection_filter();
+        // report-level boolean lowers into the detail repeat's row filter. It
+        // executes per detail row, so its bindings use the repeat scope.
+        let record_filter = {
+            let was_detail = self.mapping_detail;
+            self.mapping_detail = true;
+            let filter = self.record_selection_filter();
+            self.mapping_detail = was_detail;
+            filter
+        };
 
         if !detail_children.is_empty() {
             let (collection, alias) = self.choose_collection(&detail_refs);
@@ -617,7 +644,12 @@ impl Ctx<'_> {
                 Ok(period) => period,
                 Err(_) => continue,
             };
-            let key_path = normalize_ref(&group.condition_field);
+            let normalized_key = normalize_ref(&group.condition_field);
+            if let Some(message) = self.catalog.ambiguous_ref(&normalized_key) {
+                self.ledger
+                    .diagnostic("decode.field-ambiguous", normalized_key.clone(), message);
+            }
+            let key_path = self.catalog.canonical_root_path(&normalized_key);
             if period.is_some() {
                 // A period group needs a date value: the source field's
                 // declared type is the import-time gate (a non-date key would
@@ -1204,16 +1236,22 @@ impl Ctx<'_> {
         }
         // The dimension fields join the catalog like every reference (their
         // types come from the definitions when present).
-        let row_key_path = normalize_ref(&row_dim.field_ref);
-        let col_key_path = normalize_ref(&col_dim.field_ref);
-        let measure_path = normalize_ref(&measure.field);
+        let row_key_path = self
+            .catalog
+            .canonical_root_path(&normalize_ref(&row_dim.field_ref));
+        let col_key_path = self
+            .catalog
+            .canonical_root_path(&normalize_ref(&col_dim.field_ref));
+        let measure_path = self
+            .catalog
+            .canonical_root_path(&normalize_ref(&measure.field));
         for path in [&row_key_path, &col_key_path] {
             let synthetic = FieldObject {
                 data_source: path.clone(),
                 ref_kind: FieldRefKind::DatabaseField,
                 ..FieldObject::default()
             };
-            self.catalog.ensure_path(path, &synthetic, &mut self.ledger);
+            self.ensure_path(path, &synthetic);
             refs.push(path.clone());
         }
         if !measure_path.is_empty() {
@@ -1222,8 +1260,7 @@ impl Ctx<'_> {
                 ref_kind: FieldRefKind::DatabaseField,
                 ..FieldObject::default()
             };
-            self.catalog
-                .ensure_path(&measure_path, &synthetic, &mut self.ledger);
+            self.ensure_path(&measure_path, &synthetic);
             refs.push(measure_path.clone());
         }
         let id = self.ids.alloc(object_name);
@@ -1340,6 +1377,7 @@ impl Ctx<'_> {
                 category_raw.clone(),
             );
         }
+        let category_path = self.catalog.canonical_root_path(&category_raw);
         let data_refs: Vec<&String> = chart
             .data_refs
             .iter()
@@ -1354,22 +1392,28 @@ impl Ctx<'_> {
                 chart.data_refs.join("; "),
             );
         }
-        let measure_path = normalize_ref(data_refs[0]);
-        if measure_path.starts_with('@') {
+        let measure_raw = normalize_ref(data_refs[0]);
+        if measure_raw.starts_with('@') {
             return open(
                 format!(
-                    "chart value is a formula ({measure_path}); the closed shape aggregates a plain field path"
+                    "chart value is a formula ({measure_raw}); the closed shape aggregates a plain field path"
                 ),
-                measure_path.clone(),
+                measure_raw.clone(),
             );
         }
+        let measure_path = self.catalog.canonical_root_path(&measure_raw);
         // The measure operation is attributed like a cross-tab measure: the
         // decode can name it only when the report carries exactly one summary
         // definition over the value field (Crystal's `Count` keeps the
-        // placed-summary rationale — the SDK counts non-null values).
+        // placed-summary rationale - the SDK counts non-null values).
         let measures = rpt_model::crosstab_measures(self.report);
         let agg = match measures.as_slice() {
-            [measure] if normalize_ref(&measure.field) == measure_path => {
+            [measure]
+                if self
+                    .catalog
+                    .canonical_root_path(&normalize_ref(&measure.field))
+                    == measure_path =>
+            {
                 match summary_kind(&measure.operation) {
                     Some(agg) => agg,
                     None => {
@@ -1392,26 +1436,24 @@ impl Ctx<'_> {
         };
         // The category/value fields join the catalog like every reference.
         let synthetic = FieldObject {
-            data_source: category_raw.clone(),
+            data_source: category_path.clone(),
             ref_kind: FieldRefKind::DatabaseField,
             ..FieldObject::default()
         };
-        self.catalog
-            .ensure_path(&category_raw, &synthetic, &mut self.ledger);
-        refs.push(category_raw.clone());
+        self.ensure_path(&category_path, &synthetic);
+        refs.push(category_path.clone());
         let synthetic = FieldObject {
             data_source: measure_path.clone(),
             ref_kind: FieldRefKind::DatabaseField,
             ..FieldObject::default()
         };
-        self.catalog
-            .ensure_path(&measure_path, &synthetic, &mut self.ledger);
+        self.ensure_path(&measure_path, &synthetic);
         refs.push(measure_path.clone());
         let id = self.ids.alloc(object_name);
         let mut node = v2build::node(id, NodeKind::Chart).with_frame(frame.clone());
         node.chart = Some(v2build::chart(
             kind,
-            category_raw,
+            category_path,
             vec![ChartSeries {
                 path: measure_path,
                 agg,
@@ -1735,9 +1777,7 @@ impl Ctx<'_> {
         if let Some(link) = self.link_param_for(raw).cloned() {
             return match link.main {
                 MainRef::Path(main_path) => {
-                    let path = self
-                        .catalog
-                        .ensure_path(&main_path, field, &mut self.ledger);
+                    let path = self.ensure_path(&main_path, field);
                     // The inference refs keep the source-qualified head: the
                     // repeat's collection inference matches declared tables
                     // (WP4 follow-up), never the canonical binding form.
@@ -1759,7 +1799,7 @@ impl Ctx<'_> {
                 }
             };
         }
-        let path = self.catalog.ensure_path(raw, field, &mut self.ledger);
+        let path = self.ensure_path(raw, field);
         // Inference refs keep the source-qualified head: the detail repeat's
         // collection inference matches declared tables, never the canonical
         // binding form (WP4 follow-up).
@@ -1791,7 +1831,7 @@ impl Ctx<'_> {
         refs: &mut Vec<String>,
         frame: rpt_core::Frame,
     ) -> Option<Node> {
-        let path = self.catalog.ensure_path(raw, field, &mut self.ledger);
+        let path = self.ensure_path(raw, field);
         // Inference refs keep the source-qualified head (see `field_object`).
         refs.push(normalize_ref(raw));
         // A summary inside the detail band prints the running value per
@@ -1828,7 +1868,7 @@ impl Ctx<'_> {
                     let group = &self.report.data_definition.groups[level];
                     (
                         TotalScope::Group,
-                        Some(normalize_ref(&group.condition_field)),
+                        Some(self.canonical_root_path(&group.condition_field)),
                     )
                 }
                 None => (TotalScope::Report, None),
@@ -1882,12 +1922,13 @@ impl Ctx<'_> {
                     && def.secondary_summarized_field.trim().is_empty()
                     && let Some(kind) = summary_kind(&def.operation)
                 {
-                    return Some((kind, field_path));
+                    return Some((kind, self.canonical_root_path(&field_path)));
                 }
                 return None;
             }
         }
         parse_summary_raw(raw)
+            .map(|(kind, field_path)| (kind, self.catalog.canonical_root_path(&field_path)))
     }
 
     /// The lowered Rhai script of one Crystal formula (D014 / WP5): the body
@@ -2184,7 +2225,10 @@ impl Ctx<'_> {
             && def.reset == rpt_model::ResetConditionType::NoCondition
             && !field_path.is_empty()
         {
-            return Some((TotalKind::RunningValue, field_path));
+            return Some((
+                TotalKind::RunningValue,
+                self.catalog.canonical_root_path(&field_path),
+            ));
         }
         None
     }
@@ -2218,14 +2262,13 @@ impl Ctx<'_> {
                 _ => None,
             });
         if let Some(def) = def {
-            let field_path = normalize_ref(&def.summarized_field);
+            let field_path = self.canonical_root_path(&def.summarized_field);
             if def.operation == SummaryOperation::Sum
                 && def.evaluation == rpt_model::EvaluationConditionType::NoCondition
                 && def.reset == rpt_model::ResetConditionType::NoCondition
                 && !field_path.is_empty()
             {
-                self.catalog
-                    .ensure_path(&field_path, field, &mut self.ledger);
+                self.ensure_path(&field_path, field);
                 // Inference refs keep the source-qualified head (see above).
                 refs.push(field_path.clone());
                 let node_id = self.ids.alloc(&object.name);
@@ -2250,11 +2293,12 @@ impl Ctx<'_> {
                 && def.reset == rpt_model::ResetConditionType::OnChangeOfField
                 && !field_path.is_empty()
                 && let Some(reset_on) = self.group_level_by_key(&def.on_change_field).map(|level| {
-                    normalize_ref(&self.report.data_definition.groups[level].condition_field)
+                    self.canonical_root_path(
+                        &self.report.data_definition.groups[level].condition_field,
+                    )
                 })
             {
-                self.catalog
-                    .ensure_path(&field_path, field, &mut self.ledger);
+                self.ensure_path(&field_path, field);
                 // Inference refs keep the source-qualified head (see above).
                 refs.push(field_path.clone());
                 let node_id = self.ids.alloc(&object.name);
@@ -2293,7 +2337,7 @@ impl Ctx<'_> {
                 )
                 .with_payload(raw.to_string());
         }
-        let path = self.catalog.ensure_path(raw, field, &mut self.ledger);
+        let path = self.ensure_path(raw, field);
         refs.push(path.clone());
         Some(self.bound_node(
             object,
@@ -2372,7 +2416,25 @@ impl Ctx<'_> {
         // marker separates paragraphs; the first emitted run of a paragraph
         // carries its paragraph object. No flatten, no placeholder.
         if text.paragraphs.is_empty() {
-            return Vec::new();
+            // Some Crystal text objects carry the literal text only in the
+            // legacy `text`/`display` slot (no decoded paragraph tree). The
+            // rpt-rs layout renders that fallback text; dropping the object
+            // would silently lose the band (often the report header title).
+            let raw = if !text.display.is_empty() {
+                text.display.as_str()
+            } else {
+                text.text.as_str()
+            };
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            let id = self.ids.alloc(&object.name);
+            let mut node = v2build::node(id, NodeKind::Text)
+                .with_runs(vec![TextRun::plain(raw)])
+                .with_frame(frame);
+            node.style_hints = self.style_hints(object, &text.font_color, None);
+            self.apply_grow(&mut node, object);
+            return vec![node];
         }
         let mut runs: Vec<TextRun> = Vec::new();
         let mut emitted_any = false;
@@ -2490,7 +2552,7 @@ impl Ctx<'_> {
             },
             ..FieldObject::default()
         };
-        let path = self.catalog.ensure_path(raw, &synthetic, &mut self.ledger);
+        let path = self.ensure_path(raw, &synthetic);
         // Inference refs keep the source-qualified head (see `field_object`).
         refs.push(normalize_ref(raw));
         Some(TextFieldRef::Field(path))
@@ -2692,7 +2754,7 @@ impl Ctx<'_> {
         let mut tally: HashMap<usize, usize> = HashMap::new();
         for r in refs {
             let head = r.split('.').next().unwrap_or(r);
-            if let Some(index) = self.catalog.sources.index_of_alias(head) {
+            if let Some(index) = self.catalog.source_index_for_head(head) {
                 *tally.entry(index).or_default() += 1;
             }
         }
@@ -2991,25 +3053,37 @@ impl Ctx<'_> {
     /// (numbers render `#,##0.00`, booleans `trueFalse`) — the engine's own
     /// effective formats, previously dropped silently.
     fn attach_format(&mut self, path: &str, model: Option<&rpt_model::FieldFormat>) {
-        let Some(kind) = self.catalog.by_path.get(path).copied() else {
+        // A repeat-scoped node binds `command.name` while a page/report-scope
+        // node binds `Command.name`; every catalog entry backing that column
+        // (root and alias forms) receives the format.
+        let entries = self.catalog.entries_for_binding(path);
+        let Some(&first) = entries.first() else {
             return;
         };
-        let Some(format) = crystal_format(model, kind, &mut self.ledger, path) else {
+        let key = self.catalog.fields[first].path.clone();
+        let kind = self
+            .catalog
+            .by_path
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| v2build::legacy_field_type(&self.catalog.fields[first].kind));
+        let Some(format) = crystal_format(model, kind, &mut self.ledger, &key) else {
             return;
         };
         let format = v2build::field_format(format);
-        let conflict = match self.catalog.fields.iter_mut().find(|f| f.path == path) {
-            Some(field) if field.format.is_none() => {
-                field.format = Some(format.clone());
-                false
+        let mut conflict = false;
+        for &index in &entries {
+            let field = &mut self.catalog.fields[index];
+            match &field.format {
+                None => field.format = Some(format.clone()),
+                Some(existing) if existing == &format => {}
+                Some(_) => conflict = true,
             }
-            Some(field) => field.format.as_ref() != Some(&format),
-            None => false,
-        };
+        }
         if conflict {
             self.ledger.open(
                 "loss.format.patterns",
-                path.to_string(),
+                key,
                 "conflicting display formats map onto the same field; the first mapping wins",
             );
         }
@@ -3293,32 +3367,237 @@ impl Running {
 struct FieldCatalog {
     fields: Vec<Field>,
     by_path: HashMap<String, FieldType>,
-    /// Declared table heads (alias and name, non-empty): a binding path whose
-    /// head names one of them is canonicalized to its loop alias — the FORMAT
-    /// convention the runtime and the sample-data generator resolve
-    /// row-relative (WP4 follow-up).
-    table_heads: Vec<String>,
+    /// Declared table aliases (non-empty) with their source index: alias
+    /// matches win over table-name matches, both case-insensitive.
+    table_aliases: Vec<(String, usize)>,
+    /// Declared table names (non-empty) with their source index.
+    table_names: Vec<(String, usize)>,
     /// The declared table sources and their columns (CE2, D019).
     sources: Sources,
 }
 
-/// The binding form of one path: a head that names a declared table is
-/// replaced by `sanitize_alias(head)` (`{Command.name}` → `command.name`);
-/// every other head (parameters, formulas, specials) stays verbatim.
-fn canonical_path(path: &str, table_heads: &[String]) -> String {
+/// The outcome of collecting candidate source indices for one head.
+enum HeadMatch {
+    None,
+    Unique(usize),
+    Ambiguous,
+}
+
+fn unique_source_index(candidates: impl Iterator<Item = usize>) -> HeadMatch {
+    let mut found = None;
+    for index in candidates {
+        match found {
+            None => found = Some(index),
+            Some(existing) if existing == index => {}
+            Some(_) => return HeadMatch::Ambiguous,
+        }
+    }
+    match found {
+        Some(index) => HeadMatch::Unique(index),
+        None => HeadMatch::None,
+    }
+}
+
+/// Resolve a table head: exact alias match first, then exact table-name
+/// match; otherwise accept only a unique case-insensitive match across
+/// aliases/names. Case-only ambiguity is reported as
+/// [`HeadMatch::Ambiguous`].
+fn match_table_head(
+    table_aliases: &[(String, usize)],
+    table_names: &[(String, usize)],
+    head: &str,
+) -> HeadMatch {
+    let exact_alias = unique_source_index(
+        table_aliases
+            .iter()
+            .filter(|(declared, _)| declared == head)
+            .map(|(_, index)| *index),
+    );
+    match exact_alias {
+        HeadMatch::Unique(index) => return HeadMatch::Unique(index),
+        HeadMatch::Ambiguous => return HeadMatch::Ambiguous,
+        HeadMatch::None => {}
+    }
+    let exact_name = unique_source_index(
+        table_names
+            .iter()
+            .filter(|(declared, _)| declared == head)
+            .map(|(_, index)| *index),
+    );
+    match exact_name {
+        HeadMatch::Unique(index) => return HeadMatch::Unique(index),
+        HeadMatch::Ambiguous => return HeadMatch::Ambiguous,
+        HeadMatch::None => {}
+    }
+    unique_source_index(
+        table_aliases
+            .iter()
+            .chain(table_names.iter())
+            .filter(|(declared, _)| declared.eq_ignore_ascii_case(head))
+            .map(|(_, index)| *index),
+    )
+}
+
+fn resolve_table_head(
+    table_aliases: &[(String, usize)],
+    table_names: &[(String, usize)],
+    head: &str,
+) -> Option<usize> {
+    match match_table_head(table_aliases, table_names, head) {
+        HeadMatch::Unique(index) => Some(index),
+        HeadMatch::Ambiguous | HeadMatch::None => None,
+    }
+}
+
+/// The outcome of resolving a table-headed path (`Head.Column`).
+enum TableRef {
+    Resolved {
+        index: usize,
+        column: String,
+    },
+    /// Not a table-headed path, or the head names no declared table.
+    Unknown,
+    /// The head matches several declared aliases/names case-insensitively.
+    AmbiguousHead,
+    /// The head resolved, but the column matches several declared columns
+    /// differing only by case.
+    AmbiguousColumn {
+        index: usize,
+        column: String,
+    },
+}
+
+/// Resolve a table-headed path against the declared tables: exact-first,
+/// unique case-insensitive matching; ambiguity is reported explicitly so the
+/// importer can diagnose it while leaving the reference unbound.
+fn resolve_table_ref(
+    sources: &Sources,
+    table_aliases: &[(String, usize)],
+    table_names: &[(String, usize)],
+    path: &str,
+) -> TableRef {
     let Some((head, rest)) = path.split_once('.') else {
-        return path.to_string();
+        return TableRef::Unknown;
     };
-    if table_heads.iter().any(|candidate| candidate == head) {
-        format!("{}.{}", sanitize_alias(head), rest)
-    } else {
-        path.to_string()
+    let index = match match_table_head(table_aliases, table_names, head) {
+        HeadMatch::Unique(index) => index,
+        HeadMatch::Ambiguous => return TableRef::AmbiguousHead,
+        HeadMatch::None => return TableRef::Unknown,
+    };
+    match sources.column_match(index, rest) {
+        ColumnMatch::Declared(name) => TableRef::Resolved {
+            index,
+            column: name.to_string(),
+        },
+        ColumnMatch::Missing => TableRef::Resolved {
+            index,
+            column: rest.to_string(),
+        },
+        ColumnMatch::Ambiguous => TableRef::AmbiguousColumn {
+            index,
+            column: rest.to_string(),
+        },
+    }
+}
+
+fn ambiguous_ref_message(sources: &Sources, resolution: &TableRef, path: &str) -> Option<String> {
+    match resolution {
+        TableRef::AmbiguousHead => Some(format!(
+            "reference '{path}' has an ambiguous case-insensitive table head; it stays unbound instead of guessing a source"
+        )),
+        TableRef::AmbiguousColumn { index, column } => Some(format!(
+            "reference '{path}' has an ambiguous case-insensitive column '{column}' in source '{}'; it stays unbound instead of guessing a column",
+            sources.id(*index)
+        )),
+        TableRef::Resolved { .. } | TableRef::Unknown => None,
     }
 }
 
 impl FieldCatalog {
-    fn canonical(&self, path: &str) -> String {
-        canonical_path(path, &self.table_heads)
+    /// The primary catalog key of one path: a table-headed reference
+    /// canonicalizes to `{source id}.{declared column case}` (`{Command.name}`
+    /// and `{command.NAME}` both become `Command.name`); every other head
+    /// (parameters, formulas, specials) stays verbatim.
+    fn canonical_key(&self, path: &str) -> String {
+        self.canonical_root_path(path)
+    }
+
+    /// Canonical declared-root form of one reference: `{source id}.{declared
+    /// column case}` (`COMMAND.amount` -> `Command.Amount`); non-table or
+    /// unresolved/ambiguous references stay verbatim.
+    fn canonical_root_path(&self, path: &str) -> String {
+        match resolve_table_ref(&self.sources, &self.table_aliases, &self.table_names, path) {
+            TableRef::Resolved { index, column } => {
+                format!("{}.{}", self.sources.id(index), column)
+            }
+            TableRef::Unknown | TableRef::AmbiguousHead | TableRef::AmbiguousColumn { .. } => {
+                path.to_string()
+            }
+        }
+    }
+
+    /// Diagnostic message when a reference is ambiguous; `None` otherwise.
+    fn ambiguous_ref(&self, path: &str) -> Option<String> {
+        let resolution =
+            resolve_table_ref(&self.sources, &self.table_aliases, &self.table_names, path);
+        ambiguous_ref_message(&self.sources, &resolution, path)
+    }
+
+    /// All catalog entries that back one binding path: for a table column,
+    /// every entry sharing the canonical `modelPath` (root and alias forms);
+    /// otherwise the exact path entry (with a unique case-insensitive fallback).
+    fn entries_for_binding(&self, path: &str) -> Vec<usize> {
+        let root = self.canonical_root_path(path);
+        let mut entries: Vec<usize> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                (field.path == path
+                    || field.path == root
+                    || field.model_path.as_deref() == Some(root.as_str()))
+                .then_some(index)
+            })
+            .collect();
+        if entries.is_empty()
+            && let Some(key) = self.resolve_key(path)
+            && let Some(index) = self.fields.iter().position(|field| field.path == key)
+        {
+            entries.push(index);
+        }
+        entries
+    }
+
+    /// The source index named by a reference head (declared alias, table
+    /// name, loop alias or source id; exact-first, unique case-insensitive).
+    fn source_index_for_head(&self, head: &str) -> Option<usize> {
+        resolve_table_head(&self.table_aliases, &self.table_names, head)
+            .or_else(|| self.sources.index_of_head(head))
+    }
+
+    /// Resolve a binding path to its catalog key (`fields[].path`): accepts the
+    /// repeat loop alias or the declared source-id root, and falls back to a
+    /// unique case-insensitive match over the catalog paths and model paths.
+    fn resolve_key(&self, path: &str) -> Option<String> {
+        if self.by_path.contains_key(path) {
+            return Some(path.to_string());
+        }
+        let key = self.canonical_key(path);
+        if self.by_path.contains_key(&key) {
+            return Some(key);
+        }
+        let mut matches = self.fields.iter().filter(|field| {
+            field.path.eq_ignore_ascii_case(path)
+                || field
+                    .model_path
+                    .as_deref()
+                    .is_some_and(|model_path| model_path.eq_ignore_ascii_case(path))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.path.clone())
     }
 
     /// The declared type of a binding path: the field catalog first, then the
@@ -3328,14 +3607,15 @@ impl FieldCatalog {
         if let Some(kind) = self.by_path.get(path) {
             return Some(*kind);
         }
-        let canonical = self.canonical(path);
+        let canonical = self.canonical_key(path);
         if let Some(kind) = self.by_path.get(&canonical) {
             return Some(*kind);
         }
         let (head, rest) = canonical.split_once('.')?;
-        let index = self.sources.index_of_alias(head)?;
+        let index = self.source_index_for_head(head)?;
+        let column = self.sources.column_name(index, rest).unwrap_or(rest);
         self.sources
-            .kind(index, rest)
+            .kind(index, column)
             .map(|kind| v2build::legacy_field_type(&kind))
     }
 
@@ -3344,23 +3624,14 @@ impl FieldCatalog {
         ledger: &mut LossLedger,
         data_sources: &mut v2build::DataSources,
     ) -> Self {
-        let table_heads: Vec<String> = {
-            let mut heads: Vec<String> = Vec::new();
-            for table in &report.database.tables {
-                for head in [table.alias.trim(), table.name.trim()] {
-                    if !head.is_empty() && !heads.iter().any(|h| h == head) {
-                        heads.push(head.to_string());
-                    }
-                }
-            }
-            heads
-        };
         // The database tables are the report's declared sources (CE2): each
         // carries its columns, its inert command text and a model. The `.rpt`
         // decoder exposes the table schema (columns and value types), not the
         // embedded XML/XSD payload an ADO.NET (XML) source may carry; the model
         // is the decoded table shape, never an invented hierarchy.
         let mut sources = Sources::default();
+        let mut table_aliases: Vec<(String, usize)> = Vec::new();
+        let mut table_names: Vec<(String, usize)> = Vec::new();
         for table in &report.database.tables {
             let head = non_empty(&table.alias)
                 .or_else(|| non_empty(&table.name))
@@ -3378,6 +3649,14 @@ impl FieldCatalog {
                 Some(format!("Crystal command table '{head}'")),
                 command,
             );
+            let alias = table.alias.trim();
+            if !alias.is_empty() {
+                table_aliases.push((alias.to_string(), index));
+            }
+            let name = table.name.trim();
+            if !name.is_empty() {
+                table_names.push((name.to_string(), index));
+            }
             for column in &table.data_fields {
                 if column.name.trim().is_empty() {
                     continue;
@@ -3392,9 +3671,26 @@ impl FieldCatalog {
                        kind: FieldType,
                        label: Option<String>,
                        param: Option<ParamExtras>,
+                       ledger: &mut LossLedger,
                        by_path: &mut HashMap<String, FieldType>,
                        fields: &mut Vec<Field>| {
-            let path = canonical_path(&path, &table_heads);
+            let resolution = resolve_table_ref(&sources, &table_aliases, &table_names, &path);
+            let resolved = match resolution {
+                TableRef::Resolved { index, column } => Some((index, column)),
+                other => {
+                    if let Some(message) = ambiguous_ref_message(&sources, &other, &path) {
+                        ledger.diagnostic("decode.field-ambiguous", path.clone(), message);
+                    }
+                    None
+                }
+            };
+            // Primary/declared catalog entries use the canonical root form
+            // (`SourceId.Column`); alias-form entries are added on repeat-scope
+            // use in `ensure_path`.
+            let path = match &resolved {
+                Some((index, column)) => format!("{}.{}", sources.id(*index), column),
+                None => path,
+            };
             if path.trim().is_empty() || by_path.contains_key(&path) {
                 return;
             }
@@ -3414,13 +3710,11 @@ impl FieldCatalog {
             );
             // A table-headed path carries its source and model path (CE2); a
             // column the table did not declare joins its model from the usage.
-            if let Some((head, rest)) = field.path.clone().split_once('.')
-                && let Some(index) = sources.index_of_alias(head)
-            {
+            if let Some((index, column)) = resolved {
                 field.source_id = Some(sources.id(index).to_string());
-                field.model_path = Some(format!("{}.{}", sources.id(index), rest));
-                if sources.kind(index, rest).is_none() {
-                    sources.add_column(index, rest, v2build::field_type(kind));
+                field.model_path = Some(format!("{}.{}", sources.id(index), column));
+                if sources.kind(index, &column).is_none() {
+                    sources.add_column(index, &column, v2build::field_type(kind));
                 }
             }
             fields.push(field);
@@ -3445,6 +3739,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         None,
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3453,11 +3748,11 @@ impl FieldCatalog {
                     if def.name.trim().is_empty() {
                         continue;
                     }
-                    let claimed_by_table = report
-                        .database
-                        .tables
-                        .iter()
-                        .any(|t| t.data_fields.iter().any(|c| c.name == def.name));
+                    let claimed_by_table = report.database.tables.iter().any(|t| {
+                        t.data_fields
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&def.name))
+                    });
                     if !claimed_by_table {
                         let (kind, _) = field_type(def.value_type);
                         add(
@@ -3465,6 +3760,7 @@ impl FieldCatalog {
                             kind,
                             def.heading_text.clone(),
                             None,
+                            ledger,
                             &mut by_path,
                             &mut fields,
                         );
@@ -3477,6 +3773,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         None,
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3489,6 +3786,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         Some(extras),
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3500,6 +3798,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         None,
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3511,6 +3810,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         None,
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3536,6 +3836,7 @@ impl FieldCatalog {
                         kind,
                         def.heading_text.clone(),
                         None,
+                        ledger,
                         &mut by_path,
                         &mut fields,
                     );
@@ -3557,6 +3858,7 @@ impl FieldCatalog {
                     kind,
                     column.description.clone(),
                     None,
+                    ledger,
                     &mut by_path,
                     &mut fields,
                 );
@@ -3565,42 +3867,210 @@ impl FieldCatalog {
         Self {
             fields,
             by_path,
-            table_heads,
+            table_aliases,
+            table_names,
             sources,
         }
     }
 
-    fn ensure_path(&mut self, raw: &str, field: &FieldObject, ledger: &mut LossLedger) -> String {
-        let path = self.canonical(&normalize_ref(raw));
-        if !self.by_path.contains_key(&path) {
-            let (kind, approx) = field_type(field.value_type);
-            if approx {
-                ledger.diagnostic(
-                    "decode.field-type",
-                    path.clone(),
-                    format!(
-                        "field '{path}' type is not carried by the source; the neutral model reads it as string"
-                    ),
-                );
-            }
-            // The usage declares the field (CE2): no inference row. A
-            // table-headed path carries its source and model path; the column
-            // joins the source model when the table did not declare it.
-            let mut entry = v2build::field(path.clone(), kind, None, None, None, None, None);
-            if let Some((head, rest)) = path.split_once('.')
-                && let Some(index) = self.sources.index_of_alias(head)
-            {
-                entry.source_id = Some(self.sources.id(index).to_string());
-                entry.model_path = Some(format!("{}.{}", self.sources.id(index), rest));
-                if self.sources.kind(index, rest).is_none() {
-                    self.sources
-                        .add_column(index, rest, v2build::field_type(kind));
-                }
-            }
-            self.by_path.insert(path.clone(), kind);
-            self.fields.push(entry);
+    fn column_kind(&self, index: usize, column: &str, field: &FieldObject) -> (FieldType, bool) {
+        if let Some(kind) = self.sources.kind(index, column) {
+            (v2build::legacy_field_type(&kind), false)
+        } else {
+            field_type(field.value_type)
         }
-        path
+    }
+
+    fn make_column_entry(
+        &self,
+        path: String,
+        kind: FieldType,
+        index: usize,
+        column: &str,
+    ) -> Field {
+        let source_id = self.sources.id(index).to_string();
+        let mut entry = v2build::field(path, kind, None, None, None, None, None);
+        entry.source_id = Some(source_id.clone());
+        entry.model_path = Some(format!("{source_id}.{column}"));
+        entry
+    }
+
+    /// Ensure a canonical root-form catalog entry (`SourceId.Column`).
+    /// `overwrite` lets an exact binding path take ownership of a colliding
+    /// entry (case-only source/alias collision); companion entries never
+    /// overwrite an existing distinct path.
+    fn ensure_root_entry(
+        &mut self,
+        path: &str,
+        field: &FieldObject,
+        ledger: &mut LossLedger,
+        index: usize,
+        column: &str,
+        overwrite: bool,
+    ) {
+        let source_id = self.sources.id(index).to_string();
+        let model_path = format!("{source_id}.{column}");
+        if let Some(position) = self.fields.iter().position(|entry| entry.path == path) {
+            let same = self.fields[position].source_id.as_deref() == Some(&source_id)
+                && self.fields[position].model_path.as_deref() == Some(&model_path);
+            if same || !overwrite {
+                return;
+            }
+            let (kind, _) = self.column_kind(index, column, field);
+            let mut entry = self.make_column_entry(path.to_string(), kind, index, column);
+            entry.format = self.fields[position].format.clone();
+            self.by_path.insert(path.to_string(), kind);
+            self.fields[position] = entry;
+            return;
+        }
+        let (kind, approx) = self.column_kind(index, column, field);
+        if approx {
+            ledger.diagnostic(
+                "decode.field-type",
+                path.to_string(),
+                format!(
+                    "field '{path}' type is not carried by the source; the neutral model reads it as string"
+                ),
+            );
+        }
+        if self.sources.kind(index, column).is_none() {
+            self.sources
+                .add_column(index, column, v2build::field_type(kind));
+        }
+        let entry = self.make_column_entry(path.to_string(), kind, index, column);
+        self.by_path.insert(path.to_string(), kind);
+        self.fields.push(entry);
+    }
+
+    /// Ensure an alias-form catalog entry (`alias.Column`) for a column used
+    /// inside a repeat scope, sharing the canonical root entry's kind, label,
+    /// format and `modelPath`.
+    fn ensure_alias_entry(
+        &mut self,
+        alias_path: &str,
+        root_path: &str,
+        field: &FieldObject,
+        index: usize,
+        column: &str,
+        overwrite: bool,
+    ) {
+        let source_id = self.sources.id(index).to_string();
+        let model_path = format!("{source_id}.{column}");
+        let root_entry = self
+            .fields
+            .iter()
+            .find(|entry| {
+                entry.path == root_path
+                    && entry.source_id.as_deref() == Some(&source_id)
+                    && entry.model_path.as_deref() == Some(&model_path)
+            })
+            .cloned();
+        let build_entry = |catalog: &Self| -> (Field, FieldType) {
+            if let Some(mut entry) = root_entry.clone() {
+                entry.path = alias_path.to_string();
+                let legacy = v2build::legacy_field_type(&entry.kind);
+                (entry, legacy)
+            } else {
+                let (kind, _) = catalog.column_kind(index, column, field);
+                (
+                    catalog.make_column_entry(alias_path.to_string(), kind, index, column),
+                    kind,
+                )
+            }
+        };
+        if let Some(position) = self
+            .fields
+            .iter()
+            .position(|entry| entry.path == alias_path)
+        {
+            let same = self.fields[position].source_id.as_deref() == Some(&source_id)
+                && self.fields[position].model_path.as_deref() == Some(&model_path);
+            if same || !overwrite {
+                return;
+            }
+            let (mut entry, kind) = build_entry(self);
+            entry.format = entry
+                .format
+                .or_else(|| self.fields[position].format.clone());
+            self.by_path.insert(alias_path.to_string(), kind);
+            self.fields[position] = entry;
+            return;
+        }
+        if self.sources.kind(index, column).is_none() {
+            let (kind, _) = field_type(field.value_type);
+            self.sources
+                .add_column(index, column, v2build::field_type(kind));
+        }
+        let (entry, kind) = build_entry(self);
+        self.by_path.insert(alias_path.to_string(), kind);
+        self.fields.push(entry);
+    }
+
+    /// Ensure the catalog entries of one reference exist and return its exact
+    /// binding path. Primary/declared entries use the canonical root form
+    /// (`Command.name`); repeat-scoped use adds the alias-form entry
+    /// (`command.name`) sharing the same `modelPath`/`sourceId`. Table heads
+    /// and columns resolve case-insensitively and canonicalize to declared
+    /// case; ambiguity emits a typed diagnostic and stays unbound.
+    fn ensure_path(
+        &mut self,
+        raw: &str,
+        field: &FieldObject,
+        ledger: &mut LossLedger,
+        in_repeat: bool,
+    ) -> String {
+        let normalized = normalize_ref(raw);
+        let resolution = resolve_table_ref(
+            &self.sources,
+            &self.table_aliases,
+            &self.table_names,
+            &normalized,
+        );
+        let resolved = match resolution {
+            TableRef::Resolved { index, column } => Some((index, column)),
+            other => {
+                if let Some(message) = ambiguous_ref_message(&self.sources, &other, &normalized)
+                    && !self.by_path.contains_key(&normalized)
+                {
+                    ledger.diagnostic("decode.field-ambiguous", normalized.clone(), message);
+                }
+                None
+            }
+        };
+        let Some((index, column)) = resolved else {
+            let key = normalized;
+            if !self.by_path.contains_key(&key) {
+                let (kind, approx) = field_type(field.value_type);
+                if approx {
+                    ledger.diagnostic(
+                        "decode.field-type",
+                        key.clone(),
+                        format!(
+                            "field '{key}' type is not carried by the source; the neutral model reads it as string"
+                        ),
+                    );
+                }
+                // The usage declares the field (CE2): no inference row.
+                let entry = v2build::field(key.clone(), kind, None, None, None, None, None);
+                self.by_path.insert(key.clone(), kind);
+                self.fields.push(entry);
+            }
+            return key;
+        };
+        let root_key = format!("{}.{}", self.sources.id(index), column);
+        let alias_key = format!("{}.{}", self.sources.alias(index), column);
+        if in_repeat {
+            self.ensure_root_entry(&root_key, field, ledger, index, &column, false);
+            if alias_key == root_key {
+                self.ensure_root_entry(&root_key, field, ledger, index, &column, true);
+            } else {
+                self.ensure_alias_entry(&alias_key, &root_key, field, index, &column, true);
+            }
+            alias_key
+        } else {
+            self.ensure_root_entry(&root_key, field, ledger, index, &column, true);
+            root_key
+        }
     }
 }
 
@@ -3956,6 +4426,7 @@ impl expr::Host for CrystalHost<'_, '_> {
     }
 
     fn register_aggregate(&mut self, kind: TotalKind, field_path: &str, hint: &str) -> String {
+        let field_path = self.ctx.catalog.canonical_root_path(field_path);
         let shape = format!("{}|{}|report|", kind.as_str(), field_path);
         let id = self.ctx.totals.ensure(
             &shape,
@@ -3964,11 +4435,11 @@ impl expr::Host for CrystalHost<'_, '_> {
                 hint
             ))),
             kind,
-            field_path,
+            &field_path,
             TotalScope::Report,
             None,
         );
-        self.refs.push(field_path.to_string());
+        self.refs.push(field_path);
         id
     }
 }
@@ -4002,11 +4473,7 @@ impl CrystalHost<'_, '_> {
                 if let Some(link) = self.ctx.link_param_for(trimmed).cloned() {
                     return Some(match link.main {
                         MainRef::Path(main_path) => {
-                            let bound = self.ctx.catalog.ensure_path(
-                                &main_path,
-                                &FieldObject::default(),
-                                &mut self.ctx.ledger,
-                            );
+                            let bound = self.ctx.ensure_path(&main_path, &FieldObject::default());
                             let raw = normalize_ref(&main_path);
                             self.refs.push(raw.clone());
                             // The script reads the canonical binding form; the
@@ -4017,22 +4484,14 @@ impl CrystalHost<'_, '_> {
                         MainRef::Script(script) => Ok((format!("{{ {script} }}"), String::new())),
                     });
                 }
-                self.ctx.catalog.ensure_path(
-                    trimmed,
-                    &FieldObject::default(),
-                    &mut self.ctx.ledger,
-                );
+                self.ctx.ensure_path(trimmed, &FieldObject::default());
                 Some(Ok((
                     format!("param(\"{}\")", path.trim_start_matches('?')),
                     String::new(),
                 )))
             }
             '%' => {
-                let bound = self.ctx.catalog.ensure_path(
-                    &path,
-                    &FieldObject::default(),
-                    &mut self.ctx.ledger,
-                );
+                let bound = self.ctx.ensure_path(&path, &FieldObject::default());
                 self.refs.push(path.clone());
                 Some(Ok((format!("field(\"{bound}\")"), path)))
             }
@@ -4042,11 +4501,7 @@ impl CrystalHost<'_, '_> {
                     let id = expr::Host::register_aggregate(self, kind, &field_path, name);
                     return Some(Ok((format!("total(\"{id}\")"), field_path)));
                 }
-                let bound = self.ctx.catalog.ensure_path(
-                    &path,
-                    &FieldObject::default(),
-                    &mut self.ctx.ledger,
-                );
+                let bound = self.ctx.ensure_path(&path, &FieldObject::default());
                 self.refs.push(path.clone());
                 Some(Ok((format!("field(\"{bound}\")"), path)))
             }
@@ -4064,11 +4519,7 @@ impl CrystalHost<'_, '_> {
                 }
             }
             _ => {
-                let bound = self.ctx.catalog.ensure_path(
-                    trimmed,
-                    &FieldObject::default(),
-                    &mut self.ctx.ledger,
-                );
+                let bound = self.ctx.ensure_path(trimmed, &FieldObject::default());
                 // The script reads the canonical binding form; the
                 // `Mapped.path` (aggregate operands only, parser
                 // §aggregate_call) keeps the source-qualified head for the

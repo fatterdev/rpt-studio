@@ -171,6 +171,53 @@ check(
   !report.includes("schemaVersion \"2\"") && !report.includes("data:image")
 );
 
+// Table-cell escaping: a backslash immediately before a pipe must not split the
+// Markdown column; multiple/trailing backslashes survive; line breaks flatten.
+const escapingReport = diagnostics.diagnosticsMarkdown({
+  generatedAt: "2026-11-19T00:00:00.000Z",
+  extension: { name: "rpt-studio", version: "0.0.1" },
+  vscode: { version: "1.146.0", language: "en" },
+  os: { platform: "linux", release: "6.0", arch: "x64" },
+  toolchain: {},
+  workspace: { folders: 0 },
+  losses: [
+    {
+      catalogId: "loss\\|kind",
+      status: "open",
+      sourceRef: "tail\\\\",
+      message: "a\\|b\nc",
+    },
+  ],
+  lastImport: {
+    path: "import.json",
+    available: true,
+    total: 1,
+    entries: [
+      {
+        catalogId: "loss\\|kind",
+        status: "open",
+        sourceRef: "tail\\\\",
+        message: "a\\|b\nc",
+      },
+    ],
+  },
+  logs: { outputChannel: "rpt-studio", developerTools: "DevTools" },
+});
+const bs = "\\";
+check(
+  "diagnostics: backslash before a pipe is escaped",
+  escapingReport.includes("loss" + bs.repeat(3) + "|kind")
+);
+check(
+  "diagnostics: trailing backslashes are doubled",
+  escapingReport.includes("tail" + bs.repeat(4))
+);
+check(
+  "diagnostics: line breaks are flattened in table cells",
+  escapingReport.includes("a" + bs.repeat(3) + "|b c") &&
+    !escapingReport.includes("a" + bs.repeat(3) + "|b\nc")
+);
+
 // A secret in the free-text reportset error is redacted too.
 const errorReport = diagnostics.diagnosticsMarkdown({
   generatedAt: "2026-11-19T00:00:00.000Z",

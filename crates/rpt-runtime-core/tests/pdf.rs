@@ -139,6 +139,100 @@ fn missing_repeat_source_fails_the_render() {
     );
 }
 
+#[test]
+fn positioned_empty_array_repeat_renders_zero_rows_without_error() {
+    let value = json!({
+        "schemaVersion": "2",
+        "layout": "positioned",
+        "meta": { "name": "empty-repeat" },
+        "pageSetup": {
+            "size": "A4",
+            "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 }
+        },
+        "document": {
+            "id": "root", "kind": "section",
+            "frame": { "x": 0, "y": 0, "width": 190, "height": 277 },
+            "children": [{
+                "id": "rows", "kind": "repeat",
+                "frame": { "x": 0, "y": 0, "width": 100, "height": 10 },
+                "repeat": { "collectionPath": "items", "alias": "item" },
+                "children": [{
+                    "id": "row-text", "kind": "text", "text": "ROW",
+                    "frame": { "x": 0, "y": 0, "width": 50, "height": 5 }
+                }]
+            }]
+        },
+        "fields": [], "dataSources": [], "totals": [], "losses": [], "decisions": []
+    });
+    let template = RuntimeTemplate::from_json_value(value, &std::collections::BTreeMap::new())
+        .expect("template loads");
+    let out = render_template_to_pdf(
+        &template,
+        &json!({ "items": [] }),
+        &RenderOptions::default(),
+    )
+    .expect("renders");
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(
+        !out.errors
+            .iter()
+            .any(|error| error.code == codes::REPEAT_SOURCE),
+        "an empty array is a valid collection, not a missing source"
+    );
+    assert!(
+        !stream_text(&out).contains("(ROW)"),
+        "zero rows render nothing"
+    );
+}
+
+#[test]
+fn report_header_prints_above_the_page_header_on_the_first_page() {
+    let value = json!({
+        "schemaVersion": "2",
+        "layout": "positioned",
+        "meta": { "name": "report-header-order" },
+        "pageSetup": {
+            "size": "A4",
+            "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 }
+        },
+        "document": {
+            "id": "root", "kind": "section",
+            "frame": { "x": 0, "y": 0, "width": 190, "height": 277 },
+            "children": [
+                {
+                    "id": "report-header", "kind": "section", "role": "reportHeader",
+                    "frame": { "x": 0, "y": 0, "width": 190, "height": 10 },
+                    "children": [{
+                        "id": "title", "kind": "text", "text": "TITLE",
+                        "frame": { "x": 0, "y": 2, "width": 100, "height": 5 }
+                    }]
+                },
+                {
+                    "id": "page-header", "kind": "section", "role": "pageHeader",
+                    "frame": { "x": 0, "y": 0, "width": 190, "height": 10 },
+                    "children": [{
+                        "id": "header", "kind": "text", "text": "HEADER",
+                        "frame": { "x": 0, "y": 2, "width": 100, "height": 5 }
+                    }]
+                }
+            ]
+        },
+        "fields": [], "dataSources": [], "totals": [], "losses": [], "decisions": []
+    });
+    let template = RuntimeTemplate::from_json_value(value, &std::collections::BTreeMap::new())
+        .expect("template loads");
+    let out =
+        render_template_to_pdf(&template, &json!({}), &RenderOptions::default()).expect("renders");
+    assert!(out.ok, "{:?}", out.errors);
+    let text = stream_text(&out);
+    let title_y = tm_of(&text, "TITLE").1;
+    let header_y = tm_of(&text, "HEADER").1;
+    assert!(
+        title_y > header_y,
+        "the report header (PDF y {title_y}) sits above the page header (PDF y {header_y})"
+    );
+}
+
 // PR2 (docs/FORMAT.md §Runs): the PDF applies the paragraph line spacing and
 // indents and resolves inline dynamic runs. `Tm` is the text matrix line the
 // PDF writer emits (`1 0 0 1 <x> <pageH-y> Tm`).

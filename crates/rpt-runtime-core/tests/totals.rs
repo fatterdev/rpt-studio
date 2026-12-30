@@ -363,6 +363,82 @@ fn unknown_kinds_and_group_scope_degrade_to_the_documented_fallback() {
 }
 
 #[test]
+fn case_mismatched_repeat_alias_heads_do_not_guess_an_aggregation_source() {
+    use rpt_runtime_core::compute_totals;
+    let mut ir = positioned_ir();
+    ir.repeats[0].alias = "line".to_string();
+    ir.document.children.as_mut().unwrap().push(framed(
+        node("otherLines", NodeKind::Repeat),
+        frame(0.0, 45.0, 30.0, 5.0),
+    ));
+    ir.repeats.push(Repeat {
+        node_id: NodeId::new("otherLines").unwrap(),
+        collection_path: "other".to_string(),
+        alias: "LINE".to_string(),
+        groups: Vec::new(),
+        filter: None,
+    });
+    add_display(&mut ir, "ambigTotal", 40.0, 20.0);
+    add_total(
+        &mut ir,
+        "tAmbig",
+        "ambigTotal",
+        TotalKind::Sum,
+        "Line.qty",
+        TotalScope::Report,
+    );
+    ir.validate().unwrap();
+    let data = json!({
+        "orderlines": [{ "label": "a", "qty": 4 }, { "label": "b", "qty": 12 }],
+        "other": [{ "label": "c", "qty": 100 }]
+    });
+    // `Line` matches neither `line` nor `LINE` exactly: no guessed source,
+    // and the case-mismatched row key resolves to no value — the sum is 0.
+    let out = compute_totals(&ir, &data);
+    assert_eq!(out.values.get("tAmbig").and_then(|v| v.as_f64()), Some(0.0));
+
+    // Exact heads resolve their own repeat.
+    ir.totals[0].field_path = "line.qty".to_string();
+    let out = compute_totals(&ir, &data);
+    assert_eq!(
+        out.values.get("tAmbig").and_then(|v| v.as_f64()),
+        Some(16.0)
+    );
+    ir.totals[0].field_path = "LINE.qty".to_string();
+    let out = compute_totals(&ir, &data);
+    assert_eq!(
+        out.values.get("tAmbig").and_then(|v| v.as_f64()),
+        Some(100.0)
+    );
+}
+
+#[test]
+fn totals_dotted_collection_path_resolves_nested_rows() {
+    use rpt_runtime_core::compute_totals;
+    let mut ir = positioned_ir();
+    ir.repeats[0].collection_path = "invoice.orderlines".to_string();
+    add_display(&mut ir, "reportTotal", 40.0, 20.0);
+    add_total(
+        &mut ir,
+        "tSum",
+        "reportTotal",
+        TotalKind::Sum,
+        "orderlines.qty",
+        TotalScope::Report,
+    );
+    ir.validate().unwrap();
+    let out = compute_totals(
+        &ir,
+        &json!({
+            "invoice": {
+                "orderlines": [{ "label": "a", "qty": 4 }, { "label": "b", "qty": 12 }]
+            }
+        }),
+    );
+    assert_eq!(out.values.get("tSum").and_then(|v| v.as_f64()), Some(16.0));
+}
+
+#[test]
 fn compute_totals_exposes_report_scope_values_by_id() {
     use rpt_runtime_core::compute_totals;
     let mut ir = positioned_ir();

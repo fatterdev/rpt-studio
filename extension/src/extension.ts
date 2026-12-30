@@ -2,6 +2,15 @@ import * as vscode from "vscode";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { spawnSync } from "node:child_process";
+import {
+  HeuristicThenModelProvider,
+  LayoutCheckResult,
+  OpenAiCompatibleProvider,
+  createHeuristicProvider,
+  importerForSource,
+  runAssistedImport,
+} from "./aiImport";
 import { getExporter, listExporters, type Exporter } from "./exporters";
 import { DesignerPanel } from "./designerPanel";
 import { DESIGNER_VIEW_TYPE, DesignerEditorProvider } from "./designerEditor";
@@ -9,6 +18,12 @@ import type { DesignerDocument } from "./designerDocument";
 import { aliasForPath, dataSuggestions, fieldPathFromArg } from "./dataSuggestions";
 import { applyOp, findNode } from "./canvasOps";
 import { hasDataModel } from "./modelTree";
+import {
+  mapToDataModelCommand,
+  modelFormatFor,
+  pickDataSourceId,
+  sourceIdFromName,
+} from "./mappingCommand";
 import { loadImportWasm } from "./importers/wasm";
 import { LossesPanel } from "./lossesPanel";
 import { PreviewPanel } from "./previewPanel";
@@ -58,6 +73,7 @@ import {
 } from "./sidebar/workspaceScan";
 import { setWorkingReportset, workingReportset } from "./sidebar/workingSet";
 import { setHostCopyLocale, tHost } from "./hostCopy";
+import { redactForLog } from "./redaction";
 import { setErrorActionsLocale } from "./errorActions";
 import { showError, showRecoveryError, showWarning, runRecovery } from "./hostErrors";
 import { DiagnosticsBinding, DiagnosticsImport, diagnosticsBundle, diagnosticsMarkdown, parseImportReport } from "./diagnostics";
@@ -71,7 +87,15 @@ import {
   type CrashKind,
 } from "./crashReport";
 import { setSidebarCopyLocale } from "./sidebar/sidebarCopy";
-import { initCoreWasm, migrateReport, sampleData, validateReport } from "./coreWasm";
+import {
+  LAYOUT_CONTEXT_KEYS,
+  LAYOUT_PRESET_COPY,
+  LAYOUT_STATE_KEY,
+  layoutContextValues,
+  normalizeLayout,
+  type LayoutId,
+} from "./layouts";
+import { compileExpr, initCoreWasm, migrateReport, sampleData, validateReport } from "./coreWasm";
 import { setProjectLocale, uiLocale } from "./locale";
 import { CONFIG_FILE_NAME, configMargins, configTemplate, irPageSize, parseConfig } from "./config/parse";
 import { ProjectConfigService } from "./config/service";
@@ -106,6 +130,14 @@ import {
 } from "./reportset";
 import { projectRootPath } from "./reportsetPaths";
 import {
+  hasModelRefs,
+  materializeReportModels,
+  projectFolderForRef,
+  restoreLinkedModelRefs,
+  sampleDataForReportset,
+} from "./project/host";
+import type { ProjectDiagnostic } from "./project/workspace";
+import {
   AssetError,
   imageNodeIdsForSource,
   validateAsset,
@@ -113,10 +145,22 @@ import {
 import { ReportsetsTreeProvider } from "./sidebar/reportsetsTree";
 import { ToolboxTreeProvider } from "./sidebar/toolboxTree";
 import { RefsTreeProvider } from "./sidebar/refsTree";
+import { FormulasTreeProvider } from "./sidebar/formulasTree";
 import { OutlineTreeProvider } from "./sidebar/outlineTree";
+import {
+  collectFormulaInventory,
+  formulaSnippet,
+  isFormulaFieldPath,
+  validateFormulaSource,
+} from "./formulas";
 import { ProblemsTreeProvider } from "./sidebar/problemsTree";
 import { ModelTreeProvider } from "./sidebar/modelTree";
 import { ActionsTreeProvider } from "./sidebar/actionsTree";
+import {
+  BatchRunsTreeProvider,
+  openBatchEntryCommand,
+  openBatchRunCommand,
+} from "./sidebar/batchTree";
 import { LOSS_LEDGER_FILENAME } from "./lossLedger";
 import {
   actionOpenFile,
@@ -303,8 +347,14 @@ async function resolveReportsetRef(
 interface LoadedForCommand {
   ref?: ReportsetRef;
   ir: ProjectIR;
+  /** Original workspace IR before `modelRef` materialization. */
+  sourceIr?: ProjectIR;
+  /** `true` when the source IR carried project `modelRef`s. */
+  linked?: boolean;
   assets: Record<string, string>;
   sampleData?: unknown;
+  /** The reportset's own sample-data.json (excludes project fallback). */
+  ownSampleData?: unknown;
   /** Exact manifest text (file/container/sealed) — preserved for v2 packs. */
   manifestText?: string;
   migrated: boolean;
@@ -312,11 +362,114 @@ interface LoadedForCommand {
   live: boolean;
 }
 
+function projectFolderOf(ref: ReportsetRef): string {
+  return projectFolderForRef({
+    id: ref.id,
+    form: ref.form,
+    rootPath: ref.root.fsPath,
+  });
+}
+
+function workspaceRootOf(ref: ReportsetRef): string {
+  return workspaceRoot()?.fsPath ?? ref.root.fsPath;
+}
+
+function logProjectDiagnostics(
+  where: string,
+  diagnostics: ProjectDiagnostic[]
+): void {
+  for (const entry of diagnostics) {
+    DesignerPanel.log?.appendLine(
+      redactForLog(
+        `rpt-studio ${where} ${entry.code} ${entry.path ?? ""}: ${entry.message}`
+      )
+    );
+  }
+}
+
+function notifyProjectDiagnostics(
+  ref: ReportsetRef | undefined,
+  diagnostics: ProjectDiagnostic[]
+): void {
+  if (diagnostics.length === 0) {
+    return;
+  }
+  void vscode.window.showWarningMessage(
+    tHost("modelRefProblems", {
+      reportset: ref?.id ?? "",
+      count: diagnostics.length,
+      message: diagnostics[0]?.message ?? "",
+    })
+  );
+}
+
+/** Materializes project `modelRef`s for preview/export/runtime/validation. */
+function materializeForRef(
+  ir: ProjectIR,
+  ref: ReportsetRef | undefined,
+  where: string,
+  notify = false
+): {
+  ir: ProjectIR;
+  sourceIr: ProjectIR;
+  linked: boolean;
+  errors: ProjectDiagnostic[];
+} {
+  if (!ref) {
+    return { ir, sourceIr: ir, linked: false, errors: [] };
+  }
+  const linked = hasModelRefs(ir);
+  const materialized = materializeReportModels(
+    ir,
+    projectFolderOf(ref),
+    workspaceRootOf(ref)
+  );
+  if (materialized.errors.length > 0) {
+    logProjectDiagnostics(where, materialized.errors);
+    if (notify) {
+      notifyProjectDiagnostics(ref, materialized.errors);
+    }
+  }
+  return {
+    ir: materialized.ir,
+    sourceIr: ir,
+    linked,
+    errors: materialized.errors,
+  };
+}
+
+/** D021 sample precedence for commands: report override > project sample. */
+function effectiveSampleForRef(
+  ref: ReportsetRef | undefined,
+  reportSample: unknown,
+  where: string
+): unknown {
+  if (!ref) {
+    return reportSample;
+  }
+  const selection = sampleDataForReportset(
+    projectFolderOf(ref),
+    reportSample,
+    undefined,
+    workspaceRootOf(ref)
+  );
+  if (selection.error) {
+    logProjectDiagnostics(where, [selection.error]);
+  }
+  if (selection.origin === "report" || selection.origin === "project") {
+    return selection.data;
+  }
+  return undefined;
+}
+
 /** The live state of one ref, active view or background document. */
 function liveDocumentState(ref: ReportsetRef): {
   ir: ProjectIR;
+  sourceIr?: ProjectIR;
+  linked?: boolean;
   assets: Record<string, string>;
   sampleData?: unknown;
+  ownSampleData?: unknown;
   manifestText?: string;
   migrated: boolean;
   live: true;
@@ -325,8 +478,11 @@ function liveDocumentState(ref: ReportsetRef): {
   if (designer?.isOn(ref)) {
     return {
       ir: designer.latestIr(),
+      sourceIr: designer.workspaceIr(),
+      linked: designer.linkedModelRefs(),
       assets: designer.assetsMap(),
       sampleData: designer.sampleDataValue(),
+      ownSampleData: designer.ownSampleData(),
       migrated: false,
       live: true,
     };
@@ -335,12 +491,18 @@ function liveDocumentState(ref: ReportsetRef): {
   if (!document) {
     return undefined;
   }
+  const linked = document.hasLinkedModelRefs();
   return {
     ir: document.ir,
+    sourceIr: document.sourceIr,
+    linked,
     assets: document.assets,
-    sampleData: document.sampleData,
+    sampleData: document.sampleData ?? document.projectSample,
+    ownSampleData: document.sampleData,
     manifestText:
-      document.dirty || document.migrated ? undefined : document.manifestText,
+      document.dirty || document.migrated || linked
+        ? undefined
+        : document.manifestText,
     migrated: document.migrated,
     live: true,
   };
@@ -370,12 +532,16 @@ async function loadForCommand(
     if (loaded.migrated) {
       void vscode.window.showInformationMessage(migratedText());
     }
+    const materialized = materializeForRef(loaded.ir, ref, "command", true);
     return {
       ref,
-      ir: loaded.ir,
+      ir: materialized.ir,
+      sourceIr: materialized.sourceIr,
+      linked: materialized.linked,
       assets: loaded.assets,
-      sampleData: loaded.sampleData,
-      manifestText: loaded.manifestText,
+      sampleData: effectiveSampleForRef(ref, loaded.sampleData, "command"),
+      ownSampleData: loaded.sampleData,
+      manifestText: materialized.linked ? undefined : loaded.manifestText,
       migrated: loaded.migrated,
       live: false,
     };
@@ -384,6 +550,27 @@ async function loadForCommand(
   if (!ir) {
     return undefined;
   }
+  const root = workspaceRoot();
+  if (root) {
+    const fallbackRef: ReportsetRef = {
+      id: "report",
+      form: "file",
+      root,
+      manifest: vscode.Uri.joinPath(root, IR_FILENAME),
+    };
+    const materialized = materializeForRef(ir, fallbackRef, "command", true);
+    return {
+      ref: fallbackRef,
+      ir: materialized.ir,
+      sourceIr: materialized.sourceIr,
+      linked: materialized.linked,
+      assets: {},
+      sampleData: effectiveSampleForRef(fallbackRef, undefined, "command"),
+      ownSampleData: undefined,
+      migrated: true,
+      live: false,
+    };
+  }
   return { ir, assets: {}, migrated: true, live: false };
 }
 
@@ -391,8 +578,11 @@ async function loadForCommand(
  * that exact reportset. */
 async function loadRefState(ref: ReportsetRef): Promise<{
   ir: ProjectIR;
+  sourceIr?: ProjectIR;
+  linked?: boolean;
   assets: Record<string, string>;
   sampleData?: unknown;
+  ownSampleData?: unknown;
   manifestText?: string;
   migrated: boolean;
   live: boolean;
@@ -402,11 +592,15 @@ async function loadRefState(ref: ReportsetRef): Promise<{
     return live;
   }
   const loaded = await loadReportset(ref);
+  const materialized = materializeForRef(loaded.ir, ref, "command", true);
   return {
-    ir: loaded.ir,
+    ir: materialized.ir,
+    sourceIr: materialized.sourceIr,
+    linked: materialized.linked,
     assets: loaded.assets,
-    sampleData: loaded.sampleData,
-    manifestText: loaded.manifestText,
+    sampleData: effectiveSampleForRef(ref, loaded.sampleData, "command"),
+    ownSampleData: loaded.sampleData,
+    manifestText: materialized.linked ? undefined : loaded.manifestText,
     migrated: loaded.migrated,
     live: false,
   };
@@ -425,7 +619,12 @@ async function exportAs(
   let ir: ProjectIR | undefined;
   let loaded: LoadedForCommand | undefined;
   if (arg && !isReportsetEntry(arg)) {
-    ir = arg;
+    ir = materializeForRef(
+      arg,
+      DesignerPanel.current?.sourceReportset(),
+      "export",
+      true
+    ).ir;
   } else {
     try {
       loaded = await loadForCommand(context, arg);
@@ -649,6 +848,191 @@ async function runImport(
     } else if (open === showLosses) {
       await runRecovery("openLosses");
     }
+  }
+  await openDesignerForRef(context, ref);
+}
+
+async function importAssisted(context: vscode.ExtensionContext): Promise<void> {
+  const root = workspaceRoot();
+  if (!root) {
+    void showError("openFolderFirst");
+    return;
+  }
+  const pick = await vscode.window.showOpenDialog({
+    canSelectMany: false,
+    filters: {
+      "Legacy reports": ["rpt", "rdl", "jrxml", "rptdesign", "frx", "mrt", "repx"],
+    },
+    openLabel: tHost("actionImport"),
+  });
+  const file = pick?.[0];
+  if (!file) {
+    return;
+  }
+  const bytes = new Uint8Array(await vscode.workspace.fs.readFile(file));
+  const sourceName = file.path.split("/").pop() ?? "report.rpt";
+  const importerId = importerForSource(sourceName);
+  if (!importerId) {
+    void showError("importFailed", { message: `unsupported file ${sourceName}` });
+    return;
+  }
+  let stem = safeName(stemOfName(sourceName));
+  if (stem === "report") {
+    stem = "report-import";
+  }
+  const projectDir = vscode.Uri.joinPath(root, stem);
+  const target = vscode.Uri.joinPath(projectDir, `${stem}.rpts`);
+  const conflict = await canonicalConflict(projectDir, stem);
+  if (conflict) {
+    void showRecoveryError(conflict, ["newReportset", "runDiagnostics"]);
+    return;
+  }
+  if (await fileExists(target)) {
+    const overwrite = await vscode.window.showWarningMessage(
+      tHost("importOverwritePrompt", { path: `${stem}/${stem}.rpts` }),
+      { modal: true },
+      tHost("actionOverwrite")
+    );
+    if (overwrite !== tHost("actionOverwrite")) {
+      return;
+    }
+  }
+  const config = vscode.workspace.getConfiguration("rpt-studio");
+  const providerKind = String(config.get<string>("ai.provider", "heuristic")).toLowerCase();
+  const baseUrl = config.get<string>("ai.baseUrl", "http://127.0.0.1:8080/v1");
+  const model = config.get<string>("ai.model", "qwen3.8-27b");
+  const maxRounds = Math.max(1, Math.min(20, config.get<number>("ai.maxRounds", 4)));
+  const layoutTool = (config.get<string>("ai.layoutTool", "") ?? "").trim();
+  const modelProvider = new OpenAiCompatibleProvider({ baseUrl, model });
+  const provider =
+    providerKind === "openai" || providerKind === "openai-compatible" || providerKind === "llm"
+      ? modelProvider
+      : providerKind === "heuristic+openai" || providerKind === "auto"
+        ? new HeuristicThenModelProvider(modelProvider)
+        : createHeuristicProvider();
+  const layoutCheck =
+    layoutTool && importerId === "crystal"
+      ? (ir: ProjectIR, round: number): LayoutCheckResult | undefined => {
+          const candidate = path.join(
+            os.tmpdir(),
+            `rpt-studio-ai-${process.pid}-${round}.rpts`
+          );
+          try {
+            fs.writeFileSync(candidate, JSON.stringify(ir), "utf8");
+            const run = spawnSync(
+              layoutTool,
+              ["--original", file.fsPath, "--converted", candidate, "--json"],
+              { encoding: "utf8", timeout: 180_000, maxBuffer: 16 * 1024 * 1024 }
+            );
+            if (run.status !== 0) {
+              return undefined;
+            }
+            const parsed = JSON.parse(run.stdout) as {
+              score: number;
+              verdict: string;
+              metrics?: Record<string, number>;
+              issues?: unknown[];
+            };
+            return {
+              score: parsed.score,
+              verdict: parsed.verdict,
+              missingTexts: parsed.metrics?.missingTexts,
+              extraTexts: parsed.metrics?.extraTexts,
+              movedTexts: parsed.metrics?.movedTexts,
+              missingGeometry: parsed.metrics?.missingGeometry,
+              extraGeometry: parsed.metrics?.extraGeometry,
+              issues: (parsed.issues ?? [])
+                .slice(0, 12)
+                .map((issue) => JSON.stringify(issue)),
+            };
+          } catch {
+            return undefined;
+          } finally {
+            try {
+              fs.unlinkSync(candidate);
+            } catch {
+              // best effort cleanup
+            }
+          }
+        }
+      : undefined;
+  let result: Awaited<ReturnType<typeof runAssistedImport>>;
+  try {
+    result = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: tHost("aiImportProgress", { source: sourceName }),
+        cancellable: false,
+      },
+      () =>
+        runAssistedImport({
+          bytes,
+          sourceName,
+          reportId: stem,
+          importerId,
+          provider,
+          maxRounds,
+          layoutCheck,
+          log: (event, data) => {
+            if (event === "ai.round.accepted") {
+              const fields: Record<string, string | number | boolean | null | undefined> = {};
+              for (const [key, value] of Object.entries(data ?? {})) {
+                fields[key] =
+                  typeof value === "string" ||
+                  typeof value === "number" ||
+                  typeof value === "boolean" ||
+                  value == null
+                    ? (value as string | number | boolean | null | undefined)
+                    : JSON.stringify(value);
+              }
+              logEvent("info", "ai.round", fields);
+            }
+          },
+        })
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logEvent("warn", "ai.import.failed", () => ({ source: sourceName, error: message }));
+
+    void showError("aiImportFailed", { message });
+    return;
+  }
+  await vscode.workspace.fs.createDirectory(projectDir);
+  await vscode.workspace.fs.writeFile(target, Buffer.from(result.text, "utf8"));
+  await vscode.workspace.fs.writeFile(
+    vscode.Uri.joinPath(projectDir, "loss-ledger.md"),
+    Buffer.from(result.ledger, "utf8")
+  );
+  await vscode.workspace.fs.writeFile(
+    vscode.Uri.joinPath(projectDir, "import-report.json"),
+    Buffer.from(JSON.stringify(result.ir.losses ?? [], null, 2), "utf8")
+  );
+  const reportPath = vscode.Uri.joinPath(projectDir, "ai-import-report.json");
+  await vscode.workspace.fs.writeFile(
+    reportPath,
+    Buffer.from(JSON.stringify(result.report, null, 2), "utf8")
+  );
+  const ref: ReportsetRef = { id: stem, form: "file", root: projectDir, manifest: target };
+  await setWorkingReportset(context, target);
+  logEvent("info", "ai.import.finished", () => ({
+    source: sourceName,
+    reportset: stem,
+    rounds: result.report.rounds.length,
+    resolved: result.report.resolvedLosses.length,
+    openLosses: result.report.remainingOpenLosses.length,
+  }));
+  const openReport = tHost("aiImportOpenReport");
+  const choice = await vscode.window.showInformationMessage(
+    tHost("aiImportDone", {
+      source: sourceName,
+      rounds: result.report.rounds.length,
+      resolved: result.report.resolvedLosses.length,
+      open: result.report.remainingOpenLosses.length,
+    }),
+    openReport
+  );
+  if (choice === openReport) {
+    await vscode.window.showTextDocument(reportPath);
   }
   await openDesignerForRef(context, ref);
 }
@@ -879,7 +1263,7 @@ async function diagnosticsCommand(context: vscode.ExtensionContext): Promise<voi
         ir = live.ir;
       } else {
         const loaded = await loadReportset(ref);
-        ir = loaded.ir;
+        ir = materializeForRef(loaded.ir, ref, "diagnostics").ir;
         migrated = loaded.migrated;
       }
     }
@@ -1027,7 +1411,8 @@ async function loadWorkingIr(context: vscode.ExtensionContext): Promise<ProjectI
   try {
     const ref = await resolveReportsetRef(context);
     if (ref) {
-      return (await loadReportset(ref)).ir;
+      const loaded = await loadReportset(ref);
+      return materializeForRef(loaded.ir, ref, "working").ir;
     }
   } catch {
     // Ambiguity/form errors surface from the commands that act on the
@@ -1171,9 +1556,15 @@ async function previewPagedCommand(
     return;
   }
   if (arg && !isReportsetEntry(arg) && !("form" in arg)) {
+    const materialized = materializeForRef(
+      arg as ProjectIR,
+      DesignerPanel.current?.sourceReportset(),
+      "preview",
+      true
+    );
     await PreviewPanel.show(
       context.extensionUri,
-      arg as ProjectIR,
+      materialized.ir,
       DesignerPanel.current?.assetsMap() ?? {},
       DesignerPanel.current?.sampleDataValue()
     );
@@ -1324,7 +1715,7 @@ async function addImageAssetCommand(
       DesignerEditorProvider.current?.suppressReconcile(reportsetPath(ref));
       const target = await promoteFileToContainer(
         ref,
-        document.ir,
+        document.workspaceIr(),
         document.assets,
         document.sampleData
       );
@@ -2100,6 +2491,7 @@ async function buildAllCommand(
   const loadedReports: Array<{
     candidate: ReportsetCandidate;
     loaded: Awaited<ReturnType<typeof loadReportset>>;
+    modelErrors: ProjectDiagnostic[];
   }> = [];
   for (const candidate of candidates) {
     if (candidate.error) {
@@ -2111,7 +2503,18 @@ async function buildAllCommand(
       continue;
     }
     try {
-      loadedReports.push({ candidate, loaded: await loadReportset(candidate) });
+      const raw = await loadReportset(candidate);
+      const materialized = materializeForRef(raw.ir, candidate, "build-all");
+      const sample = effectiveSampleForRef(
+        candidate,
+        raw.sampleData,
+        "build-all"
+      );
+      loadedReports.push({
+        candidate,
+        loaded: { ...raw, ir: materialized.ir, sampleData: sample },
+        modelErrors: materialized.errors,
+      });
     } catch (err) {
       failed.push({
         id: candidate.id,
@@ -2156,11 +2559,21 @@ async function buildAllCommand(
           cancelled = true;
           break;
         }
-        const { candidate, loaded } = loadedReports[index];
+        const { candidate, loaded, modelErrors } = loadedReports[index];
         progress.report({
           message: `${index + 1}/${loadedReports.length} ${candidate.id}`,
           increment: 100 / loadedReports.length,
         });
+        if (modelErrors.length > 0) {
+          skipped.push({
+            id: candidate.id,
+            message: tHost("modelRefProblemsShort", {
+              count: modelErrors.length,
+              message: modelErrors[0]?.message ?? "",
+            }),
+          });
+          continue;
+        }
         const report = validateReport(JSON.stringify(loaded.ir));
         if (report.errors.length > 0) {
           skipped.push({
@@ -2705,11 +3118,15 @@ async function normalizeToFilesCommand(
         return;
       }
     }
+    const workspaceIr =
+      loaded.linked && loaded.sourceIr
+        ? restoreLinkedModelRefs(loaded.ir, loaded.sourceIr)
+        : loaded.ir;
     const result = await normalizeToFiles(
       ref,
-      loaded.ir,
+      workspaceIr,
       loaded.assets,
-      loaded.sampleData
+      loaded.ownSampleData
     );
     const count = Object.keys(result.files).length;
     await setWorkingReportset(context, reportsetPath(result.ref));
@@ -2737,11 +3154,15 @@ async function normalizeToEmbeddedCommand(
       return;
     }
     DesignerEditorProvider.current?.suppressReconcile(reportsetPath(ref));
+    const workspaceIr =
+      loaded.linked && loaded.sourceIr
+        ? restoreLinkedModelRefs(loaded.ir, loaded.sourceIr)
+        : loaded.ir;
     const result = await normalizeToEmbedded(
       ref,
-      loaded.ir,
+      workspaceIr,
       loaded.assets,
-      loaded.sampleData
+      loaded.ownSampleData
     );
     await DesignerEditorProvider.current?.reopenAll(ref, result.ref);
     await vscode.commands.executeCommand("rpt-studio.refreshReportsets");
@@ -2801,11 +3222,15 @@ async function editSampleDataCommand(
       if (confirm !== tHost("actionPromote")) {
         return;
       }
+      const workspaceIr =
+        loaded.linked && loaded.sourceIr
+          ? restoreLinkedModelRefs(loaded.ir, loaded.sourceIr)
+          : loaded.ir;
       target = await promoteFileToContainer(
         target,
-        loaded.ir,
+        workspaceIr,
         loaded.assets,
-        loaded.sampleData
+        loaded.ownSampleData
       );
       await setWorkingReportset(context, reportsetPath(target));
       await vscode.commands.executeCommand("rpt-studio.refreshReportsets");
@@ -3031,6 +3456,221 @@ async function wrapInRepeatCommand(node?: { id?: string }): Promise<void> {
   designer.wrapInRepeat(node.id, collectionPath, alias);
 }
 
+// ── Formulas section: edit one Rhai expression binding ──────────────────────
+
+interface FormulaEditRequest {
+  nodeId?: string;
+  runIndex?: number;
+}
+
+/** The Formulas tree passes its node element; palette callers pass nothing. */
+function formulaEditRequest(arg: unknown): FormulaEditRequest {
+  if (typeof arg === "string") {
+    return { nodeId: arg };
+  }
+  if (!arg || typeof arg !== "object") {
+    return {};
+  }
+  const record = arg as Record<string, unknown>;
+  const nested =
+    record.binding && typeof record.binding === "object"
+      ? (record.binding as Record<string, unknown>)
+      : record;
+  const nodeId =
+    typeof nested.nodeId === "string"
+      ? nested.nodeId
+      : typeof nested.id === "string"
+        ? nested.id
+        : undefined;
+  const runIndex =
+    typeof nested.runIndex === "number" ? nested.runIndex : undefined;
+  return { nodeId, runIndex };
+}
+
+/** Non-empty + Rhai-only structural check, then the wasm compile gate. */
+function validateFormulaInput(value: string): string | undefined {
+  const validation = validateFormulaSource(value, "rhai");
+  if (!validation.ok) {
+    return validation.code === "empty"
+      ? tHost("formulaEmptyError")
+      : tHost("formulaLangError");
+  }
+  try {
+    compileExpr(value);
+  } catch (err) {
+    return tHost("formulaCompileError", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return undefined;
+}
+
+async function promptFormulaSource(
+  current: string,
+  nodeId: string
+): Promise<string | undefined> {
+  const picked = await vscode.window.showInputBox({
+    prompt: tHost("formulaEditPrompt", { node: nodeId }),
+    placeHolder: tHost("formulaEditPlaceholder"),
+    value: current,
+    ignoreFocusOut: true,
+    validateInput: validateFormulaInput,
+  });
+  if (picked === undefined) {
+    return undefined;
+  }
+  const problem = validateFormulaInput(picked);
+  if (problem) {
+    void showWarning("formulaInvalidSource", { message: problem });
+    return undefined;
+  }
+  return picked;
+}
+
+/**
+ * `rpt-studio.editFormula`: edits the Rhai source of one expression binding.
+ * Target resolution: explicit node id/run from the tree item, the current
+ * canvas selection when it is an expression or an unresolved `@` formula, or
+ * a QuickPick over the current document's expression bindings. An unresolved
+ * `@formula` fieldPath has no body to edit: the command explains why and
+ * points at Losses/Problems.
+ */
+async function editFormulaCommand(
+  arg?: unknown,
+  selectedId?: () => string | undefined
+): Promise<void> {
+  const designer = DesignerPanel.current;
+  const document = liveDesignerDocument();
+  if (!designer || !document) {
+    void showWarning("formulaNoDesigner");
+    return;
+  }
+  const ir = designer.latestIr();
+  const request = formulaEditRequest(arg);
+  let nodeId = request.nodeId;
+  let runIndex = request.runIndex;
+
+  if (!nodeId) {
+    const selected = selectedId?.();
+    const selectedNode = selected ? findNode(ir, selected) : undefined;
+    if (
+      selectedNode &&
+      (selectedNode.data?.expr || isFormulaFieldPath(selectedNode.data?.fieldPath))
+    ) {
+      nodeId = selectedNode.id;
+    }
+  }
+
+  if (!nodeId) {
+    const inventory = collectFormulaInventory(ir);
+    if (inventory.expressionBindings.length === 0) {
+      void showWarning("formulaNoExpressions");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      inventory.expressionBindings.map((binding) => {
+        const runSuffix =
+          binding.runIndex !== undefined
+            ? tHost("formulaRunSuffix", { index: binding.runIndex })
+            : "";
+        return {
+          label: `${binding.nodeId} — ${binding.kind}${runSuffix}`,
+          description: formulaSnippet(binding.source),
+          detail: binding.source,
+          nodeId: binding.nodeId,
+          runIndex: binding.runIndex,
+        };
+      }),
+      {
+        placeHolder: tHost("formulaPickPlaceholder"),
+        matchOnDescription: true,
+        matchOnDetail: true,
+      }
+    );
+    if (!picked) {
+      return;
+    }
+    nodeId = picked.nodeId;
+    runIndex = picked.runIndex;
+  }
+
+  const node = nodeId ? findNode(ir, nodeId) : undefined;
+  if (!node) {
+    void showWarning("formulaNodeNotFound", { nodeId: nodeId ?? "" });
+    return;
+  }
+
+  if (runIndex !== undefined) {
+    const run = node.runs?.[runIndex];
+    if (!run) {
+      void showWarning("formulaNodeNotFound", { nodeId: node.id });
+      return;
+    }
+    if (run.expr) {
+      if (run.expr.lang && run.expr.lang !== "rhai") {
+        void showWarning("formulaLangUnsupported", { lang: run.expr.lang });
+        return;
+      }
+      const source = await promptFormulaSource(run.expr.source, node.id);
+      if (source === undefined) {
+        return;
+      }
+      const next = structuredClone(ir) as ProjectIR;
+      const nextNode = findNode(next, node.id);
+      const nextRun = nextNode?.runs?.[runIndex];
+      if (!nextRun) {
+        return;
+      }
+      nextRun.expr = { lang: "rhai", source };
+      document.applyEdit(ir, next, tHost("undoEditFormula"));
+      return;
+    }
+    if (isFormulaFieldPath(run.fieldPath)) {
+      void showWarning("formulaUnresolvedWarning", {
+        path: run.fieldPath,
+        nodeId: node.id,
+      });
+      return;
+    }
+    void showWarning("formulaNoBinding", { nodeId: node.id });
+    return;
+  }
+
+  if (node.data?.expr) {
+    if (node.data.expr.lang && node.data.expr.lang !== "rhai") {
+      void showWarning("formulaLangUnsupported", { lang: node.data.expr.lang });
+      return;
+    }
+    const source = await promptFormulaSource(node.data.expr.source, node.id);
+    if (source === undefined) {
+      return;
+    }
+    const result = applyOp(ir, {
+      op: "setProps",
+      id: node.id,
+      values: { "data.expr": { lang: "rhai", source } },
+    });
+    if (!result.ok) {
+      void showError("errorPrefixed", {
+        message: result.reason ?? "setProps refused",
+      });
+      return;
+    }
+    document.applyEdit(ir, result.ir, tHost("undoEditFormula"));
+    return;
+  }
+
+  if (isFormulaFieldPath(node.data?.fieldPath)) {
+    void showWarning("formulaUnresolvedWarning", {
+      path: node.data?.fieldPath ?? "",
+      nodeId: node.id,
+    });
+    return;
+  }
+
+  void showWarning("formulaNoBinding", { nodeId: node.id });
+}
+
 async function resolveAmbiguityCommand(
   context: vscode.ExtensionContext,
   arg?: ReportsetEntry | ReportsetRef
@@ -3181,111 +3821,6 @@ function modelPathFromArg(arg: unknown): string | undefined {
   return undefined;
 }
 
-/** The model format + data-source kind a picked file maps to (D019 / DM2). */
-function modelFormatFor(
-  name: string,
-  bytes: Uint8Array
-): { format: string; kind: string } | undefined {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".schema.json")) {
-    return { format: "json-schema", kind: "json" };
-  }
-  if (lower.endsWith(".dataset.json")) {
-    return { format: "dataset", kind: "dataset" };
-  }
-  if (lower.endsWith(".xsd")) {
-    return { format: "xsd", kind: "xsd" };
-  }
-  if (lower.endsWith(".xml")) {
-    return { format: "xml", kind: "xml" };
-  }
-  if (lower.endsWith(".csv")) {
-    return { format: "csv", kind: "csv" };
-  }
-  if (lower.endsWith(".tsv")) {
-    return { format: "tsv", kind: "csv" };
-  }
-  if (!lower.endsWith(".json")) {
-    return undefined;
-  }
-  // A plain .json is sniffed deterministically: a schema keyword set is a JSON
-  // Schema, a table set is a dataset descriptor, anything else is a sample.
-  const text = Buffer.from(bytes).toString("utf8").trim();
-  try {
-    const value = JSON.parse(text) as Record<string, unknown>;
-    if (
-      typeof value.$schema === "string" ||
-      "properties" in value ||
-      "definitions" in value ||
-      "$defs" in value
-    ) {
-      return { format: "json-schema", kind: "json" };
-    }
-    if ("tables" in value || "columns" in value) {
-      return { format: "dataset", kind: "dataset" };
-    }
-  } catch {
-    // The importer reports the syntax error with its JSON pointer.
-  }
-  return { format: "json-sample", kind: "json" };
-}
-
-/** A data source id derived from the file name (`orders.schema.json` → `orders`). */
-function sourceIdFromName(name: string): string {
-  const stem = name
-    .replace(/\.(schema|dataset)\.json$/i, "")
-    .replace(/\.(json|xsd|xml|csv|tsv)$/i, "");
-  const id = stem.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "");
-  return id !== "" ? id : "data";
-}
-
-/** The source the imported model lands in: replace an existing modelless source,
- * pick one, or mint a new id. */
-async function pickDataSourceId(
-  ir: ProjectIR,
-  defaultId: string
-): Promise<string | undefined> {
-  const sources = ir.dataSources ?? [];
-  if (sources.length === 0) {
-    return defaultId;
-  }
-  if (sources.length === 1 && !sources[0].model) {
-    return sources[0].id;
-  }
-  type Item = vscode.QuickPickItem & { id?: string };
-  const items: Item[] = sources.map((source) => ({
-    label: source.id,
-    description: `${source.kind}${source.model ? " · model" : ""}`,
-    id: source.id,
-  }));
-  items.push({ label: tHost("modelImportNewSource") });
-  const picked = await vscode.window.showQuickPick(items, {
-    placeHolder: tHost("modelImportSourcePlaceholder"),
-    matchOnDescription: true,
-  });
-  if (!picked) {
-    return undefined;
-  }
-  if (picked.id) {
-    return picked.id;
-  }
-  const raw = await vscode.window.showInputBox({
-    prompt: tHost("modelImportSourcePrompt"),
-    value: defaultId,
-    validateInput: (value) => {
-      const id = value.trim();
-      if (!/^[A-Za-z0-9_-]+$/.test(id)) {
-        return tHost("modelImportSourceInvalid");
-      }
-      if (sources.some((source) => source.id === id)) {
-        return tHost("modelImportSourceExists");
-      }
-      return undefined;
-    },
-  });
-  return raw?.trim() || undefined;
-}
-
 /** `rpt-studio.importDataModel`: file → model → `dataSources[].model`. */
 async function importDataModelCommand(
   context: vscode.ExtensionContext
@@ -3416,7 +3951,7 @@ async function generateModelSampleCommand(
       // the new folder form in one step.
       const target = await promoteFileToContainer(
         ref,
-        document.ir,
+        document.workspaceIr(),
         document.assets,
         value
       );
@@ -3509,7 +4044,7 @@ async function editDataModelCommand(
       DesignerEditorProvider.current?.suppressReconcile(reportsetPath(ref));
       const promoted = await promoteFileToContainer(
         ref,
-        ir,
+        document.workspaceIr(),
         document.assets,
         document.sampleData
       );
@@ -3648,7 +4183,8 @@ async function applyEditedDataModel(uri: vscode.Uri): Promise<void> {
 /** `rpt-studio.validateBindings`: core validation + model diagnostics. */
 async function validateBindingsCommand(
   context: vscode.ExtensionContext,
-  problems: ProblemsTreeProvider
+  problems: ProblemsTreeProvider,
+  customProblemsVisible: () => boolean = () => true
 ): Promise<void> {
   let ir: ProjectIR | undefined;
   try {
@@ -3674,7 +4210,11 @@ async function validateBindingsCommand(
     tHost("actionShowProblems")
   );
   if (choice === tHost("actionShowProblems")) {
-    await vscode.commands.executeCommand("rptStudio.problems.focus");
+    await vscode.commands.executeCommand(
+      customProblemsVisible()
+        ? "rptStudio.problems.focus"
+        : "workbench.actions.view.problems"
+    );
   }
 }
 
@@ -3939,6 +4479,70 @@ export function activate(context: vscode.ExtensionContext): void {
   setErrorActionsLocale(uiLocale());
   setSidebarCopyLocale(uiLocale());
 
+  // W6: sidebar layout presets. The persisted choice drives the
+  // `rptStudio.layout` context key; the view `when` clauses hide irrelevant
+  // views while VS Code's own view customization still applies.
+  let currentLayout: LayoutId = normalizeLayout(
+    context.workspaceState.get<string>(LAYOUT_STATE_KEY)
+  );
+  let currentIr: ProjectIR | undefined;
+  let selectionActive = false;
+  let currentSelectionId: string | undefined;
+  let contextSyncSeq = 0;
+  void vscode.commands.executeCommand(
+    "setContext",
+    LAYOUT_CONTEXT_KEYS.layout,
+    currentLayout
+  );
+  const syncContextKeys = async (
+    ir: ProjectIR | undefined = currentIr
+  ): Promise<void> => {
+    currentIr = ir;
+    const seq = ++contextSyncSeq;
+    const storedWorking = !!(await workingReportset(context));
+    if (seq !== contextSyncSeq) {
+      return;
+    }
+    const values = layoutContextValues({
+      layout: currentLayout,
+      hasWorkingReportset: storedWorking || !!ir || !!DesignerPanel.current,
+      hasModel: hasDataModel(ir),
+      hasSelection: selectionActive && !!DesignerPanel.current,
+      hasLosses: !!ir && (ir.losses ?? []).length > 0,
+    });
+    await Promise.all(
+      Object.entries(values).map(([key, value]) =>
+        vscode.commands.executeCommand("setContext", key, value)
+      )
+    );
+  };
+  const chooseLayout = async (): Promise<void> => {
+    const picked = await vscode.window.showQuickPick(
+      LAYOUT_PRESET_COPY.map((preset) => ({
+        label: tHost(preset.labelKey),
+        description:
+          preset.id === currentLayout ? tHost("layoutCurrent") : undefined,
+        detail: tHost(preset.descriptionKey),
+        layout: preset.id,
+      })),
+      {
+        placeHolder: tHost("layoutPickPlaceholder"),
+        matchOnDescription: true,
+        matchOnDetail: true,
+      }
+    );
+    if (!picked) {
+      return;
+    }
+    currentLayout = picked.layout;
+    await context.workspaceState.update(LAYOUT_STATE_KEY, currentLayout);
+    await vscode.commands.executeCommand(
+      "setContext",
+      LAYOUT_CONTEXT_KEYS.layout,
+      currentLayout
+    );
+  };
+
   // D020 / WP36: native Problems for `rpt-studio.toml` and CodeLens on config
   // and reportset files. The parser owns the line/column; this is the surface.
   const configDiagnosticsCollection =
@@ -4054,13 +4658,22 @@ export function activate(context: vscode.ExtensionContext): void {
   }
   const propsPanel = new PropsPanel(context.extensionUri);
   const lossesPanel = new LossesPanel(context.extensionUri);
-  const reportsets = new ReportsetsTreeProvider(context);
+  const reportsets = new ReportsetsTreeProvider(context, (entryCount) => {
+    void vscode.commands.executeCommand(
+      "setContext",
+      "rptStudio.hasReportsets",
+      entryCount > 0
+    );
+    void syncContextKeys();
+  });
   const toolbox = new ToolboxTreeProvider();
   const refs = new RefsTreeProvider();
+  const formulas = new FormulasTreeProvider();
   const outline = new OutlineTreeProvider();
   const problems = new ProblemsTreeProvider(validateReport);
   const modelTree = new ModelTreeProvider();
   const actions = new ActionsTreeProvider();
+  const batchRuns = new BatchRunsTreeProvider();
 
   // Host output channel for canvas failures (WP24): the warning stays short,
   // the details live here. `Show details` in the warning reveals it.
@@ -4092,6 +4705,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const refreshDerived = async (): Promise<void> => {
     const ir = DesignerPanel.current?.latestIr() ?? (await loadWorkingIr(context));
     refs.refresh(ir);
+    formulas.refresh(ir);
     outline.refresh(ir);
     problems.refresh(ir);
     modelTree.refresh(ir);
@@ -4099,6 +4713,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!DesignerPanel.current) {
       lossesPanel.showIr(ir ?? null);
     }
+    await syncContextKeys(ir);
   };
 
   const fallbackToWorkingSet = async (): Promise<void> => {
@@ -4106,6 +4721,8 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     DesignerPanel.current = undefined;
+    selectionActive = false;
+    currentSelectionId = undefined;
     updateModeStatusBar();
     propsPanel.showSelection(null);
     void vscode.commands.executeCommand("setContext", "rptStudio.selectionKind", "");
@@ -4119,6 +4736,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   DesignerPanel.onIrChanged = (ir) => {
     refs.refresh(ir);
+    formulas.refresh(ir);
     outline.refresh(ir);
     modelTree.refresh(ir);
     // WP30: validate the live document and paint the inline markers on the
@@ -4129,6 +4747,7 @@ export function activate(context: vscode.ExtensionContext): void {
     DesignerPanel.current?.refreshSelection();
     lossesPanel.showIr(ir);
     updateModeStatusBar();
+    void syncContextKeys(ir);
     // Live preview (WP24 / D017): the preview tab follows the designer IR and
     // its sample data (WP31: the preview is the print surface).
     PreviewPanel.current?.update(
@@ -4142,6 +4761,8 @@ export function activate(context: vscode.ExtensionContext): void {
     lossesPanel.showIr(null);
     propsPanel.showSelection(null);
     problems.refresh(undefined);
+    selectionActive = false;
+    currentSelectionId = undefined;
     updateModeStatusBar();
     void vscode.commands.executeCommand("setContext", "rptStudio.selectionKind", "");
     // The sidebars fall back to the saved working reportset.
@@ -4151,12 +4772,16 @@ export function activate(context: vscode.ExtensionContext): void {
   DesignerPanel.onModeChanged = () => updateModeStatusBar();
 
   DesignerPanel.onReportsetChanged = (ref) => {
-    void setWorkingReportset(context, reportsetPath(ref));
+    void setWorkingReportset(context, reportsetPath(ref)).then(() =>
+      syncContextKeys(DesignerPanel.current?.latestIr() ?? currentIr)
+    );
     void reportsets.refresh();
   };
 
   DesignerPanel.onActivated = (ref) => {
-    void setWorkingReportset(context, reportsetPath(ref));
+    void setWorkingReportset(context, reportsetPath(ref)).then(() =>
+      syncContextKeys(DesignerPanel.current?.latestIr() ?? currentIr)
+    );
   };
 
   DesignerPanel.onSelectionChanged = (selection) => {
@@ -4164,7 +4789,11 @@ export function activate(context: vscode.ExtensionContext): void {
     // auto-focus command used to flip the view on every Toolbox insert).
     propsPanel.showSelection(selection);
     outline.select(selection.id);
-    // WP27b: the Data & bindings context actions follow the canvas selection.
+    selectionActive = !!selection.id;
+    currentSelectionId = selection.id ?? undefined;
+    formulas.refresh(DesignerPanel.current?.latestIr() ?? currentIr);
+    void syncContextKeys(DesignerPanel.current?.latestIr() ?? currentIr);
+    // WP27b: the Bindings context actions follow the canvas selection.
     void vscode.commands.executeCommand(
       "setContext",
       "rptStudio.selectionKind",
@@ -4177,6 +4806,12 @@ export function activate(context: vscode.ExtensionContext): void {
     showCollapseAll: true,
   });
   refs.attach(refsView);
+
+  const formulasView = vscode.window.createTreeView("rptStudio.formulas", {
+    treeDataProvider: formulas,
+    showCollapseAll: true,
+  });
+  formulas.attach(formulasView);
 
   const outlineView = vscode.window.createTreeView("rptStudio.outline", {
     treeDataProvider: outline,
@@ -4196,6 +4831,32 @@ export function activate(context: vscode.ExtensionContext): void {
     showCollapseAll: true,
   });
   modelTree.attach(modelView);
+
+  // W3: first-class batch runs tree (reads <batchDir>/runs/<runId>/).
+  const batchRunsView = vscode.window.createTreeView("rptStudio.batchRuns", {
+    treeDataProvider: batchRuns,
+    showCollapseAll: true,
+  });
+  batchRuns.attach(batchRunsView);
+  let batchRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleBatchRunsRefresh = (): void => {
+    if (batchRefreshTimer) {
+      clearTimeout(batchRefreshTimer);
+    }
+    batchRefreshTimer = setTimeout(() => {
+      batchRefreshTimer = undefined;
+      batchRuns.refresh();
+    }, 300);
+  };
+  // entries.jsonl is appended per item; run.json is written atomically at
+  // start, throttled during the run and at the end, so watching it keeps the
+  // sidebar live without reparsing every entry write.
+  const batchRunsWatcher = vscode.workspace.createFileSystemWatcher(
+    "**/runs/*/run.json"
+  );
+  batchRunsWatcher.onDidCreate(scheduleBatchRunsRefresh);
+  batchRunsWatcher.onDidChange(scheduleBatchRunsRefresh);
+  batchRunsWatcher.onDidDelete(scheduleBatchRunsRefresh);
 
   const watcher = vscode.workspace.createFileSystemWatcher(
     "**/{*.rpts,*.rptz,*.rptstudio.json,sample-data.json}"
@@ -4262,10 +4923,23 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     watcher,
     dataModelSave,
+    batchRunsWatcher,
     refsView,
+    formulasView,
     outlineView,
     problemsView,
     modelView,
+    batchRunsView,
+    {
+      dispose: () => {
+        if (batchRefreshTimer) {
+          clearTimeout(batchRefreshTimer);
+          batchRefreshTimer = undefined;
+        }
+        batchRuns.dispose();
+        formulas.dispose();
+      },
+    },
     unitItem,
     gridItem,
     modeItem,
@@ -4281,6 +4955,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("rpt-studio")) {
         updatePrecisionStatusBar();
+      }
+      if (e.affectsConfiguration("rpt-studio.batchDir")) {
+        batchRuns.refresh();
       }
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
@@ -4320,6 +4997,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("rpt-studio.mcpInfo", () =>
       mcpInfoCommand(context)
+    ),
+    vscode.commands.registerCommand("rpt-studio.chooseLayout", () =>
+      chooseLayout()
     ),
     vscode.commands.registerCommand("rpt-studio.diagnostics", () =>
       diagnosticsCommand(context)
@@ -4390,6 +5070,13 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("rpt-studio.refreshReportsets", () => reportsets.refresh()),
     vscode.commands.registerCommand("rpt-studio.refreshRefs", () => refreshDerived()),
     vscode.commands.registerCommand("rpt-studio.refreshOutline", () => refreshDerived()),
+    vscode.commands.registerCommand("rpt-studio.refreshBatchRuns", () => batchRuns.refresh()),
+    vscode.commands.registerCommand("rpt-studio.openBatchRun", (arg?: unknown) =>
+      openBatchRunCommand(arg)
+    ),
+    vscode.commands.registerCommand("rpt-studio.openBatchEntry", (arg?: unknown) =>
+      openBatchEntryCommand(arg)
+    ),
     vscode.commands.registerCommand("rpt-studio.saveReport", async () => {
       if (!DesignerPanel.current) {
         void showWarning("designerOpenToSave");
@@ -4507,6 +5194,9 @@ export function activate(context: vscode.ExtensionContext): void {
       DesignerPanel.current.revealIfHidden();
       DesignerPanel.current.forward({ type: "selectBlock", id });
     }),
+    vscode.commands.registerCommand("rpt-studio.editFormula", (arg?: unknown) =>
+      editFormulaCommand(arg, () => currentSelectionId)
+    ),
     vscode.commands.registerCommand("rpt-studio.insertField", (arg?: unknown) =>
       insertFieldCommand(arg)
     ),
@@ -4516,11 +5206,18 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("rpt-studio.importDataModel", () =>
       importDataModelCommand(context)
     ),
+    vscode.commands.registerCommand("rpt-studio.mapToDataModel", () =>
+      mapToDataModelCommand(context, liveModelDocument())
+    ),
     vscode.commands.registerCommand("rpt-studio.generateModelSample", () =>
       generateModelSampleCommand(context)
     ),
     vscode.commands.registerCommand("rpt-studio.validateBindings", () =>
-      validateBindingsCommand(context, problems)
+      validateBindingsCommand(
+        context,
+        problems,
+        () => currentLayout === "import" || currentLayout === "all"
+      )
     ),
     vscode.commands.registerCommand("rpt-studio.editDataModel", () =>
       editDataModelCommand(context)
@@ -4549,6 +5246,9 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("rpt-studio.importCrystal", () =>
       importCrystal(context)
+    ),
+    vscode.commands.registerCommand("rpt-studio.importAssisted", () =>
+      importAssisted(context)
     ),
     vscode.commands.registerCommand("rpt-studio.importRdl", () =>
       importRdl(context)
@@ -4611,6 +5311,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   void reportsets.refresh();
   void refreshDerived();
+  batchRuns.refresh();
 }
 
 export function deactivate(): void {

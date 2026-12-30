@@ -200,9 +200,23 @@ impl FieldCatalog {
     }
 
     /// Registers a fully built field (source/model projection); the path key
-    /// decides duplicates.
+    /// decides duplicates. A canonical projected entry replaces an earlier
+    /// unresolved/root entry that landed on the same path, so `fields[]`
+    /// carries `sourceId`/`modelPath` without duplicating the path.
     fn push_field(&mut self, field: Field) -> bool {
-        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+        if field.path.trim().is_empty() {
+            return false;
+        }
+        if let Some(index) = self
+            .fields
+            .iter()
+            .position(|existing| existing.path == field.path)
+        {
+            if self.fields[index].source_id.is_none() && field.source_id.is_some() {
+                self.by_path
+                    .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+                self.fields[index] = field;
+            }
             return false;
         }
         self.by_path
@@ -411,7 +425,7 @@ impl Ctx {
                     let is_anchor = key_index == 0;
                     defs.push(GroupDef {
                         id: crate::totals::sanitize_total_id(&format!("group{seq}")),
-                        key_path: key_path.clone(),
+                        key_path: self.canonical_root_ref(key_path),
                         period: None,
                         sort_dir: sort_dir.clone(),
                         repeat_header: header.repeat_header,
@@ -567,14 +581,54 @@ impl Ctx {
         }
     }
 
+    /// The catalog key of a node binding path: exact path first, else the
+    /// unique field whose `modelPath` equals the root-form binding
+    /// (`Source.Column` vs the alias-relative `source.column` catalog path),
+    /// else the unique exact declared-column projection for a bare total path
+    /// (`OrderTotal` -> `orderlines.OrderTotal`). Ambiguity returns `None`.
+    fn catalog_key_for(&self, path: &str) -> Option<String> {
+        if self.catalog.contains(path) {
+            return Some(path.to_string());
+        }
+        let mut matches = self
+            .catalog
+            .fields
+            .iter()
+            .filter(|field| field.model_path.as_deref() == Some(path));
+        if let Some(field) = matches.next() {
+            if matches.next().is_some() {
+                return None;
+            }
+            return Some(field.path.clone());
+        }
+        if !path.contains('.') {
+            let mut matches = self.catalog.fields.iter().filter(|field| {
+                field.source_id.is_some()
+                    && field
+                        .path
+                        .split_once('.')
+                        .is_some_and(|(_, column)| column == path)
+            });
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            return Some(first.path.clone());
+        }
+        None
+    }
+
     /// WP6 Formato: the display format attaches to the catalog field the node
     /// binds (first mapping wins; a conflicting second format stays `Open`).
     fn attach_format(&mut self, path: &str, format: Option<rpt_core::FieldFormat>) {
         let Some(format) = format else {
             return;
         };
+        let Some(key) = self.catalog_key_for(path) else {
+            return;
+        };
         let format = v2build::field_format(format);
-        let conflict = match self.catalog.fields.iter_mut().find(|f| f.path == path) {
+        let conflict = match self.catalog.fields.iter_mut().find(|f| f.path == key) {
             Some(field) if field.format.is_none() => {
                 field.format = Some(format.clone());
                 false
@@ -585,47 +639,114 @@ impl Ctx {
         if conflict {
             self.ledger.open(
                 "loss.format.patterns",
-                path.to_string(),
+                key,
                 "conflicting display formats map onto the same field; the first mapping wins",
             );
         }
     }
 
+    /// Resolve a reference head exact-only. DevExpress field/data-member
+    /// identifiers are case-sensitive (the expression language topic only
+    /// makes operators case-insensitive); the synthetic loop alias never masks
+    /// a case-mismatched source reference.
+    fn source_index_for_head(&self, head: &str) -> Option<usize> {
+        self.sources.index_of(head)
+    }
+
+    /// Canonical root binding form of one report reference: exact-only, so an
+    /// exact declared source id/column keeps its declared case while a
+    /// case-mismatched reference stays verbatim (usage-declared/unresolved,
+    /// never silently mapped).
+    fn canonical_root_ref(&self, reference: &str) -> String {
+        let reference = reference.trim();
+        if let Some((head, rest)) = reference.split_once('.')
+            && let Some(index) = self.source_index_for_head(head)
+        {
+            let column = self.sources.column_name(index, rest).unwrap_or(rest);
+            return format!("{}.{}", self.sources.id(index), column);
+        }
+        reference.to_string()
+    }
+
     /// Bind a field: inside a detail band the path carries the loop alias
     /// (`{alias}.{column}`), matching the evaluation/sample-data contract. A
     /// declared column keeps its kind and model path (CE2); a column the
-    /// source uses without declaring joins the source model (string).
+    /// source uses without declaring joins the source model (string). REPX is
+    /// exact-only: a case-mismatched reference is a distinct usage-declared
+    /// column, never mapped onto a declared one.
     fn bind_field(&mut self, column: &str) -> String {
-        let column = column.trim().to_string();
-        let path = match &self.field_prefix {
-            Some(alias) => format!("{alias}.{column}"),
-            None => column.clone(),
+        let raw = column.trim().to_string();
+        let Some(source_id) = self.field_source.clone() else {
+            return self.bind_root_field(&raw);
         };
-        if !self.catalog.contains(&path) {
-            match self.field_source.clone() {
-                Some(source_id) => {
-                    let kind = match self.sources.kind_of_source(&source_id, &column) {
-                        Some(kind) => kind,
-                        None => {
-                            if let Some(index) = self.sources.index_of(&source_id) {
-                                self.sources.add_column(index, &column, V2FieldType::String);
-                            }
-                            V2FieldType::String
-                        }
-                    };
-                    let alias = self.field_prefix.clone().unwrap_or_default();
-                    self.catalog
-                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
-                }
-                None => {
-                    let kind = self
-                        .sources
-                        .unique_kind(&column)
-                        .map(|kind| v2build::legacy_field_type(&kind))
-                        .unwrap_or(FieldType::String);
-                    self.catalog.add(path.clone(), kind, None);
+        let alias = self.field_prefix.clone().unwrap_or_default();
+        let index = self.sources.index_of(&source_id);
+        let column = match index {
+            Some(index) => self
+                .sources
+                .column_name(index, &raw)
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.clone()),
+            None => raw.clone(),
+        };
+        let path = format!("{alias}.{column}");
+        match index {
+            Some(index) => {
+                let kind = match self.sources.kind(index, &column) {
+                    Some(kind) => kind,
+                    None => {
+                        self.sources.add_column(index, &column, V2FieldType::String);
+                        V2FieldType::String
+                    }
+                };
+                self.catalog
+                    .push_field(source::projected_field(&alias, &source_id, &column, kind));
+            }
+            None => {
+                if !self.catalog.contains(&path) {
+                    self.catalog.add(path.clone(), FieldType::String, None);
                 }
             }
+        }
+        path
+    }
+
+    /// Root-scope (no detail band) binding: an exact declared source-qualified
+    /// reference keeps the absolute `Source.Column` binding form while its
+    /// catalog entry is the alias-relative projection, so the same declared
+    /// column shares one `fields[]` entry across scopes. Case mismatches stay
+    /// verbatim root fields (exact-only semantics).
+    fn bind_root_field(&mut self, raw: &str) -> String {
+        if let Some((head, rest)) = raw.split_once('.')
+            && let Some(index) = self.source_index_for_head(head)
+        {
+            let source_id = self.sources.id(index).to_string();
+            let alias = self.sources.alias(index).to_string();
+            let column = self
+                .sources
+                .column_name(index, rest)
+                .map(str::to_string)
+                .unwrap_or_else(|| rest.to_string());
+            let path = format!("{source_id}.{column}");
+            let kind = match self.sources.kind(index, &column) {
+                Some(kind) => kind,
+                None => {
+                    self.sources.add_column(index, &column, V2FieldType::String);
+                    V2FieldType::String
+                }
+            };
+            self.catalog
+                .push_field(source::projected_field(&alias, &source_id, &column, kind));
+            return path;
+        }
+        let path = raw.to_string();
+        if !self.catalog.contains(&path) {
+            let kind = self
+                .sources
+                .unique_kind(&path)
+                .map(|kind| v2build::legacy_field_type(&kind))
+                .unwrap_or(FieldType::String);
+            self.catalog.add(path.clone(), kind, None);
         }
         path
     }
@@ -635,7 +756,7 @@ impl Ctx {
     /// from the band's own columns.
     fn detail_scope(&mut self, band: X<'_, '_>) -> (String, String) {
         let index = match attr_non_empty(band, "DataMember") {
-            Some(member) => match self.sources.index_of(member) {
+            Some(member) => match self.source_index_for_head(member) {
                 Some(index) => index,
                 None => self.sources.declare(
                     &mut self.data_sources,
@@ -678,9 +799,19 @@ impl Ctx {
 
     // Dotted DevExpress expressions keep the full relation path (CE2): the
     // field binds `Person.Office` row-relative and the model nests the
-    // relation object; plain names bind verbatim.
+    // relation object; plain names bind verbatim. A leading `Source.` head is
+    // stripped only when it is the exact declared source id of the repeat
+    // (the loop alias re-prefixes it); a case-mismatched head stays a relation
+    // path segment.
     fn relation_path(&mut self, reference: &str) -> String {
-        reference.trim().to_string()
+        let reference = reference.trim();
+        if let Some(source) = self.field_source.as_deref()
+            && let Some((head, tail)) = reference.split_once('.')
+            && head == source
+        {
+            return tail.to_string();
+        }
+        reference.to_string()
     }
 
     fn map_token(&mut self, token: &str, owner: &str) -> Expr {
@@ -855,7 +986,7 @@ impl Ctx {
         }
         // The ref keeps its source-qualified head — the runtime row-source
         // rule strips it against the repeat's collection.
-        let field = refs.into_iter().next().expect("exactly one ref");
+        let field = self.canonical_root_ref(&refs.into_iter().next().expect("exactly one ref"));
         let shape = format!("{}|{field}|report|", kind.as_str());
         let id = self
             .totals
@@ -1563,7 +1694,8 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, Im
         // Execution stays with the host (D010); the declared source name is
         // kept inert in `dataSources[]` (rpts-v2 §9).
         if let Some(name) = attr_non_empty(root, "DataSource") {
-            ctx.data_sources.declare(
+            ctx.sources.declare(
+                &mut ctx.data_sources,
                 name,
                 "dataset",
                 Some(format!("DevExpress data source '{name}'")),
@@ -1751,7 +1883,7 @@ impl Ctx {
                 let member = group_band_member(band, is_header);
                 let (prefix, source) = match member {
                     Some(member) => {
-                        let index = match self.sources.index_of(&member) {
+                        let index = match self.source_index_for_head(&member) {
                             Some(index) => index,
                             None => self.sources.declare(
                                 &mut self.data_sources,

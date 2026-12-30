@@ -15,6 +15,7 @@ artifacts. The policy of record for dependencies and CI is [CI.md](CI.md).
 | File → `.rptz` decoder | A sealed container from anywhere | Header/table guards, name grammar, expansion cap, checksums, future-version refusal |
 | Host/MCP → logs and responses | Error text, source fragments, data-source docs | Shared redaction (`extension/src/redaction.ts`, `crates/rpt-core/src/redact.rs`) |
 | Dependencies | crates.io, npm, the pinned `rpt-rs` git source | `cargo deny`, `npm audit`, gitleaks, SBOM/license report |
+| CI supply chain | Third-party Actions and workflow changes | Actions allowlist, full-SHA pins, read-only default `GITHUB_TOKEN`, fork approval, CodeQL |
 
 The runtime is a pure WASM interpreter; it has no server-side trust boundary
 because it makes no network calls.

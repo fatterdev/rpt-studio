@@ -136,6 +136,79 @@ check(
   typeof hostCopy.HOST_COPY.diagnosticsCopied?.en === "string" &&
     typeof hostCopy.HOST_COPY.diagnosticsCopied?.it === "string"
 );
+check(
+  "layout preset copy: both languages",
+  ["layoutAuthorLabel", "layoutImportLabel", "layoutDataLabel", "layoutAllLabel"].every(
+    (key) =>
+      typeof hostCopy.HOST_COPY[key]?.en === "string" &&
+      typeof hostCopy.HOST_COPY[key]?.it === "string" &&
+      hostCopy.HOST_COPY[key].en !== hostCopy.HOST_COPY[key].it
+  )
+);
+check(
+  "mapping copy: both languages",
+  [
+    "mapToDataModelSummaryComplete",
+    "mapToDataModelSummaryPartial",
+    "mapToDataModelSummaryBlocked",
+    "mapToDataModelDone",
+    "mapToDataModelFailed",
+  ].every(
+    (key) =>
+      typeof hostCopy.HOST_COPY[key]?.en === "string" &&
+      typeof hostCopy.HOST_COPY[key]?.it === "string" &&
+      hostCopy.HOST_COPY[key].en !== hostCopy.HOST_COPY[key].it
+  )
+);
+check(
+  "bindings scope copy: both languages",
+  typeof sidebarCopy.SIDEBAR_COPY.refsScope?.en === "string" &&
+    typeof sidebarCopy.SIDEBAR_COPY.refsScope?.it === "string" &&
+    sidebarCopy.SIDEBAR_COPY.refsScope.en !== sidebarCopy.SIDEBAR_COPY.refsScope.it
+);
+check(
+  "formulas sidebar copy: both languages",
+  [
+    "formulasScope",
+    "emptyFormulas",
+    "noFormulas",
+    "formulasBadge",
+    "groupNamedFormulas",
+    "groupExpressionBindings",
+    "groupUnresolvedFormulas",
+    "formulaTooltip",
+    "formulaExprTooltip",
+    "unresolvedFormulaTooltip",
+  ].every(
+    (key) =>
+      typeof sidebarCopy.SIDEBAR_COPY[key]?.en === "string" &&
+      typeof sidebarCopy.SIDEBAR_COPY[key]?.it === "string" &&
+      sidebarCopy.SIDEBAR_COPY[key].en !== sidebarCopy.SIDEBAR_COPY[key].it
+  )
+);
+check(
+  "formulas host copy: both languages",
+  [
+    "formulaNoDesigner",
+    "formulaNoExpressions",
+    "formulaPickPlaceholder",
+    "formulaEditPrompt",
+    "formulaEmptyError",
+    "formulaLangError",
+    "formulaCompileError",
+    "formulaInvalidSource",
+    "formulaUnresolvedWarning",
+    "formulaNoBinding",
+    "formulaNodeNotFound",
+    "formulaLangUnsupported",
+    "undoEditFormula",
+  ].every(
+    (key) =>
+      typeof hostCopy.HOST_COPY[key]?.en === "string" &&
+      typeof hostCopy.HOST_COPY[key]?.it === "string" &&
+      hostCopy.HOST_COPY[key].en !== hostCopy.HOST_COPY[key].it
+  )
+);
 
 // ── shared craft tokens ─────────────────────────────────────────────────────
 const tokens = fs.readFileSync(

@@ -1074,3 +1074,134 @@ fn chart_model_lowers_the_closed_shape_and_shells_stay_open() {
         shell.chart
     );
 }
+
+#[test]
+fn case_sensitive_field_and_binding_refs_stay_exact() {
+    // BIRT identifiers are case-sensitive (IBM BIRT docs: data set field names
+    // and `row["..."]`/`dataSetRow["..."]` references must match the declared
+    // case; `row["quantityOrdered"]` is an error when the data set declares
+    // `quantityOrdered`). A lowercase reference must not silently bind the
+    // declared column or its container binding; it stays usage-declared.
+    let xml = wrap(
+        r#"<data-sets>
+          <oda-data-set name="Lines" id="3">
+            <list-property name="resultSet">
+              <structure><property name="columnName">Qty</property><property name="dataType">integer</property></structure>
+              <structure><property name="columnName">Name</property><property name="dataType">string</property></structure>
+            </list-property>
+          </oda-data-set>
+        </data-sets>
+        <body>
+          <table name="T">
+            <property name="dataSet">Lines</property>
+            <list-property name="columnBindings">
+              <structure><property name="columnName">Name</property><expression name="expression" type="javascript">dataSetRow["Name"]</expression></structure>
+            </list-property>
+            <detail>
+              <row>
+                <cell><data name="ExactQty"><property name="resultSetColumn">Qty</property></data></cell>
+                <cell><data name="LowerQty"><property name="resultSetColumn">qty</property></data></cell>
+                <cell><data name="BoundName"><property name="resultSetColumn">Name</property></data></cell>
+                <cell><data name="LowerName"><property name="resultSetColumn">name</property></data></cell>
+              </row>
+            </detail>
+          </table>
+        </body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("repeat");
+    assert_eq!(repeat.collection_path, "Lines");
+    assert_eq!(repeat.alias, "lines");
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactQty"),
+        Some("lines.Qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "LowerQty"),
+        Some("lines.qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "BoundName"),
+        Some("lines.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "LowerName"),
+        Some("lines.name")
+    );
+    let field = |path: &str| {
+        out.ir
+            .fields
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("missing field {path}: {:?}", out.ir.fields))
+    };
+    // Exact references keep the declared type; case-mismatched references are
+    // usage-declared strings, never typed as the declared column.
+    assert_eq!(field("lines.Qty").kind, FieldType::Number);
+    assert_eq!(field("lines.qty").kind, FieldType::String);
+    assert_eq!(field("lines.qty").source_id.as_deref(), Some("Lines"));
+    assert_eq!(field("lines.qty").model_path.as_deref(), Some("Lines.qty"));
+    assert_eq!(field("lines.Name").kind, FieldType::String);
+    assert_eq!(field("lines.name").kind, FieldType::String);
+    assert_eq!(
+        field("lines.name").model_path.as_deref(),
+        Some("Lines.name")
+    );
+    for path in ["lines.Qty", "lines.qty", "lines.Name", "lines.name"] {
+        assert_eq!(
+            out.ir.fields.iter().filter(|f| f.path == path).count(),
+            1,
+            "{path}: {:?}",
+            out.ir.fields
+        );
+    }
+    let model = out.ir.data_sources[0].model.as_ref().expect("model");
+    let names: Vec<&str> = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns")
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"Qty") && names.contains(&"qty"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"Name") && names.contains(&"name"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn case_sensitive_dataset_ref_does_not_bind_declared_dataset() {
+    // BIRT data set names are case-sensitive: the lowercase `dataSet` property
+    // does not bind the declared `Lines` data set; it stays a usage-declared
+    // source instead of silently remapping the region.
+    let xml = wrap(&format!(
+        r#"<data-sets><oda-data-set name="Lines" id="3">{result_set}</oda-data-set></data-sets>
+        <body>
+          <table name="T">
+            <property name="dataSet">lines</property>
+            <detail>
+              <row><cell><data name="V"><property name="resultSetColumn">Name</property></data></cell></row>
+            </detail>
+          </table>
+        </body>"#,
+        result_set = result_set()
+    ));
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("repeat");
+    assert_eq!(repeat.collection_path, "lines");
+    assert_ne!(repeat.collection_path, "Lines");
+    assert_eq!(repeat.alias, "lines2");
+    assert!(out.ir.data_sources.iter().any(|s| s.id == "Lines"));
+    assert!(out.ir.data_sources.iter().any(|s| s.id == "lines"));
+    assert_eq!(common::node_data_path(&out.ir, "V"), Some("lines2.Name"));
+}

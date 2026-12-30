@@ -107,8 +107,32 @@ fn content_h(ir: &ProjectIr) -> f64 {
 pub(crate) struct PositionedGeometry {
     pub body_top: f64,
     pub body_h: f64,
+    /// Height of the report-header band on the first page. The report header
+    /// sits above the page-header stamp; the page header shifts down by this
+    /// extent on page 0 only and the body flow starts after both bands.
+    pub report_header_extent: f64,
     pub columns: usize,
     pub col_w: f64,
+}
+
+impl PositionedGeometry {
+    pub(crate) fn body_top_for(&self, page: usize) -> f64 {
+        self.body_top
+            + if page == 0 {
+                self.report_header_extent
+            } else {
+                0.0
+            }
+    }
+
+    pub(crate) fn body_h_for(&self, page: usize) -> f64 {
+        let extra = if page == 0 {
+            self.report_header_extent
+        } else {
+            0.0
+        };
+        (self.body_h - extra).max(1.0)
+    }
 }
 
 pub(crate) fn geometry(
@@ -125,6 +149,7 @@ pub(crate) fn geometry(
     PositionedGeometry {
         body_top,
         body_h,
+        report_header_extent: 0.0,
         columns,
         col_w: content_w / columns as f64,
     }
@@ -401,7 +426,7 @@ pub(crate) fn paginate<'a>(
         match role_of(&node) {
             Some(SectionRole::PageHeader) => header_src.push(node),
             Some(SectionRole::PageFooter) => footer_src.push(node),
-            None => body_src.push(node),
+            _ => body_src.push(node),
         }
     }
 
@@ -442,6 +467,28 @@ pub(crate) fn paginate<'a>(
             )
         })
         .fold(0.0_f64, f64::max);
+    let report_header_extent = body_src
+        .iter()
+        .filter(|node| matches!(role_of(node), Some(SectionRole::ReportHeader)))
+        .map(|node| {
+            let y = frame_of(node).map(|f| f.y.as_f64()).unwrap_or(0.0);
+            y + grown_height(
+                node,
+                &mut MeasureCtx {
+                    display_page: 1,
+                    scopes: &[],
+                    rows: None,
+                    row_index: None,
+                    data,
+                    fields,
+                    totals: &engine,
+                    exprs: &mut exprs,
+                },
+                &assets,
+            )
+        })
+        .fold(0.0_f64, f64::max)
+        .min(content_h(ir));
     let lowest_footer_y = footer_src
         .iter()
         .filter_map(frame_of)
@@ -452,7 +499,8 @@ pub(crate) fn paginate<'a>(
     } else {
         0.0
     };
-    let geo = geometry(ir, header_extent, footer_extent);
+    let mut geo = geometry(ir, header_extent, footer_extent);
+    geo.report_header_extent = report_header_extent;
 
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut overflow_warned: HashSet<String> = HashSet::new();
@@ -494,14 +542,22 @@ pub(crate) fn paginate<'a>(
     // Stamp the roles on every page the body produced, expanded depth-first.
     for p in 0..cursor.page_count {
         let display_page = display_pages.get(p).copied().unwrap_or(p + 1);
-        for (src, out) in [(&header_src, &mut header), (&footer_src, &mut footer)] {
+        for (src, out, is_header) in [
+            (&header_src, &mut header, true),
+            (&footer_src, &mut footer, false),
+        ] {
+            let oy = if is_header && p == 0 {
+                report_header_extent
+            } else {
+                0.0
+            };
             let mut stack: Vec<FrameJob<'_>> = src
                 .iter()
                 .rev()
                 .map(|node| FrameJob {
                     node: node.clone(),
                     ox: 0.0,
-                    oy: 0.0,
+                    oy,
                     page: p,
                     depth: 0,
                     scopes: Vec::new(),
@@ -966,6 +1022,49 @@ impl<'a> Walker<'_, 'a, '_> {
         if self.visibility_hidden(node, cursor.page, &[], None, None) {
             return;
         }
+        // Crystal's report header prints once, above the page header on the
+        // first page (page 0). It is placed relative to the content box top
+        // and does not advance the body cursor; the page header stamp and the
+        // body flow start below it on page 0.
+        if matches!(role_of(node), Some(SectionRole::ReportHeader)) {
+            let (fx, fy) = frame_of(node)
+                .map(|f| (f.x.as_f64(), f.y.as_f64()))
+                .unwrap_or((0.0, 0.0));
+            let x = cursor.col as f64 * self.geo.col_w + fx;
+            let y = fy;
+            self.out.push(Placed {
+                page: 0,
+                display_page: self.display_page(0),
+                depth: 0,
+                x,
+                y,
+                node: node.clone(),
+                scopes: Vec::new(),
+                rows: None,
+                row_index: None,
+                height: None,
+            });
+            let mut stack: Vec<FrameJob<'a>> = children_of(node)
+                .map(|children| {
+                    children
+                        .iter()
+                        .rev()
+                        .map(|child| FrameJob {
+                            node: child.clone(),
+                            ox: x,
+                            oy: y,
+                            page: 0,
+                            depth: 1,
+                            scopes: Vec::new(),
+                            rows: None,
+                            row_index: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.place_tree(&mut stack);
+            return;
+        }
         if let ResolvedNode::Repeat {
             collection_path,
             alias,
@@ -985,6 +1084,11 @@ impl<'a> Walker<'_, 'a, '_> {
                 return;
             }
             match self.resolve(collection_path, &[]) {
+                Some(Value::Array(rows)) if rows.is_empty() => {
+                    // An empty collection renders zero rows (same contract as
+                    // the flow runtime: no warning, no error, no static
+                    // fallback copy of the band).
+                }
                 Some(Value::Array(rows)) if !rows.is_empty() => {
                     let alias = if alias.is_empty() {
                         "item"
@@ -1058,11 +1162,12 @@ impl<'a> Walker<'_, 'a, '_> {
                         );
                         // A row never splits: it moves whole to the next
                         // column/page when it does not fit.
-                        if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                        if cursor.y + row_grown > self.geo.body_h_for(cursor.page) && cursor.y > 0.0
+                        {
                             self.advance(cursor);
                         }
                         let x = cursor.col as f64 * self.geo.col_w + fx;
-                        let y = self.geo.body_top + cursor.y + fy;
+                        let y = self.geo.body_top_for(cursor.page) + cursor.y + fy;
                         let (placed, jobs) = self.emit_row_jobs(RowJob {
                             id: &id,
                             node,
@@ -1123,11 +1228,11 @@ impl<'a> Walker<'_, 'a, '_> {
             cursor.y += fy + fh;
             return;
         }
-        if cursor.y + fy + fh > self.geo.body_h && cursor.y > 0.0 {
+        if cursor.y + fy + fh > self.geo.body_h_for(cursor.page) && cursor.y > 0.0 {
             self.advance(cursor);
         }
         let x = cursor.col as f64 * self.geo.col_w + fx;
-        let y = self.geo.body_top + cursor.y + fy;
+        let y = self.geo.body_top_for(cursor.page) + cursor.y + fy;
         self.out.push(Placed {
             page: cursor.page,
             display_page: self.display_page(cursor.page),
@@ -1330,7 +1435,8 @@ impl<'a> Walker<'_, 'a, '_> {
                 // minHeightToStartNewPage: not enough room to open here.
                 if group.min_height_to_start_new_page > 0.0
                     && cursor.y > 0.0
-                    && self.geo.body_h - cursor.y < group.min_height_to_start_new_page
+                    && self.geo.body_h_for(cursor.page) - cursor.y
+                        < group.min_height_to_start_new_page
                 {
                     self.advance(cursor);
                     instance_counts = vec![0; groups.len()];
@@ -1358,8 +1464,8 @@ impl<'a> Walker<'_, 'a, '_> {
                             .count();
                         let footer_extent = group.footer.as_ref().map(band_extent).unwrap_or(0.0);
                         let instance_h = hh + instance_rows as f64 * stride + footer_extent;
-                        if instance_h <= self.geo.body_h
-                            && cursor.y + instance_h > self.geo.body_h
+                        if instance_h <= self.geo.body_h_for(cursor.page)
+                            && cursor.y + instance_h > self.geo.body_h_for(cursor.page)
                             && cursor.y > 0.0
                         {
                             self.advance(cursor);
@@ -1367,7 +1473,9 @@ impl<'a> Walker<'_, 'a, '_> {
                             counts_page = cursor.page;
                         }
                     }
-                    if cursor.y + hh + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                    if cursor.y + hh + row_grown > self.geo.body_h_for(cursor.page)
+                        && cursor.y > 0.0
+                    {
                         self.advance(cursor);
                         instance_counts = vec![0; groups.len()];
                         counts_page = cursor.page;
@@ -1404,7 +1512,7 @@ impl<'a> Walker<'_, 'a, '_> {
             // row that cannot share a page with them continues on the next
             // one — the headers stay on the previous page (a row taller than
             // the body cannot split; no endless reprint).
-            if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+            if cursor.y + row_grown > self.geo.body_h_for(cursor.page) && cursor.y > 0.0 {
                 self.advance(cursor);
                 self.reprint_open_headers(
                     &active,
@@ -1418,13 +1526,13 @@ impl<'a> Walker<'_, 'a, '_> {
                     },
                     cursor,
                 );
-                if cursor.y + row_grown > self.geo.body_h && cursor.y > 0.0 {
+                if cursor.y + row_grown > self.geo.body_h_for(cursor.page) && cursor.y > 0.0 {
                     self.advance(cursor);
                 }
             }
 
             let x = cursor.col as f64 * self.geo.col_w + fx;
-            let y = self.geo.body_top + cursor.y + fy;
+            let y = self.geo.body_top_for(cursor.page) + cursor.y + fy;
             let (placed, jobs) = self.emit_row_jobs(RowJob {
                 id,
                 node,
@@ -1501,12 +1609,12 @@ impl<'a> Walker<'_, 'a, '_> {
         } else {
             self.grown_height(band, &scopes, scope.rows, scope.row_index, cursor.page)
         };
-        if cursor.y + fy + fh > self.geo.body_h && cursor.y > 0.0 {
+        if cursor.y + fy + fh > self.geo.body_h_for(cursor.page) && cursor.y > 0.0 {
             self.advance(cursor);
         }
         if !hidden {
             let x = cursor.col as f64 * self.geo.col_w + fx;
-            let y = self.geo.body_top + cursor.y + fy;
+            let y = self.geo.body_top_for(cursor.page) + cursor.y + fy;
             self.out.push(Placed {
                 page: cursor.page,
                 display_page: self.display_page(cursor.page),
@@ -1616,6 +1724,10 @@ impl<'a> Walker<'_, 'a, '_> {
                         continue;
                     }
                     match self.resolve(collection_path, &scopes) {
+                        Some(Value::Array(rows)) if rows.is_empty() => {
+                            // Zero rows: place nothing (no error, no static
+                            // fallback copy of the nested band).
+                        }
                         Some(Value::Array(rows)) if !rows.is_empty() => {
                             let alias = if alias.is_empty() {
                                 "item"
@@ -1637,7 +1749,8 @@ impl<'a> Walker<'_, 'a, '_> {
                                     ),
                                 );
                             }
-                            let body_bottom = self.geo.body_top + self.geo.body_h;
+                            let body_bottom =
+                                self.geo.body_top_for(page) + self.geo.body_h_for(page);
                             let mut row_y = oy + fy;
                             for (i, row) in rows.iter().enumerate() {
                                 // PR3: a nested row grows with its children
@@ -1927,18 +2040,7 @@ fn group_key_value(
 }
 
 fn walk_key<'v>(value: &'v Value, parts: &[&str]) -> Option<&'v Value> {
-    let mut current = value;
-    for part in parts {
-        current = match current {
-            Value::Object(map) => map.get(*part)?,
-            Value::Array(list) => {
-                let index: usize = part.parse().ok()?;
-                list.get(index)?
-            }
-            _ => return None,
-        };
-    }
-    Some(current)
+    crate::eval::walk_segments(value, parts)
 }
 
 /// Deterministic key comparison for sorting and key-change detection (WP8):

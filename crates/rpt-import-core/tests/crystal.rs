@@ -357,7 +357,7 @@ fn database_tables_project_into_the_model() {
     let qty = ir
         .fields
         .iter()
-        .find(|field| field.path == "command.qty")
+        .find(|field| field.path == "Command.qty")
         .expect("declared column");
     assert_eq!(qty.kind, FieldType::Number);
     assert_eq!(qty.source_id.as_deref(), Some("Command"));
@@ -711,6 +711,9 @@ fn subreport_links_feed_the_parent_field() {
 
     // Every `?Pm-…` reference site binds the parent field path: a field
     // object stays a field node, a text reference rides an inline run (PR2).
+    // The nested detail band is repeat-scoped (`command.id`), while the
+    // report-footer run is report-scoped and binds the declared model root
+    // (`Command.id`); both resolve to the same catalog field.
     let linked_nodes = common::nodes(&out.ir)
         .into_iter()
         .filter(|node| {
@@ -722,13 +725,10 @@ fn subreport_links_feed_the_parent_field() {
         .count();
     let linked_runs = all_runs(&out.ir)
         .into_iter()
-        .filter(|run| run.field_path.as_deref() == Some("command.id"))
+        .filter(|run| run.field_path.as_deref() == Some("Command.id"))
         .count();
-    assert_eq!(
-        linked_nodes + linked_runs,
-        2,
-        "{linked_nodes} + {linked_runs}"
-    );
+    assert_eq!(linked_nodes, 1, "the detail field node is repeat-scoped");
+    assert_eq!(linked_runs, 1, "the report-footer run is report-scoped");
 
     // The linked parameter's definition is moot (the parent field feeds the
     // value): no `?Pm-…` path reaches the merged catalog, the parent field is
@@ -1568,8 +1568,8 @@ fn field_catalog_paths_and_types() {
     assert_eq!(
         paths,
         vec![
-            ("command.name", FieldType::String),
-            ("command.qty", FieldType::Number),
+            ("Command.name", FieldType::String),
+            ("Command.qty", FieldType::Number),
             ("@Total", FieldType::Number),
         ]
     );
@@ -1614,11 +1614,22 @@ fn numeric_presentation_flags_and_bracketed_negative_lower() {
         .fields
         .iter()
         .find(|field| field.path == "command.qty")
-        .expect("the formatted field");
+        .expect("the repeat-scope alias field");
     let format = field.format.as_ref().expect("the format is attached");
     assert_eq!(format.pattern, "#,##0;(#,##0)");
     assert!(format.suppress_if_zero);
     assert!(format.reverse_sign);
+    let root_field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "Command.qty")
+        .expect("the root-scope field");
+    assert_eq!(
+        root_field.format.as_ref(),
+        Some(format),
+        "attach_format attaches the display format to every catalog entry of the column"
+    );
 }
 
 #[test]
@@ -2507,6 +2518,709 @@ fn tiny_png() -> Vec<u8> {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     )
     .expect("the PNG fixture decodes")
+}
+
+#[test]
+fn mixed_case_table_column_refs_are_scope_aware() {
+    // Crystal resolves table aliases/names and column names case-insensitively,
+    // but the binding form is scope-aware: repeat-scoped bands use the loop
+    // alias (`command.name`), page/report-scope bands use the declared model
+    // root (`Command.name`). Both share one catalog entry whose modelPath keeps
+    // the declared case.
+    let mut r = report(vec![
+        area(
+            AreaSectionKind::PageHeader,
+            "Page Header",
+            vec![
+                field_object(
+                    "HeaderName",
+                    "{command.NAME}",
+                    FieldRefKind::DatabaseField,
+                    FieldValueType::String,
+                ),
+                field_object_with_format(
+                    "HeaderAmount",
+                    "{COMMAND.amount}",
+                    FieldValueType::Number,
+                    Some(rpt_model::FieldFormat {
+                        numeric: NumericFieldFormat {
+                            decimal_places: 0,
+                            ..NumericFieldFormat::default()
+                        },
+                        ..rpt_model::FieldFormat::default()
+                    }),
+                ),
+                text_object("HeaderLabel", vec![fref("orders.NAME")]),
+            ],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            "Details",
+            vec![
+                field_object(
+                    "DetailName",
+                    "{command.NAME}",
+                    FieldRefKind::DatabaseField,
+                    FieldValueType::String,
+                ),
+                text_object("DetailLabel", vec![fref("ORDERS.name")]),
+            ],
+        ),
+        area(
+            AreaSectionKind::ReportFooter,
+            "Report Footer",
+            vec![field_object(
+                "FooterName",
+                "{COMMAND.NAME}",
+                FieldRefKind::DatabaseField,
+                FieldValueType::String,
+            )],
+        ),
+    ]);
+    r.database.tables[0]
+        .data_fields
+        .push(rpt_model::DbFieldDef {
+            name: "Amount".to_string(),
+            value_type: FieldValueType::Number,
+            ..rpt_model::DbFieldDef::default()
+        });
+    r.data_definition
+        .field_definitions
+        .push(db_def("Command", "Amount", FieldValueType::Number));
+
+    let out = import(&r);
+    common::validate(&out.ir);
+
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.collection_path, "Command");
+    assert_eq!(repeat.alias, "command");
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "DetailName"),
+        Some("command.name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "HeaderName"),
+        Some("Command.name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "HeaderAmount"),
+        Some("Command.Amount")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "FooterName"),
+        Some("Command.name")
+    );
+
+    // Inline text references resolve case-insensitively too: the page header
+    // (table-name head `orders`) binds the model root, the detail band the
+    // loop alias. Exact-case assertions catch any wrong-case regression.
+    let mut run_paths: Vec<&str> = all_runs(&out.ir)
+        .into_iter()
+        .filter_map(|run| run.field_path.as_deref())
+        .collect();
+    run_paths.sort_unstable();
+    assert_eq!(run_paths, vec!["Command.name", "command.name"]);
+
+    // The catalog exposes exact bindable paths for each scope: the canonical
+    // root entry (report/root scope) and the alias entry (repeat scope), both
+    // sharing the same sourceId/modelPath; paths remain unique.
+    let mut catalog_paths: Vec<&str> = out
+        .ir
+        .fields
+        .iter()
+        .map(|field| field.path.as_str())
+        .collect();
+    catalog_paths.sort_unstable();
+    assert_eq!(
+        catalog_paths,
+        vec![
+            "@Total",
+            "Command.Amount",
+            "Command.name",
+            "Command.qty",
+            "command.name",
+        ]
+    );
+    let root_name = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "Command.name")
+        .expect("root-scope name entry");
+    assert_eq!(root_name.source_id.as_deref(), Some("Command"));
+    assert_eq!(root_name.model_path.as_deref(), Some("Command.name"));
+    let alias_name = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "command.name")
+        .expect("repeat-scope name entry");
+    assert_eq!(alias_name.source_id.as_deref(), Some("Command"));
+    assert_eq!(alias_name.model_path.as_deref(), Some("Command.name"));
+
+    // The declared mixed-case column canonicalizes its case everywhere, and
+    // the page-header display format attaches through the root-case binding.
+    let amount = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "Command.Amount")
+        .expect("the declared mixed-case column is catalogued");
+    assert_eq!(amount.source_id.as_deref(), Some("Command"));
+    assert_eq!(amount.model_path.as_deref(), Some("Command.Amount"));
+    assert!(
+        amount.format.is_some(),
+        "attach_format resolves the page-header binding to the catalog field"
+    );
+    assert!(losses_of(&out, "loss.format.patterns").is_empty());
+    assert!(
+        out.ir
+            .fields
+            .iter()
+            .all(|field| field.path != "command.Amount"
+                && field.path != "command.NAME"
+                && field.path != "command.amount"),
+        "{:?}",
+        out.ir.fields
+    );
+}
+
+#[test]
+fn declared_source_id_case_is_preserved_for_table_refs() {
+    // A declared source id with mixed case stays the model root (`Command.name`
+    // outside repeat scope); the loop alias stays lowercase; columns resolve
+    // case-insensitively to the declared column case.
+    let r = Report {
+        report_definition: ReportDefinition {
+            areas: vec![
+                area(
+                    AreaSectionKind::ReportHeader,
+                    "Report Header",
+                    vec![text_object("Title", vec![fref("NOLOVEICOLI.targa")])],
+                ),
+                area(
+                    AreaSectionKind::PageHeader,
+                    "Page Header",
+                    vec![field_object(
+                        "HeaderTarga",
+                        "{SP_NOLOVEICOLO_DETTAGLIO.targa}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    )],
+                ),
+                area(
+                    AreaSectionKind::Detail,
+                    "Details",
+                    vec![field_object(
+                        "DetailTarga",
+                        "{sp_noloveicolo_dettaglio.TARGA}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    )],
+                ),
+            ],
+            ..ReportDefinition::default()
+        },
+        database: Database {
+            tables: vec![Table {
+                name: "NoloVeicoli".to_string(),
+                alias: "sp_NoloVeicolo_Dettaglio".to_string(),
+                data_fields: vec![rpt_model::DbFieldDef {
+                    name: "Targa".to_string(),
+                    value_type: FieldValueType::String,
+                    ..rpt_model::DbFieldDef::default()
+                }],
+                ..Table::default()
+            }],
+            ..Database::default()
+        },
+        data_definition: rpt_model::DataDefinition {
+            field_definitions: vec![db_def(
+                "sp_NoloVeicolo_Dettaglio",
+                "Targa",
+                FieldValueType::String,
+            )],
+            ..rpt_model::DataDefinition::default()
+        },
+        ..Report::default()
+    };
+
+    let out = import(&r);
+    common::validate(&out.ir);
+
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.collection_path, "sp_NoloVeicolo_Dettaglio");
+    assert_eq!(repeat.alias, "sp_noloveicolo_dettaglio");
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "HeaderTarga"),
+        Some("sp_NoloVeicolo_Dettaglio.Targa")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "DetailTarga"),
+        Some("sp_noloveicolo_dettaglio.Targa")
+    );
+    let run_paths: Vec<&str> = all_runs(&out.ir)
+        .into_iter()
+        .filter_map(|run| run.field_path.as_deref())
+        .collect();
+    assert_eq!(run_paths, vec!["sp_NoloVeicolo_Dettaglio.Targa"]);
+
+    let mut paths: Vec<&str> = out
+        .ir
+        .fields
+        .iter()
+        .map(|field| field.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        vec![
+            "sp_NoloVeicolo_Dettaglio.Targa",
+            "sp_noloveicolo_dettaglio.Targa",
+        ]
+    );
+    let root_entry = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "sp_NoloVeicolo_Dettaglio.Targa")
+        .expect("root-scope entry");
+    assert_eq!(
+        root_entry.source_id.as_deref(),
+        Some("sp_NoloVeicolo_Dettaglio")
+    );
+    assert_eq!(
+        root_entry.model_path.as_deref(),
+        Some("sp_NoloVeicolo_Dettaglio.Targa")
+    );
+    let alias_entry = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "sp_noloveicolo_dettaglio.Targa")
+        .expect("repeat-scope alias entry");
+    assert_eq!(
+        alias_entry.source_id.as_deref(),
+        Some("sp_NoloVeicolo_Dettaglio")
+    );
+    assert_eq!(
+        alias_entry.model_path.as_deref(),
+        Some("sp_NoloVeicolo_Dettaglio.Targa")
+    );
+
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "sp_NoloVeicolo_Dettaglio")
+        .expect("the declared table source");
+    assert_eq!(
+        source.model.as_ref().expect("model").root.name,
+        "sp_NoloVeicolo_Dettaglio"
+    );
+}
+
+#[test]
+fn case_insensitive_table_and_column_resolution_is_exact_first_and_unique() {
+    // Case-only aliases are distinct sources, never collapsed: exact alias
+    // matches win, and a case-insensitive reference that names both aliases (or
+    // two columns differing only by case) stays unresolved instead of binding
+    // to the first match.
+    let r = Report {
+        report_definition: ReportDefinition {
+            areas: vec![area(
+                AreaSectionKind::Detail,
+                "Details",
+                vec![
+                    field_object(
+                        "ExactName",
+                        "{Command.Name}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    ),
+                    field_object(
+                        "ExactUpper",
+                        "{Command.NAME}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    ),
+                    field_object(
+                        "OtherAlias",
+                        "{command.Name}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::Number,
+                    ),
+                    field_object(
+                        "UniqueColumn",
+                        "{command.qty}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::Number,
+                    ),
+                    field_object(
+                        "AmbiguousHead",
+                        "{COMMAND.Name}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    ),
+                    field_object(
+                        "AmbiguousColumn",
+                        "{Command.name}",
+                        FieldRefKind::DatabaseField,
+                        FieldValueType::String,
+                    ),
+                ],
+            )],
+            ..ReportDefinition::default()
+        },
+        database: Database {
+            tables: vec![
+                Table {
+                    name: "Alpha".to_string(),
+                    alias: "Command".to_string(),
+                    data_fields: vec![
+                        DbFieldDef {
+                            name: "Name".to_string(),
+                            value_type: FieldValueType::String,
+                            ..DbFieldDef::default()
+                        },
+                        DbFieldDef {
+                            name: "NAME".to_string(),
+                            value_type: FieldValueType::String,
+                            ..DbFieldDef::default()
+                        },
+                    ],
+                    ..Table::default()
+                },
+                Table {
+                    name: "Beta".to_string(),
+                    alias: "command".to_string(),
+                    data_fields: vec![
+                        DbFieldDef {
+                            name: "Name".to_string(),
+                            value_type: FieldValueType::Number,
+                            ..DbFieldDef::default()
+                        },
+                        DbFieldDef {
+                            name: "Qty".to_string(),
+                            value_type: FieldValueType::Number,
+                            ..DbFieldDef::default()
+                        },
+                    ],
+                    ..Table::default()
+                },
+            ],
+            ..Database::default()
+        },
+        data_definition: rpt_model::DataDefinition {
+            field_definitions: vec![
+                db_def("Command", "Name", FieldValueType::String),
+                db_def("Command", "NAME", FieldValueType::String),
+                db_def("command", "Name", FieldValueType::Number),
+                db_def("command", "Qty", FieldValueType::Number),
+            ],
+            ..rpt_model::DataDefinition::default()
+        },
+        ..Report::default()
+    };
+
+    let out = import(&r);
+    common::validate(&out.ir);
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactName"),
+        Some("command.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactUpper"),
+        Some("command.NAME")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "OtherAlias"),
+        Some("command2.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "UniqueColumn"),
+        Some("command2.Qty")
+    );
+    // Ambiguous head/column never bind to either candidate.
+    assert_eq!(
+        common::node_data_path(&out.ir, "AmbiguousHead"),
+        Some("COMMAND.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "AmbiguousColumn"),
+        Some("Command.name")
+    );
+
+    let field = |path: &str| {
+        out.ir
+            .fields
+            .iter()
+            .find(|field| field.path == path)
+            .unwrap_or_else(|| panic!("catalog field {path} missing: {:?}", out.ir.fields))
+    };
+    let exact = field("command.Name");
+    assert_eq!(exact.source_id.as_deref(), Some("Command"));
+    assert_eq!(exact.model_path.as_deref(), Some("Command.Name"));
+    let upper = field("command.NAME");
+    assert_eq!(upper.source_id.as_deref(), Some("Command"));
+    assert_eq!(upper.model_path.as_deref(), Some("Command.NAME"));
+    let other = field("command2.Name");
+    assert_eq!(other.source_id.as_deref(), Some("command"));
+    assert_eq!(other.model_path.as_deref(), Some("command.Name"));
+    let qty = field("command2.Qty");
+    assert_eq!(qty.source_id.as_deref(), Some("command"));
+    assert_eq!(qty.model_path.as_deref(), Some("command.Qty"));
+
+    let ambiguous_head = field("COMMAND.Name");
+    assert_eq!(ambiguous_head.source_id, None);
+    assert_eq!(ambiguous_head.model_path, None);
+    let ambiguous_column = field("Command.name");
+    assert_eq!(ambiguous_column.source_id, None);
+    assert_eq!(ambiguous_column.model_path, None);
+    assert!(
+        out.ir
+            .fields
+            .iter()
+            .all(|field| field.path != "command.name"),
+        "{:?}",
+        out.ir.fields
+    );
+
+    // Ambiguity is a typed diagnostic (never a coverage row, never a guess).
+    let ambiguous_diags: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "decode.field-ambiguous")
+        .collect();
+    assert_eq!(ambiguous_diags.len(), 2, "{ambiguous_diags:?}");
+    assert!(
+        ambiguous_diags
+            .iter()
+            .all(|diagnostic| diagnostic.severity == rpt_import_core::DiagnosticSeverity::Warning),
+        "{ambiguous_diags:?}"
+    );
+    let head_diag = ambiguous_diags
+        .iter()
+        .find(|diagnostic| diagnostic.source_ref == "COMMAND.Name")
+        .expect("ambiguous table head diagnostic");
+    assert!(
+        head_diag
+            .message
+            .contains("ambiguous case-insensitive table head"),
+        "{head_diag:?}"
+    );
+    let column_diag = ambiguous_diags
+        .iter()
+        .find(|diagnostic| diagnostic.source_ref == "Command.name")
+        .expect("ambiguous column diagnostic");
+    assert!(
+        column_diag
+            .message
+            .contains("ambiguous case-insensitive column"),
+        "{column_diag:?}"
+    );
+    assert!(
+        out.ir
+            .losses
+            .iter()
+            .all(|loss| loss.catalog_id != "decode.field-ambiguous"),
+        "{:?}",
+        out.ir.losses
+    );
+
+    // Both case-only aliases keep their own source model and columns.
+    let command_source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Command")
+        .expect("Command source");
+    let command_model = command_source.model.as_ref().expect("Command model");
+    assert_eq!(command_model.root.name, "Command");
+    let columns: Vec<&str> = command_model
+        .root
+        .item
+        .as_ref()
+        .unwrap()
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(columns, vec!["Name", "NAME"]);
+    let lower_source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "command")
+        .expect("command source");
+    assert_eq!(
+        lower_source
+            .model
+            .as_ref()
+            .expect("command model")
+            .root
+            .name,
+        "command"
+    );
+}
+
+#[test]
+fn mixed_case_group_total_and_reset_refs_canonicalize() {
+    let mut r = report(vec![
+        area(
+            AreaSectionKind::ReportHeader,
+            "Report Header",
+            vec![field_object(
+                "FormulaAggregate",
+                "{@Fx}",
+                FieldRefKind::Formula,
+                FieldValueType::Number,
+            )],
+        ),
+        area(
+            AreaSectionKind::GroupHeader,
+            "Group Header 1",
+            vec![text_object("GroupLbl", vec![lit("Group")])],
+        ),
+        area(
+            AreaSectionKind::GroupFooter,
+            "Group Footer 1",
+            vec![
+                field_object(
+                    "SumQty",
+                    "Sum ({COMMAND.qty})",
+                    FieldRefKind::Summary,
+                    FieldValueType::Number,
+                ),
+                field_object(
+                    "RunQty",
+                    "{#RunQty}",
+                    FieldRefKind::RunningTotal,
+                    FieldValueType::Number,
+                ),
+            ],
+        ),
+        area(
+            AreaSectionKind::Detail,
+            "Details",
+            vec![field_object(
+                "DetailName",
+                "{COMMAND.name}",
+                FieldRefKind::DatabaseField,
+                FieldValueType::String,
+            )],
+        ),
+        area(
+            AreaSectionKind::ReportFooter,
+            "Report Footer",
+            vec![field_object(
+                "FooterSum",
+                "Sum ({command.QTY})",
+                FieldRefKind::Summary,
+                FieldValueType::Number,
+            )],
+        ),
+    ]);
+    r.database.tables[0].data_fields.push(DbFieldDef {
+        name: "Region".to_string(),
+        value_type: FieldValueType::String,
+        ..DbFieldDef::default()
+    });
+    r.data_definition
+        .field_definitions
+        .push(db_def("Command", "Region", FieldValueType::String));
+    r.data_definition
+        .field_definitions
+        .push(rpt_model::FieldDef {
+            name: "SumQty".to_string(),
+            value_type: FieldValueType::Number,
+            kind: FieldKindData::Summary(rpt_model::SummaryField {
+                operation: rpt_model::SummaryOperation::Sum,
+                summarized_field: "COMMAND.QTY".to_string(),
+                ..rpt_model::SummaryField::default()
+            }),
+            ..rpt_model::FieldDef::default()
+        });
+    r.data_definition
+        .field_definitions
+        .push(rpt_model::FieldDef {
+            name: "RunQty".to_string(),
+            value_type: FieldValueType::Number,
+            kind: FieldKindData::RunningTotal(rpt_model::RunningTotalField {
+                operation: rpt_model::SummaryOperation::Sum,
+                summarized_field: "COMMAND.qty".to_string(),
+                reset: rpt_model::ResetConditionType::OnChangeOfField,
+                on_change_field: "COMMAND.REGION".to_string(),
+                ..rpt_model::RunningTotalField::default()
+            }),
+            ..rpt_model::FieldDef::default()
+        });
+    r.data_definition
+        .field_definitions
+        .push(rpt_model::FieldDef {
+            name: "Fx".to_string(),
+            value_type: FieldValueType::Number,
+            kind: FieldKindData::Formula(rpt_model::FormulaField {
+                text: rpt_model::Formula("CStr(Sum({COMMAND.QTY}))".to_string()),
+                ..rpt_model::FormulaField::default()
+            }),
+            ..rpt_model::FieldDef::default()
+        });
+    r.data_definition.groups.push(rpt_model::Group {
+        condition_field: "COMMAND.REGION".to_string(),
+        ..rpt_model::Group::default()
+    });
+    // The group-footer summary carries summary_code → the SumQty definition.
+    if let Some(ReportObjectKind::Field(field)) = r.report_definition.areas[2].sections[0]
+        .objects
+        .first_mut()
+        .map(|object| &mut object.kind)
+    {
+        field.summary_code = Some(0);
+    }
+
+    let out = import(&r);
+    common::validate(&out.ir);
+
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.groups.len(), 1);
+    assert_eq!(repeat.groups[0].key_path, "Command.Region");
+
+    let group_sum = out
+        .ir
+        .totals
+        .iter()
+        .find(|total| {
+            total.kind == rpt_core::TotalKind::Sum && total.scope == rpt_core::TotalScope::Group
+        })
+        .expect("group-scope sum total");
+    assert_eq!(group_sum.field_path, "Command.qty");
+    assert_eq!(group_sum.reset_on.as_deref(), Some("Command.Region"));
+
+    let running = out
+        .ir
+        .totals
+        .iter()
+        .find(|total| total.kind == rpt_core::TotalKind::RunningValue)
+        .expect("group-scope running total");
+    assert_eq!(running.field_path, "Command.qty");
+    assert_eq!(running.scope, rpt_core::TotalScope::Group);
+    assert_eq!(running.reset_on.as_deref(), Some("Command.Region"));
+
+    let report_sum = out
+        .ir
+        .totals
+        .iter()
+        .find(|total| {
+            total.kind == rpt_core::TotalKind::Sum && total.scope == rpt_core::TotalScope::Report
+        })
+        .expect("report-scope sum total");
+    assert_eq!(report_sum.field_path, "Command.qty");
 }
 
 #[test]
