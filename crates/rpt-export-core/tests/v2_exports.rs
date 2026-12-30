@@ -853,6 +853,7 @@ fn nested_relation_paths_and_parameter_declarations_export() {
         kind: "dataset".to_string(),
         description: None,
         query: None,
+        model_ref: None,
         model: Some(v2::DataModel {
             version: v2::MODEL_VERSION,
             root: v2::ModelNode {
@@ -961,4 +962,33 @@ fn nested_relation_paths_and_parameter_declarations_export() {
     let vue = templates(&ir, "vue");
     assert!(vue.contains("employees.Person.Office"), "{vue}");
     assert!(vue.contains("?Title"), "{vue}");
+}
+
+#[test]
+fn sample_data_uses_declared_model_root_case_for_root_fields() {
+    // Crystal Reports binds page/report-scope fields to the declared model root
+    // (`sp_NoloVeicolo_Dettaglio.Targa`) while `fields[]` keeps the loop-alias
+    // form. The exported sample data must match the canonical template binding.
+    let mut ir = flow_v2();
+    let mut field = field_def(
+        "sp_noloveicolo_dettaglio.Targa",
+        v2::FieldType::String,
+        None,
+    );
+    field.source_id = Some("sp_NoloVeicolo_Dettaglio".to_string());
+    field.model_path = Some("sp_NoloVeicolo_Dettaglio.Targa".to_string());
+    ir.fields = vec![field];
+    ir.document.children = Some(vec![
+        Node::field("targa")
+            .unwrap()
+            .with_data_field("sp_NoloVeicolo_Dettaglio.Targa"),
+    ]);
+    let document =
+        rpt_export_core::ExportDocument::from_v2(&ir, &std::collections::BTreeMap::new());
+    let sample: serde_json::Value = serde_json::from_str(
+        &rpt_export_core::sample_data::sample_data_json_for(&document),
+    )
+    .unwrap();
+    assert_eq!(sample["sp_NoloVeicolo_Dettaglio"]["Targa"], "Sample");
+    assert!(sample.get("sp_noloveicolo_dettaglio").is_none(), "{sample}");
 }

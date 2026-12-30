@@ -5,7 +5,7 @@
 // the document model and the existing reportset core.
 import * as vscode from "vscode";
 import { canonicalIrText, loadBytes, migrateReport, validateReport } from "./coreWasm";
-import { DesignerDocument, DesignerDocumentIo, reconcileAction } from "./designerDocument";
+import { DesignerDocument, DesignerDocumentIo, DesignerDocumentLoad, reconcileAction } from "./designerDocument";
 import { DesignerPanel } from "./designerPanel";
 import { workspaceRoot } from "./irStore";
 import { writeLossLedgerTo } from "./lossLedgerFile";
@@ -13,6 +13,13 @@ import { displayPath } from "./userCopy";
 import { tHost } from "./hostCopy";
 import { showError } from "./hostErrors";
 import type { HostLogger } from "./hostLog";
+import { redactForLog } from "./redaction";
+import {
+  materializeReportModels,
+  projectFolderForRef,
+  sampleDataForReportset,
+} from "./project/host";
+import type { ProjectDiagnostic } from "./project/workspace";
 import {
   LoadedReportset,
   ReportsetRef,
@@ -28,8 +35,82 @@ import {
 /** The custom editor view type (distinct from the legacy WebviewPanel id). */
 export const DESIGNER_VIEW_TYPE = "rptStudio.designerEditor";
 
+function projectLoadContext(ref: ReportsetRef): { folder: string; root: string } {
+  const root = workspaceRoot()?.fsPath ?? ref.root.fsPath;
+  const folder = projectFolderForRef({
+    id: ref.id,
+    form: ref.form,
+    rootPath: ref.root.fsPath,
+  });
+  return { folder, root };
+}
+
+function surfaceProjectDiagnostics(
+  ref: ReportsetRef,
+  errors: ProjectDiagnostic[],
+  warnings: ProjectDiagnostic[],
+  sampleError?: ProjectDiagnostic
+): void {
+  for (const entry of [...errors, ...warnings, ...(sampleError ? [sampleError] : [])]) {
+    DesignerPanel.log?.appendLine(
+      redactForLog(
+        `rpt-studio project ${entry.code} ${entry.path ?? ""}: ${entry.message}`
+      )
+    );
+  }
+  if (errors.length > 0) {
+    void vscode.window.showWarningMessage(
+      tHost("modelRefProblems", {
+        reportset: ref.id,
+        count: errors.length,
+        message: errors[0]?.message ?? "",
+      })
+    );
+  }
+  if (sampleError) {
+    void vscode.window.showWarningMessage(
+      tHost("projectSampleInvalid", { message: sampleError.message })
+    );
+  }
+}
+
+/**
+ * D021 W5: designer load materializes `dataSources[].modelRef` into inline
+ * models for the canvas/data view/validation while keeping the original
+ * linked IR (`sourceIr`) so saves restore `modelRef` in the workspace `.rpts`.
+ * The project shared sample is the fallback when the reportset has none.
+ */
+function materializeDesignerLoad(
+  ref: ReportsetRef,
+  loaded: LoadedReportset
+): DesignerDocumentLoad {
+  const { folder, root } = projectLoadContext(ref);
+  const materialized = materializeReportModels(loaded.ir, folder, root);
+  const selection = sampleDataForReportset(
+    folder,
+    loaded.sampleData,
+    undefined,
+    root
+  );
+  const projectSample =
+    selection.origin === "project" ? selection.data : undefined;
+  surfaceProjectDiagnostics(
+    ref,
+    materialized.errors,
+    materialized.warnings,
+    selection.error
+  );
+  return {
+    ...loaded,
+    ir: materialized.ir,
+    sourceIr: loaded.ir,
+    projectSample,
+  };
+}
+
 const realIo: DesignerDocumentIo = {
-  load: (ref) => loadReportset(ref),
+  load: async (ref) =>
+    materializeDesignerLoad(ref, await loadReportset(ref)),
   save: (ref, ir, assets, sampleData, manifestText) =>
     saveReportset(ref, ir, assets, sampleData, manifestText),
   pack: (ref, ir, assets, sampleData, manifestText) =>
@@ -257,8 +338,11 @@ export class DesignerEditorProvider
   ): Promise<DesignerDocument> {
     const ref = await resolveRefForUri(uri);
     const loaded = openContext.backupId
-      ? await loadFromBackup(ref, openContext.backupId)
-      : await loadReportset(ref);
+      ? materializeDesignerLoad(
+          ref,
+          await loadFromBackup(ref, openContext.backupId)
+        )
+      : await realIo.load(ref);
     const document = new DesignerDocument(uri, ref, loaded, realIo);
     if (openContext.backupId) {
       // The backup carries unsaved edits: keep the dirty marker accurate.
@@ -362,11 +446,13 @@ export class DesignerEditorProvider
     const startedAt = Date.now();
     try {
       if (lower.endsWith(".rpts")) {
+        // Workspace form keeps linked `modelRef`s; sealed packs materialize.
+        const workspaceIr = document.workspaceIr();
         await writeUriAtomic(
           destination,
-          Buffer.from(realIo.canonical(document.ir), "utf8")
+          Buffer.from(realIo.canonical(workspaceIr), "utf8")
         );
-        await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), document.ir);
+        await writeLossLedgerTo(vscode.Uri.joinPath(destination, ".."), workspaceIr);
       } else if (lower.endsWith(".rptz")) {
         const bytes = await packReportsetToBytes(
           document.reportset,
@@ -525,7 +611,25 @@ export class DesignerEditorProvider
       if (sample.toString() !== uri.toString()) {
         continue;
       }
-      document.setSampleData(await readReportsetSampleData(document.reportset));
+      const reportSample = await readReportsetSampleData(document.reportset);
+      const { folder, root } = projectLoadContext(document.reportset);
+      const selection = sampleDataForReportset(
+        folder,
+        reportSample,
+        undefined,
+        root
+      );
+      if (selection.error) {
+        DesignerPanel.log?.appendLine(
+          redactForLog(
+            `rpt-studio project ${selection.error.code}: ${selection.error.message}`
+          )
+        );
+      }
+      document.setSampleData(
+        reportSample,
+        selection.origin === "project" ? selection.data : undefined
+      );
       handled = true;
     }
     return handled;

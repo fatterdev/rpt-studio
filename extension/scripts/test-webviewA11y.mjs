@@ -218,6 +218,74 @@ check(
   "designer: axe sees a labelled application region",
   designerResult.every((violation) => violation.id !== "aria-allowed-role")
 );
+// Issue markers may temporarily replace the tooltip, but clearing them must
+// restore the renderer's original binding-path title.
+await designer.waitForFunction(
+  () =>
+    document
+      .querySelector('.rs-sheets [data-rs-id="customerName"]')
+      ?.getAttribute("title") === "customer.name",
+  { timeout: 15000 }
+);
+check(
+  "designer: design field placeholder carries its binding path as title",
+  await designer.evaluate(
+    () =>
+      document
+        .querySelector('.rs-sheets [data-rs-id="customerName"]')
+        ?.getAttribute("title") === "customer.name"
+  )
+);
+await designer.evaluate(() => {
+  window.__hostPost({
+    type: "problems",
+    items: [
+      { nodeId: "customerName", severity: "error", message: "binding failed" },
+    ],
+  });
+});
+await designer.waitForFunction(
+  () =>
+    document
+      .querySelector('.rs-sheets [data-rs-id="customerName"]')
+      ?.getAttribute("title") === "binding failed",
+  { timeout: 10000 }
+);
+check(
+  "designer: an issue marker shows its message as title",
+  await designer.evaluate(() => {
+    const el = document.querySelector('.rs-sheets [data-rs-id="customerName"]');
+    return (
+      !!el &&
+      el.classList.contains("rs-issue-error") &&
+      el.getAttribute("data-rs-title") === "customer.name"
+    );
+  })
+);
+await designer.evaluate(() => {
+  window.__hostPost({ type: "problems", items: [] });
+});
+await designer.waitForFunction(
+  () => {
+    const el = document.querySelector('.rs-sheets [data-rs-id="customerName"]');
+    return (
+      !!el &&
+      el.getAttribute("title") === "customer.name" &&
+      !el.hasAttribute("data-rs-title") &&
+      !el.classList.contains("rs-issue-error")
+    );
+  },
+  { timeout: 10000 }
+);
+check(
+  "designer: clearing issues restores the binding-path title",
+  await designer.evaluate(
+    () =>
+      document
+        .querySelector('.rs-sheets [data-rs-id="customerName"]')
+        ?.getAttribute("title") === "customer.name"
+  )
+);
 await designer.click('.rs-sheets [data-rs-id="docTitle"]');
 await designer.keyboard.down("Shift");
 await designer.keyboard.press("F10");
@@ -276,6 +344,30 @@ await designer.evaluate(() => {
   };
   window.__hostPost({ type: "load", ir, mode: "design", locale: "en" });
 });
+// The panel starts closed (no auto-open on model arrival): wait
+// deterministically for the new model document to render and the toggle to
+// report the closed state before checking the tree.
+await designer.waitForFunction(
+  () => {
+    const toggle = document.querySelector(".rs-fields-toggle");
+    return (
+      !!toggle &&
+      toggle.getAttribute("aria-expanded") === "false" &&
+      !document.querySelector(".rs-fields") &&
+      !document.querySelector('.rs-sheets [data-rs-id="docTitle"]')
+    );
+  },
+  { timeout: 15000 }
+);
+check(
+  "designer: the fields panel starts closed for a model document",
+  await designer.evaluate(
+    () =>
+      !document.querySelector(".rs-fields") &&
+      document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "false"
+  )
+);
+await designer.click(".rs-fields-toggle");
 await designer.waitForFunction(() => !!document.querySelector('.rs-fields [role="tree"]'), {
   timeout: 10000,
 });

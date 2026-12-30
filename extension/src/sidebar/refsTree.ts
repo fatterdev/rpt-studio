@@ -54,6 +54,7 @@ export class RefsTreeProvider implements vscode.TreeDataProvider<RefsNode> {
 
   public attach(view: vscode.TreeView<RefsNode>): void {
     this.view = view;
+    view.description = tSidebar("refsScope");
   }
 
   public refresh(ir: ProjectIR | undefined): void {
@@ -62,6 +63,7 @@ export class RefsTreeProvider implements vscode.TreeDataProvider<RefsNode> {
     if (!this.view) {
       return;
     }
+    this.view.description = tSidebar("refsScope");
     if (!ir) {
       this.view.message = tSidebar("emptyRefs");
       this.view.badge = undefined;

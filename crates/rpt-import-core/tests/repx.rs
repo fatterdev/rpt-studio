@@ -646,3 +646,237 @@ fn ce3_visual_kinds_and_group_union_lower() {
     assert_eq!(def.row_keys.len(), 1);
     assert_eq!(def.col_keys.len(), 1);
 }
+
+#[test]
+fn exact_source_and_field_references_preserve_declared_case() {
+    // DevExpress identifiers are exact-only: the exact declared source id and
+    // declared column keep their case and share one catalog field across the
+    // detail band and the root-form (Source.Column) footer reference.
+    let xml = r##"<XtraReportsLayoutSerializer SerializerVersion="20.2.3.0" Name="ExactCase" PageWidth="850" PageHeight="1100" Margins="50,100,50,100" DataSource="OrderLines">
+  <Bands>
+    <Item1 ControlType="GroupHeaderBand" Name="GroupHeader1" HeightF="28">
+      <GroupFields>
+        <Item1 FieldName="OrderTotal" />
+      </GroupFields>
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="groupLabel" Text="Group" />
+      </Controls>
+    </Item1>
+    <Item2 ControlType="DetailBand" Name="Detail" HeightF="25" DataMember="OrderLines">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="exactLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[OrderTotal]" />
+          </ExpressionBindings>
+        </Item1>
+        <Item2 ControlType="XRLabel" Name="repeatLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[OrderTotal]" />
+          </ExpressionBindings>
+        </Item2>
+        <Item3 ControlType="XRLabel" Name="qualifiedLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[OrderLines.OrderTotal]" />
+          </ExpressionBindings>
+        </Item3>
+      </Controls>
+    </Item2>
+    <Item3 ControlType="ReportFooterBand" Name="ReportFooter" HeightF="30">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="rootLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[OrderLines.OrderTotal]" />
+          </ExpressionBindings>
+        </Item1>
+        <Item2 ControlType="XRLabel" Name="totalLabel" TextFormatString="N2">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[Sum([OrderTotal])]" />
+          </ExpressionBindings>
+        </Item2>
+      </Controls>
+    </Item3>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let out = import(xml);
+    common::validate(&out.ir);
+
+    // The root DataSource and the DetailBand DataMember name the same source:
+    // one data source entry, exact case preserved.
+    let sources: Vec<_> = out
+        .ir
+        .data_sources
+        .iter()
+        .filter(|source| source.id == "OrderLines")
+        .collect();
+    assert_eq!(sources.len(), 1, "{:?}", out.ir.data_sources);
+    assert_eq!(out.ir.data_sources.len(), 1, "{:?}", out.ir.data_sources);
+
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.collection_path, "OrderLines");
+    assert_eq!(repeat.alias, "orderlines");
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "exactLabel"),
+        Some("orderlines.OrderTotal")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "repeatLabel"),
+        Some("orderlines.OrderTotal")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "qualifiedLabel"),
+        Some("orderlines.OrderTotal")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "rootLabel"),
+        Some("OrderLines.OrderTotal")
+    );
+
+    let entries: Vec<_> = out
+        .ir
+        .fields
+        .iter()
+        .filter(|field| field.path.eq_ignore_ascii_case("orderlines.OrderTotal"))
+        .collect();
+    assert_eq!(entries.len(), 1, "{:?}", out.ir.fields);
+    assert_eq!(entries[0].path, "orderlines.OrderTotal");
+    assert_eq!(entries[0].source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(
+        entries[0].model_path.as_deref(),
+        Some("OrderLines.OrderTotal")
+    );
+    // The bare total format path (`OrderTotal`) resolves to the exact declared
+    // projection (`orderlines.OrderTotal`) and attaches the display format.
+    let format = entries[0]
+        .format
+        .as_ref()
+        .expect("bare total format attaches to the projected field");
+    assert_eq!(format.kind, rpt_core::v2::FormatKind::Number);
+    assert_eq!(format.pattern, "#,##0.00");
+    assert!(
+        losses_of(&out, "loss.format.patterns").is_empty(),
+        "{:?}",
+        losses_of(&out, "loss.format.patterns")
+    );
+
+    assert_eq!(repeat.groups.len(), 1);
+    assert_eq!(repeat.groups[0].key_path, "OrderTotal");
+    assert_eq!(out.ir.totals.len(), 1);
+    assert_eq!(out.ir.totals[0].field_path, "OrderTotal");
+}
+
+#[test]
+fn case_mismatched_references_are_not_silently_mapped() {
+    // REPX exact-only: a case-mismatched field, source DataMember, group key
+    // or root head is not mapped onto the declared spelling; it keeps the
+    // existing usage-declared/unresolved behavior with its authored case.
+    // Open question: the DevExpress Expression Language topic only states
+    // operators are case-insensitive (data-source collation may vary); field
+    // lookups and DevExpress FieldName/DataMember properties are case-sensitive,
+    // so exact-only is the safe default.
+    let xml = r##"<XtraReportsLayoutSerializer SerializerVersion="20.2.3.0" Name="ExactMismatch" PageWidth="850" PageHeight="1100" Margins="50,100,50,100">
+  <Bands>
+    <Item1 ControlType="DetailBand" Name="Detail" HeightF="25" DataMember="OrderLines">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="declaredLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[OrderTotal]" />
+          </ExpressionBindings>
+        </Item1>
+        <Item2 ControlType="XRLabel" Name="lowerColumnLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[ordertotal]" />
+          </ExpressionBindings>
+        </Item2>
+      </Controls>
+    </Item1>
+    <Item2 ControlType="DetailBand" Name="LowerBand" HeightF="25" DataMember="orderlines">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="lowerBandLabel" Text="lower" />
+      </Controls>
+    </Item2>
+    <Item3 ControlType="GroupHeaderBand" Name="GroupHeader1" HeightF="28">
+      <GroupFields>
+        <Item1 FieldName="ordertotal" />
+      </GroupFields>
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="groupLabel" Text="Group" />
+      </Controls>
+    </Item3>
+    <Item4 ControlType="ReportFooterBand" Name="ReportFooter" HeightF="30">
+      <Controls>
+        <Item1 ControlType="XRLabel" Name="rootHeadLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[ORDERLINES.OrderTotal]" />
+          </ExpressionBindings>
+        </Item1>
+        <Item2 ControlType="XRLabel" Name="totalLabel">
+          <ExpressionBindings>
+            <Item1 EventName="BeforePrint" PropertyName="Text" Expression="[Sum([ordertotal])]" />
+          </ExpressionBindings>
+        </Item2>
+      </Controls>
+    </Item4>
+  </Bands>
+</XtraReportsLayoutSerializer>"##;
+    let out = import(xml);
+    common::validate(&out.ir);
+
+    assert_eq!(
+        common::node_data_path(&out.ir, "declaredLabel"),
+        Some("orderlines.OrderTotal")
+    );
+    // Lowercase column reference declares a distinct usage column; it is not
+    // canonicalized onto the declared OrderTotal.
+    assert_eq!(
+        common::node_data_path(&out.ir, "lowerColumnLabel"),
+        Some("orderlines.ordertotal")
+    );
+    let declared = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "orderlines.OrderTotal")
+        .expect("declared field");
+    assert_eq!(
+        declared.model_path.as_deref(),
+        Some("OrderLines.OrderTotal")
+    );
+    let lower = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "orderlines.ordertotal")
+        .expect("usage-declared lowercase field");
+    assert_eq!(lower.model_path.as_deref(), Some("OrderLines.ordertotal"));
+
+    // A case-mismatched DataMember declares its own source; it does not
+    // resolve to OrderLines.
+    let lower_band = common::repeat(&out.ir, "LowerBand").expect("lower band repeat");
+    assert_eq!(lower_band.collection_path, "orderlines");
+    assert_ne!(lower_band.collection_path, "OrderLines");
+    assert_eq!(lower_band.alias, "orderlines2");
+
+    // Group key and total keep the authored lowercase spelling.
+    let group_repeat = common::repeats(&out.ir)
+        .into_iter()
+        .find(|repeat| !repeat.groups.is_empty())
+        .expect("group repeat");
+    assert_eq!(group_repeat.groups[0].key_path, "ordertotal");
+    assert_eq!(out.ir.totals.len(), 1);
+    assert_eq!(out.ir.totals[0].field_path, "ordertotal");
+
+    // A case-mismatched root source head stays verbatim and unresolved.
+    assert_eq!(
+        common::node_data_path(&out.ir, "rootHeadLabel"),
+        Some("ORDERLINES.OrderTotal")
+    );
+    let root_field = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "ORDERLINES.OrderTotal")
+        .expect("unresolved root field");
+    assert!(root_field.source_id.is_none());
+    assert!(root_field.model_path.is_none());
+}

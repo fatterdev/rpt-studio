@@ -833,6 +833,10 @@ impl Ctx {
         self.binding_scopes.pop();
     }
 
+    // BIRT identifiers are case-sensitive (IBM BIRT docs: data set field names
+    // and `row["..."]` column references must match the declared case), so the
+    // binding scope lookup stays exact: a case-mismatched column does not hit
+    // another column's binding and falls through to usage-declared binding.
     fn resolve_data(&mut self, column: &str, owner: &str, refs: &mut Vec<String>) -> Expr {
         let binding = self
             .binding_scopes
@@ -851,7 +855,8 @@ impl Ctx {
         let path = name.trim().to_string();
         if !self.catalog.contains(&path) {
             // A reference to an undeclared field: the usage declares it (CE2);
-            // the source column types it when one declares it, else string.
+            // the source column types it when one declares it (exact spelling
+            // only — BIRT field names are case-sensitive), else string.
             let kind = self
                 .sources
                 .unique_kind(&path)
@@ -864,9 +869,13 @@ impl Ctx {
 
     /// Bind a data-set column: inside a data region the path carries the loop
     /// alias (`{alias}.{column}`), the FORMAT convention the runtime and the
-    /// sample-data generator resolve row-relative. A declared column keeps its
-    /// kind and model path (CE2); a column the data set uses without declaring
-    /// joins the source model (string).
+    /// sample-data generator resolve row-relative. BIRT column names are
+    /// case-sensitive (IBM BIRT docs: `row["quantityOrdered"]` is an error when
+    /// the data set declares `quantityOrdered`), so the declared-column lookup
+    /// is exact-only: a case mismatch is usage-declared, never mapped to the
+    /// declared column. A declared column keeps its kind and model path (CE2);
+    /// a column the data set uses without declaring joins the source model
+    /// (string).
     fn bind_field(&mut self, name: &str) -> String {
         let column = name.trim().to_string();
         let path = match &self.field_prefix {
@@ -2037,7 +2046,10 @@ impl Ctx {
     /// The (source id, alias) pair a data region binds (CE2, D019): the
     /// container's `dataSet` property (declared on demand), else the first
     /// declared data set, else a source declared from the region's own
-    /// columns. Never a placeholder.
+    /// columns. Never a placeholder. BIRT data set names are case-sensitive,
+    /// so the lookup is exact-only (`sources.index_of`): a case-mismatched
+    /// `dataSet` reference is a distinct usage-declared source, never bound to
+    /// the declared data set.
     fn region_scope(&mut self, container: X<'_, '_>) -> (String, String) {
         let index = match prop(container, "dataSet").filter(|v| !v.trim().is_empty()) {
             Some(ds) => match self.sources.index_of(ds.trim()) {

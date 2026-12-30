@@ -1,0 +1,22 @@
+[package]
+name = "rpt-layout-parity"
+description = "Layout parity harness: original Crystal .rpt laid out by rpt-rs vs the converted .rptz rendered by rpt-studio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rpt-core = { path = "../rpt-core" }
+rpt-import-core = { path = "../rpt-import-core" }
+rpt-runtime-core = { path = "../rpt-runtime-core" }
+rpt-data = { workspace = true }
+rpt-format-value = { workspace = true }
+rpt-formula = { workspace = true }
+rpt-layout = { workspace = true }
+rpt-model = { workspace = true }
+rpt-pages = { workspace = true }
+rpt-reader = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

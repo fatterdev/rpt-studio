@@ -24,6 +24,7 @@ import {
   decisionStateLabel,
   lossCatalogCopy,
   lossOutOfScopeReason,
+  lossOutOfScopeReasonSource,
   lossProvenance,
   lossStatusHelp,
   lossStatusLabel,
@@ -300,7 +301,7 @@ function App() {
                 <div className="rs-loss-explanation">{copy.explanation}</div>
                 {entry.status === "outOfScope" ? (
                   <div className="rs-loss-reason">
-                    {lossOutOfScopeReason(entry.payload, locale)}
+                    {lossOutOfScopeReason(lossOutOfScopeReasonSource(entry), locale)}
                   </div>
                 ) : null}
                 <details className="rs-loss-payload">

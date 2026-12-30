@@ -170,6 +170,8 @@ export class DesignerPanel implements DesignerDocumentView {
   private reportset: ReportsetRef;
   private assets: Record<string, string>;
   private sampleData: unknown;
+  /** Project shared sample fallback (D021 W5) when the reportset has none. */
+  private projectSample: unknown;
   /** Webview URI of the expression engine's wasm (D014 / WP5). */
   private readonly wasmUri: vscode.Uri;
   private selectionId: string | null = null;
@@ -197,6 +199,7 @@ export class DesignerPanel implements DesignerDocumentView {
     this.reportset = document.reportset;
     this.assets = document.assets;
     this.sampleData = document.sampleData;
+    this.projectSample = document.projectSample;
     this.panel = panel;
     // One web wasm copy ships: the standalone runtime package under
     // runtime/dist (the same bytes the bundleRuntime command emits). The
@@ -284,19 +287,22 @@ export class DesignerPanel implements DesignerDocumentView {
     ir: ProjectIR;
     assets: Record<string, string>;
     sampleData?: unknown;
+    projectSample?: unknown;
   }): void {
     this.reportset = state.reportset;
     this.ir = state.ir;
     this.assets = state.assets;
     this.sampleData = state.sampleData;
+    this.projectSample = state.projectSample;
     this.sample = undefined;
     this.sample = this.effectiveSample();
     this.postLoad();
   }
 
   /** The container's `sample-data.json` changed: the data view follows. */
-  public acceptSampleData(sampleData: unknown): void {
+  public acceptSampleData(sampleData: unknown, projectSample?: unknown): void {
     this.sampleData = sampleData;
+    this.projectSample = projectSample;
     if (this.mode === "data") {
       this.sample = undefined;
       this.sample = this.effectiveSample();
@@ -1010,10 +1016,26 @@ export class DesignerPanel implements DesignerDocumentView {
     return this.assets;
   }
 
-  /** The sample data the Data view, preview and packs use: the container's
-   * `sample-data.json` wins; without one the model generates it (D019 §2.4). */
+  /** The reportset's own sample (container `sample-data.json`), excluding the
+   * project shared fallback. */
+  public ownSampleData(): unknown {
+    return this.sampleData;
+  }
+
+  /** `true` when the document is linked to project models via `modelRef`. */
+  public linkedModelRefs(): boolean {
+    return this.document.hasLinkedModelRefs();
+  }
+
+  /** The workspace `.rpts` save form (linked `modelRef`s restored). */
+  public workspaceIr(): ProjectIR {
+    return this.document.workspaceIr();
+  }
+
+  /** The sample data the Data view, preview and packs use: report override >
+   * project shared sample > model-generated sample (D021 / D019 §2.4). */
   public sampleDataValue(): unknown {
-    return this.sampleData ?? this.generatedModelSample();
+    return this.sampleData ?? this.projectSample ?? this.generatedModelSample();
   }
 
   /** The effective Data-view sample: an explicit caller sample wins, then the

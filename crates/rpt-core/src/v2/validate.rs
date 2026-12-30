@@ -321,6 +321,31 @@ impl Validator {
                     "data source kind must not be empty",
                 );
             }
+            if let Some(model_ref) = &source.model_ref {
+                if !is_name_id(model_ref) {
+                    error_detail(
+                        &mut self.report,
+                        "model.refInvalid",
+                        format!("{path}/modelRef"),
+                        None,
+                        "modelRef must be a model id matching ^[A-Za-z0-9_-]+$",
+                        Detail::new(
+                            "^[A-Za-z0-9_-]+$",
+                            model_ref.clone(),
+                            "use the model id (the <id>.model.json file stem under the project model_dir)",
+                        ),
+                    );
+                }
+                if source.model.is_some() {
+                    error(
+                        &mut self.report,
+                        "model.refInlineConflict",
+                        format!("{path}/modelRef"),
+                        None,
+                        "a data source carries either an inline model or a project modelRef, never both",
+                    );
+                }
+            }
             if let Some(model) = &source.model {
                 self.check_model(model, &format!("{path}/model"));
             }
@@ -619,6 +644,12 @@ impl Validator {
             return;
         };
         let Some(model) = &source.model else {
+            if source.model_ref.is_some() {
+                // A project model reference is materialized by the host before
+                // validation (D021, invariant 29): the local grammar is checked
+                // here, and modelPath is validated on the resolved IR.
+                return;
+            }
             error(
                 &mut self.report,
                 "field.model-path-no-model",

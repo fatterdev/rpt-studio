@@ -292,6 +292,14 @@ bytes (+1,724, +2.4%). The VSIX is 3,715,072 bytes (41 files) and stays inside
 its budget (3,894,693). Only the `host.extension` baseline was refreshed, to
 286,478 (the measured value + 5%); every other budget is unchanged.
 
+**0.3.0 refresh (2026-12-30).** The 0.3.0 host-side features (AI-assisted
+import, project workspaces, persistent batch runs, mapping and formula
+commands, and sidebar layouts) grew `host.extension` from 344,154 to 519,451
+bytes (+50.9%) and `host.mcp` from 75,180 to 102,703 bytes (+36.6%); the VSIX is
+4,016,618 bytes (46 files). The baseline was refreshed with the documented
+`--write` path at the Linux CI measured values + 5% headroom (version 0.3.0);
+no artifact budget was loosened beyond the recorded measurement.
+
 `--budgets <file>` measures against an alternate baseline (the regression
 proof above). PR7 wires `test:budget` into CI after `npm run package`.
 

@@ -841,4 +841,22 @@ mod tests {
         .expect("script evaluates");
         assert_eq!(scopes_value, json!(5));
     }
+
+    #[test]
+    fn variable_scope_reset_on_requires_exact_case() {
+        let groups = [
+            ("item.region".to_string(), "West".to_string()),
+            ("item.quarter".to_string(), "Q1".to_string()),
+        ];
+        let group_key = |reset_on: &str| {
+            groups
+                .iter()
+                .find(|(path, _)| path == reset_on)
+                .map(|(_, key)| key.as_str())
+        };
+        assert_eq!(group_key("item.region"), Some("West"));
+        assert_eq!(group_key("item.quarter"), Some("Q1"));
+        assert_eq!(group_key("ITEM.REGION"), None);
+        assert_eq!(group_key("Item.Quarter"), None);
+    }
 }

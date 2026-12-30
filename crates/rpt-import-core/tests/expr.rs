@@ -138,7 +138,7 @@ fn formula_compiles_and_closes_text_first_field() {
     common::validate(&out.ir);
     let script = binding_expr(&out).expect("compound formula lowers");
     assert!(script.source.contains("to_upper"));
-    assert!(script.source.contains("field(\"command.name\")"));
+    assert!(script.source.contains("field(\"Command.name\")"));
     assert!(
         !out.ir
             .losses
@@ -217,14 +217,14 @@ fn to_text_numeric_decimals_and_lone_hash_forms_lower() {
     assert!(
         script
             .source
-            .contains("format_value(field(\"command.Amount\"), \"0\")"),
+            .contains("format_value(field(\"Command.Amount\"), \"0\")"),
         "{}",
         script.source
     );
     assert!(
         script
             .source
-            .contains("format_value(field(\"command.Amount\"), \"0.00\")"),
+            .contains("format_value(field(\"Command.Amount\"), \"0.00\")"),
         "{}",
         script.source
     );

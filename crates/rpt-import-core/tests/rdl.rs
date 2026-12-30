@@ -1133,6 +1133,198 @@ fn chart_lowers_the_defined_shape_and_shells_stay_open() {
     );
 }
 
+// --- Case sensitivity (RDL/SSRS identifiers are case-sensitive) -------------
+
+#[test]
+fn case_sensitive_references_preserve_declared_case_and_dedupe_exact_fields() {
+    // MS-RDL Field.Name / DataSet.Name are case-sensitive identifiers and SSRS
+    // rejects wrong-case `Fields!` references; exact references keep the
+    // declared spelling and project one catalog entry per declared column.
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Items"><Fields>
+            <Field Name="Name"><TypeName>System.String</TypeName></Field>
+            <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+            <Field Name="Category"><TypeName>System.String</TypeName></Field>
+          </Fields></DataSet>
+        </DataSets>
+        <Body><ReportItems>
+          <Tablix Name="T">
+            <DataSetName>Items</DataSetName>
+            <TablixBody>
+              <TablixColumns>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+              </TablixColumns>
+              <TablixRows><TablixRow><Height>0.25in</Height><TablixCells>
+                <TablixCell><CellContents><Textbox Name="VName"><Value>=Fields!Name.Value</Value></Textbox></CellContents></TablixCell>
+                <TablixCell><CellContents><Textbox Name="VQty"><Value>=Fields!Qty.Value</Value></Textbox></CellContents></TablixCell>
+                <TablixCell><CellContents><Textbox Name="VQty2"><Value>=Fields!Qty.Value</Value></Textbox></CellContents></TablixCell>
+              </TablixCells></TablixRow></TablixRows>
+            </TablixBody>
+            <TablixRowHierarchy><TablixMembers><TablixMember>
+              <Group Name="ByCategory"><GroupExpressions><GroupExpression>=Fields!Category.Value</GroupExpression></GroupExpressions></Group>
+            </TablixMember></TablixMembers></TablixRowHierarchy>
+          </Tablix>
+          <Textbox Name="RootQty"><Value>=Fields!Qty.Value</Value></Textbox>
+        </ReportItems></Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("tablix repeat");
+    assert_eq!(repeat.collection_path, "Items");
+    assert_eq!(repeat.alias, "items");
+    assert_eq!(common::node_data_path(&out.ir, "VName"), Some("items.Name"));
+    assert_eq!(common::node_data_path(&out.ir, "VQty"), Some("items.Qty"));
+    assert_eq!(common::node_data_path(&out.ir, "VQty2"), Some("items.Qty"));
+    assert_eq!(common::node_data_path(&out.ir, "RootQty"), Some("Qty"));
+    assert_eq!(repeat.groups[0].key_path, "Category");
+    let root = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "Qty")
+        .expect("root field");
+    assert_eq!(root.kind, FieldType::Number);
+    let qty_fields: Vec<_> = out
+        .ir
+        .fields
+        .iter()
+        .filter(|f| f.path.eq_ignore_ascii_case("items.Qty"))
+        .collect();
+    assert_eq!(qty_fields.len(), 1, "{:?}", out.ir.fields);
+    assert_eq!(qty_fields[0].path, "items.Qty");
+    assert_eq!(qty_fields[0].kind, FieldType::Number);
+    assert_eq!(qty_fields[0].source_id.as_deref(), Some("Items"));
+    assert_eq!(qty_fields[0].model_path.as_deref(), Some("Items.Qty"));
+}
+
+#[test]
+fn case_sensitive_field_references_are_not_canonicalized_onto_declared_columns() {
+    // `Qty` and `qty` are distinct case-sensitive declarations; `QTY` matches
+    // neither and stays a usage-declared field under its authored spelling.
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Items"><Fields>
+            <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+            <Field Name="qty"><TypeName>System.String</TypeName></Field>
+          </Fields></DataSet>
+        </DataSets>
+        <Body><ReportItems>
+          <Tablix Name="T">
+            <DataSetName>Items</DataSetName>
+            <TablixBody>
+              <TablixColumns>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+                <TablixColumn><Width>1in</Width></TablixColumn>
+              </TablixColumns>
+              <TablixRows><TablixRow><Height>0.25in</Height><TablixCells>
+                <TablixCell><CellContents><Textbox Name="ExactUpper"><Value>=Fields!Qty.Value</Value></Textbox></CellContents></TablixCell>
+                <TablixCell><CellContents><Textbox Name="ExactLower"><Value>=Fields!qty.Value</Value></Textbox></CellContents></TablixCell>
+                <TablixCell><CellContents><Textbox Name="WrongCase"><Value>=Fields!QTY.Value</Value></Textbox></CellContents></TablixCell>
+              </TablixCells></TablixRow></TablixRows>
+            </TablixBody>
+          </Tablix>
+          <Textbox Name="RootExact"><Value>=Fields!Qty.Value</Value></Textbox>
+          <Textbox Name="RootWrong"><Value>=Fields!QTY.Value</Value></Textbox>
+        </ReportItems></Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactUpper"),
+        Some("items.Qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactLower"),
+        Some("items.qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "WrongCase"),
+        Some("items.QTY")
+    );
+    assert_eq!(common::node_data_path(&out.ir, "RootExact"), Some("Qty"));
+    assert_eq!(common::node_data_path(&out.ir, "RootWrong"), Some("QTY"));
+
+    let field = |path: &str| out.ir.fields.iter().find(|f| f.path == path);
+    let upper = field("items.Qty").expect("declared upper field");
+    assert_eq!(upper.kind, FieldType::Number);
+    assert_eq!(upper.source_id.as_deref(), Some("Items"));
+    assert_eq!(upper.model_path.as_deref(), Some("Items.Qty"));
+    let lower = field("items.qty").expect("declared lower field");
+    assert_eq!(lower.kind, FieldType::String);
+    assert_eq!(lower.source_id.as_deref(), Some("Items"));
+    assert_eq!(lower.model_path.as_deref(), Some("Items.qty"));
+    // The wrong-case usage is its own field — never folded onto Qty/qty.
+    let wrong = field("items.QTY").expect("usage-declared wrong-case field");
+    assert_eq!(wrong.kind, FieldType::String);
+    assert_eq!(wrong.source_id.as_deref(), Some("Items"));
+    assert_eq!(wrong.model_path.as_deref(), Some("Items.QTY"));
+    assert_eq!(field("Qty").expect("root exact").kind, FieldType::Number);
+    assert_eq!(
+        field("QTY").expect("root wrong-case").kind,
+        FieldType::String
+    );
+    assert_eq!(field("QTY").unwrap().source_id, None);
+}
+
+#[test]
+fn case_sensitive_dataset_reference_is_not_mapped_to_a_declared_dataset() {
+    // Tablix.DataSetName must equal DataSet.Name exactly; `items` does not
+    // match the declared `Items` dataset and is declared on demand instead.
+    let xml = wrap_2008(
+        r#"<DataSets>
+          <DataSet Name="Items"><Fields>
+            <Field Name="Qty"><TypeName>System.Int32</TypeName></Field>
+          </Fields></DataSet>
+        </DataSets>
+        <Body><ReportItems>
+          <Tablix Name="T">
+            <DataSetName>items</DataSetName>
+            <TablixBody>
+              <TablixColumns><TablixColumn><Width>1in</Width></TablixColumn></TablixColumns>
+              <TablixRows><TablixRow><Height>0.25in</Height><TablixCells>
+                <TablixCell><CellContents><Textbox Name="V"><Value>=Fields!Qty.Value</Value></Textbox></CellContents></TablixCell>
+              </TablixCells></TablixRow></TablixRows>
+            </TablixBody>
+          </Tablix>
+        </ReportItems></Body>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("tablix repeat");
+    assert_eq!(repeat.collection_path, "items");
+    assert_ne!(repeat.collection_path, "Items");
+    assert_eq!(repeat.alias, "items2");
+    assert!(
+        out.ir.data_sources.iter().any(|s| s.id == "Items")
+            && out.ir.data_sources.iter().any(|s| s.id == "items")
+    );
+    // The wrong-case dataset binds its own usage-declared String column, not
+    // the declared `Items.Qty` Number column.
+    assert_eq!(common::node_data_path(&out.ir, "V"), Some("items2.Qty"));
+    let wrong = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "items2.Qty")
+        .expect("usage-declared field on the on-demand dataset");
+    assert_eq!(wrong.kind, FieldType::String);
+    assert_eq!(wrong.source_id.as_deref(), Some("items"));
+    assert_eq!(wrong.model_path.as_deref(), Some("items.Qty"));
+    let declared = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "items.Qty")
+        .expect("declared Items column");
+    assert_eq!(declared.kind, FieldType::Number);
+    assert_eq!(declared.source_id.as_deref(), Some("Items"));
+    assert_eq!(declared.model_path.as_deref(), Some("Items.Qty"));
+}
+
 #[test]
 fn ce3_variables_gauge_and_custom_item_disposition() {
     let xml = wrap_2008(

@@ -44,6 +44,9 @@ union in `hostLog.ts`:
 | `import.started` | info | `importer`, `source`, `batch` | An import begins (single or batch) |
 | `import.finished` | info | `importer`, `source`, `reportset`, `losses`, `ms`, `cancelled`, `batch` | The import wrote its project (or was cancelled) |
 | `import.failed` | warn | `importer`, `source`, `error`, `reason`, `ms`, `batch` | The import or its write failed, or a form conflict |
+| `ai.round` | info | `round`, `cost`, `openLosses`, `layoutScore` | An AI-assisted import repair round was accepted |
+| `ai.import.finished` | info | `source`, `reportset`, `rounds`, `resolved`, `openLosses` | The AI-assisted import wrote its reportset and audit report |
+| `ai.import.failed` | warn | `source`, `error` | The AI-assisted import failed before writing |
 | `save` | info | `reportset`, `form`, `trigger`, `file`, `ms` | A designer save / Save As / pre-conversion or Build All pre-save |
 | `save.failed` | warn | `reportset`, `form`, `trigger`, `file`, `error` | A save was refused or threw |
 | `export` | info | `exporter`, `files`, `reportset`, `ms`, `batch` | An exporter (or the runtime bundle) wrote its files |

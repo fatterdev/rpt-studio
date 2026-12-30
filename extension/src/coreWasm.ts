@@ -110,6 +110,7 @@ interface RptCoreWasm {
   externalize_images(irJson: string): string;
   embed_images(irJson: string, filesJson: string): string;
   render_to_html(irJson: string, dataJson: string, optionsJson: string): string;
+  render_layout(irJson: string, dataJson: string, optionsJson: string): string;
   render_to_pdf(irJson: string, dataJson: string, optionsJson: string): {
     ok: boolean;
     bytes: Uint8Array;
@@ -205,6 +206,38 @@ export function renderToHtml(
     warnings: parsed.warnings ?? [],
     errors: parsed.errors ?? [],
   };
+}
+
+/** One draw operation of the runtime layout snapshot (page-absolute mm). */
+export interface CoreLayoutOp {
+  kind: "text" | "rect" | "line" | "image" | "polygon" | "path";
+  [key: string]: unknown;
+}
+
+/** One laid-out page of the runtime layout snapshot. */
+export interface CoreLayoutPage {
+  number: number;
+  widthMm: number;
+  heightMm: number;
+  ops: CoreLayoutOp[];
+}
+
+/** The backend-neutral layout snapshot (the same pipeline HTML/PDF consume). */
+export interface CoreLayoutSnapshot {
+  pageWidthMm: number;
+  pageHeightMm: number;
+  pages: CoreLayoutPage[];
+  warnings: CoreRuntimeDiagnostic[];
+  errors: CoreRuntimeDiagnostic[];
+}
+
+/** Lays a document out into the serializable layout snapshot. */
+export function renderLayout(
+  irJson: string,
+  dataJson: string,
+  optionsJson: string
+): CoreLayoutSnapshot {
+  return JSON.parse(core().render_layout(irJson, dataJson, optionsJson)) as CoreLayoutSnapshot;
 }
 
 /** Renders a document to PDF bytes (the byte-direct v2 writer). */

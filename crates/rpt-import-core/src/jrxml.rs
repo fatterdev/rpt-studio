@@ -700,7 +700,7 @@ impl Ctx {
         // references carry the detail loop alias (WP4 follow-up), so the
         // runtime filter evaluates them per row (docs/FORMAT.md §Filters).
         if let Some(filter) = child(root, "filterExpression") {
-            let alias = sanitize_alias(&self.detail_collection_quiet());
+            let alias = self.detail_alias_quiet();
             self.field_prefix = Some(alias);
             self.field_source = self.collection.clone();
             self.filter = self.lower_filter_expression(filter);
@@ -1800,6 +1800,12 @@ impl Ctx {
         }
     }
 
+    /// JasperReports field names are case-sensitive (Java expressions; the
+    /// compiler validates `$F{...}` against the dataset's name-keyed field map
+    /// and reports "Field not found" on a case mismatch). Resolution is
+    /// therefore exact: exact declared spellings stay verbatim and a
+    /// case-mismatched reference remains a usage-declared field, never
+    /// canonicalized onto a declared column.
     fn ensure_field(&mut self, name: &str, class_hint: Option<&str>) -> String {
         let path = name.trim().to_string();
         if !self.catalog.contains(&path) {
@@ -1826,6 +1832,11 @@ impl Ctx {
     /// its kind and model path (CE2): the field carries `sourceId` and
     /// `modelPath`, and a column the source uses without declaring joins the
     /// source model (the class hint, else string).
+    ///
+    /// JasperReports field names are case-sensitive: resolution is exact, so
+    /// an exact declared column keeps its spelling/model path and a
+    /// case-mismatched reference joins the source as a usage-declared column
+    /// under its authored spelling instead of being mapped to a declared one.
     fn bind_field(&mut self, name: &str, class_hint: Option<&str>) -> String {
         let column = name.trim().to_string();
         let path = match &self.field_prefix {
@@ -1888,11 +1899,28 @@ impl Ctx {
     }
 
     /// The collection the detail repeat binds (CE2): the declared main-dataset
-    /// source id. The collection is never a placeholder.
+    /// source id, canonicalized through the exact declared-source lookup. The
+    /// collection is never a placeholder.
     fn detail_collection_quiet(&self) -> String {
-        self.collection
+        let collection = self
+            .collection
             .clone()
-            .unwrap_or_else(|| "report".to_string())
+            .unwrap_or_else(|| "report".to_string());
+        match self.sources.index_of(&collection) {
+            Some(index) => self.sources.id(index).to_string(),
+            None => collection,
+        }
+    }
+
+    /// The loop alias of the detail collection: the declared source alias
+    /// (canonical declared spelling, exact lookup), falling back to the
+    /// sanitized collection id.
+    fn detail_alias_quiet(&self) -> String {
+        let collection = self.detail_collection_quiet();
+        match self.sources.index_of(&collection) {
+            Some(index) => self.sources.alias(index).to_string(),
+            None => sanitize_alias(&collection),
+        }
     }
 
     fn detail_collection(&mut self) -> String {
@@ -2051,7 +2079,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, Im
     // Bands per group: (header, footer) node lists; both optional. Group
     // bands render inside the repeat with the boundary row active — their
     // `$F{}` references bind the same loop alias as the detail content.
-    let detail_alias = sanitize_alias(&ctx.detail_collection_quiet());
+    let detail_alias = ctx.detail_alias_quiet();
     let mut group_bands: Vec<(Option<Node>, Option<Node>)> =
         (0..groups.len()).map(|_| (None, None)).collect();
     for (index, g) in groups.iter().enumerate() {
@@ -2068,8 +2096,8 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, Im
     let mut detail_refs: Vec<String> = Vec::new();
     let mut detail_height: Option<i64> = None;
     // The detail band's `$F{}` references bind the same loop alias: the repeat
-    // built below carries `sanitize_alias(detail_collection())` — the value
-    // `detail_alias` already holds — so the row scope resolves them.
+    // built below carries `detail_alias_quiet()` — the value `detail_alias`
+    // already holds — so the row scope resolves them.
     for d in children(root, "detail") {
         if let Some(band) = child(d, "band") {
             ctx.field_prefix = Some(detail_alias.clone());
@@ -2092,7 +2120,7 @@ fn import_root(root: X<'_, '_>, source_name: &str) -> Result<ImportedProject, Im
             drop_unattached_groups(&mut ctx, &groups, &group_keys, &group_bands);
         } else {
             let collection = ctx.detail_collection();
-            let alias = sanitize_alias(&collection);
+            let alias = ctx.detail_alias_quiet();
             let id = ctx.ids.alloc("detail");
             let height = band_height_um(detail_height, &detail_children);
             let defs = build_group_defs(&mut ctx, &groups, &group_keys, &mut group_bands);

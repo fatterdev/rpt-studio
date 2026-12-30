@@ -2771,36 +2771,327 @@ fn child_format(fields: &[rpt_core::Field], path: &str) -> Option<rpt_core::Fiel
     rpt_core::field_format_for(fields, path).cloned()
 }
 
-/// The wrapped paragraphs of one positioned leaf (PR3 extraction): runs when
-/// present, otherwise the plain value. Returns the paragraphs and the count of
-/// characters with no WinAnsi byte (the caller attributes the warning).
+// ---------------------------------------------------------------------------
+// Positioned text: Crystal-compatible whitespace, tabs and trailing spaces
+// ---------------------------------------------------------------------------
+//
+// Crystal text objects do not collapse whitespace: a `\t` advances to the
+// next tab stop (default 0.25 in = 18 pt) and leading/trailing spaces count
+// for wrapping and alignment. The flow/table/HTML word model stays the
+// collapsible whitespace model; positioned text (the layout-parity target and
+// the PDF painter) uses the token model below.
+
+/// Crystal's default tab stop: 0.25 inch in PDF points.
+const TAB_STOP_PT: f64 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosTokenKind {
+    Text,
+    Space,
+    Tab,
+    Break,
+}
+
+#[derive(Debug, Clone)]
+struct PosToken {
+    kind: PosTokenKind,
+    bytes: Vec<u8>,
+    style: Style,
+    width: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PosParagraph {
+    tokens: Vec<PosToken>,
+    metrics: ParagraphMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct PosPiece {
+    bytes: Vec<u8>,
+    style: Style,
+    /// X offset of the piece within its line (points, paragraph-relative).
+    x: f64,
+    width: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PosLine {
+    pieces: Vec<PosPiece>,
+    /// Full line advance including tabs and trailing spaces.
+    width: f64,
+    advance: f64,
+    baseline_offset: f64,
+    x_offset: f64,
+    line_avail: f64,
+}
+
+fn tokenize_positioned(
+    text: &str,
+    style: &Style,
+    out: &mut Vec<PosToken>,
+    unsupported: &mut usize,
+) {
+    let transformed = apply_transform(text, style.transform);
+    let mut word = String::new();
+    fn flush_word(
+        word: &mut String,
+        out: &mut Vec<PosToken>,
+        style: &Style,
+        unsupported: &mut usize,
+    ) {
+        if word.is_empty() {
+            return;
+        }
+        let enc = pdf::encode_winansi(word);
+        *unsupported += enc.unsupported;
+        let width = afm::string_width(style.face(), &enc.bytes, style.size, style.letter_spacing);
+        out.push(PosToken {
+            kind: PosTokenKind::Text,
+            bytes: enc.bytes,
+            style: style.clone(),
+            width,
+        });
+        word.clear();
+    }
+    for ch in transformed.chars() {
+        match ch {
+            '\t' => {
+                flush_word(&mut word, out, style, unsupported);
+                out.push(PosToken {
+                    kind: PosTokenKind::Tab,
+                    bytes: Vec::new(),
+                    style: style.clone(),
+                    width: 0.0,
+                });
+            }
+            ' ' => {
+                flush_word(&mut word, out, style, unsupported);
+                let enc = pdf::encode_winansi(" ");
+                let width =
+                    afm::string_width(style.face(), &enc.bytes, style.size, style.letter_spacing);
+                out.push(PosToken {
+                    kind: PosTokenKind::Space,
+                    bytes: enc.bytes,
+                    style: style.clone(),
+                    width,
+                });
+            }
+            '\n' | '\r' => {
+                flush_word(&mut word, out, style, unsupported);
+                out.push(PosToken {
+                    kind: PosTokenKind::Break,
+                    bytes: Vec::new(),
+                    style: style.clone(),
+                    width: 0.0,
+                });
+            }
+            other => word.push(other),
+        }
+    }
+    flush_word(&mut word, out, style, unsupported);
+}
+
+/// Positioned leaf paragraphs: runs when present, otherwise the plain value.
+/// Whitespace, tabs and trailing spaces are preserved as tokens.
 fn leaf_paragraphs(
     text: Option<&str>,
     runs: Option<&[rpt_core::TextRun]>,
     style: &Style,
-) -> (Vec<ParagraphWords>, usize) {
-    if let Some(runs) = runs {
-        return words_from_runs(runs, style);
-    }
-    let Some(text) = text else {
-        return (Vec::new(), 0);
-    };
-    let transformed = apply_transform(text, style.transform);
-    let mut words: Vec<Word> = Vec::new();
+) -> (Vec<PosParagraph>, usize) {
+    let mut paragraphs: Vec<PosParagraph> = Vec::new();
+    let mut tokens: Vec<PosToken> = Vec::new();
+    let mut metrics = ParagraphMetrics::default();
     let mut unsupported = 0usize;
-    for part in split_words(&transformed) {
-        let enc = pdf::encode_winansi(part);
-        unsupported += enc.unsupported;
-        let width = afm::string_width(style.face(), &enc.bytes, style.size, style.letter_spacing);
-        words.push(Word::plain(enc.bytes, style.clone(), width));
+
+    fn flush_paragraph(
+        tokens: &mut Vec<PosToken>,
+        metrics: &mut ParagraphMetrics,
+        paragraphs: &mut Vec<PosParagraph>,
+    ) {
+        let has_content = tokens.iter().any(|token| token.kind != PosTokenKind::Break);
+        if has_content {
+            paragraphs.push(PosParagraph {
+                tokens: std::mem::take(tokens),
+                metrics: *metrics,
+            });
+        } else {
+            tokens.clear();
+        }
+        *metrics = ParagraphMetrics::default();
     }
-    (
-        vec![ParagraphWords {
-            words,
-            metrics: ParagraphMetrics::default(),
-        }],
-        unsupported,
-    )
+
+    if let Some(runs) = runs {
+        for run in runs {
+            if run.is_break() {
+                flush_paragraph(&mut tokens, &mut metrics, &mut paragraphs);
+                continue;
+            }
+            if tokens.is_empty() && metrics.is_default() {
+                metrics = ParagraphMetrics::from_style(run.paragraph.as_ref());
+            }
+            let mut run_style = merge_run_style(style, run.style.as_ref());
+            if let Some(multiple) = metrics.line_height {
+                run_style.line_height = multiple;
+            }
+            if metrics.line_height_abs.is_some() {
+                run_style.line_height_abs = metrics.line_height_abs;
+            }
+            if run.text.is_empty() {
+                continue;
+            }
+            tokenize_positioned(&run.text, &run_style, &mut tokens, &mut unsupported);
+            if tokens.iter().any(|token| token.kind == PosTokenKind::Break) {
+                let mut current: Vec<PosToken> = Vec::new();
+                for token in std::mem::take(&mut tokens) {
+                    if token.kind == PosTokenKind::Break {
+                        if !current.is_empty() {
+                            paragraphs.push(PosParagraph {
+                                tokens: std::mem::take(&mut current),
+                                metrics,
+                            });
+                        }
+                        metrics = ParagraphMetrics::default();
+                    } else {
+                        current.push(token);
+                    }
+                }
+                tokens = current;
+            }
+        }
+        flush_paragraph(&mut tokens, &mut metrics, &mut paragraphs);
+    } else if let Some(text) = text {
+        tokenize_positioned(text, style, &mut tokens, &mut unsupported);
+        let mut current: Vec<PosToken> = Vec::new();
+        for token in tokens {
+            if token.kind == PosTokenKind::Break {
+                if !current.is_empty() {
+                    paragraphs.push(PosParagraph {
+                        tokens: std::mem::take(&mut current),
+                        metrics,
+                    });
+                }
+            } else {
+                current.push(token);
+            }
+        }
+        if !current.is_empty() {
+            paragraphs.push(PosParagraph {
+                tokens: current,
+                metrics,
+            });
+        }
+    }
+    (paragraphs, unsupported)
+}
+
+/// Lays positioned paragraphs out into lines: explicit spaces/tabs count for
+/// the line width and alignment; wrapping happens before a text token that
+/// would overflow the line box.
+fn layout_positioned_lines(paragraphs: Vec<PosParagraph>, content_w: f64) -> Vec<PosLine> {
+    let mut out: Vec<PosLine> = Vec::new();
+    for paragraph in paragraphs {
+        let metrics = paragraph.metrics;
+        let avail = (content_w - metrics.indent_left - metrics.indent_right).max(MIN);
+        let mut pieces: Vec<PosPiece> = Vec::new();
+        let mut line_width = 0.0_f64;
+        let mut x = 0.0_f64;
+        let mut first_line = true;
+
+        let line_avail_for = |first: bool| -> (f64, f64) {
+            let shift = if first { metrics.indent_first } else { 0.0 };
+            ((avail - shift).max(MIN), metrics.indent_left + shift)
+        };
+
+        for token in paragraph.tokens {
+            match token.kind {
+                PosTokenKind::Break => {
+                    if !pieces.is_empty() {
+                        let mut advance = 0.0_f64;
+                        let mut baseline_offset = 0.0_f64;
+                        for piece in &pieces {
+                            advance = advance.max(piece.style.line_h());
+                            baseline_offset = baseline_offset
+                                .max(piece.style.half_leading() + piece.style.ascent());
+                        }
+                        let (line_avail, x_offset) = line_avail_for(first_line);
+                        out.push(PosLine {
+                            pieces: std::mem::take(&mut pieces),
+                            width: line_width,
+                            advance: advance.max(MIN),
+                            baseline_offset,
+                            x_offset,
+                            line_avail,
+                        });
+                        first_line = false;
+                    }
+                    line_width = 0.0;
+                    x = 0.0;
+                }
+                PosTokenKind::Tab => {
+                    let next_stop = ((x / TAB_STOP_PT).floor() + 1.0) * TAB_STOP_PT;
+                    let advance = next_stop - x;
+                    line_width += advance;
+                    x = next_stop;
+                }
+                PosTokenKind::Space => {
+                    line_width += token.width;
+                    x += token.width;
+                }
+                PosTokenKind::Text => {
+                    let (line_avail, _) = line_avail_for(first_line);
+                    if !pieces.is_empty() && x + token.width > line_avail {
+                        let mut advance = 0.0_f64;
+                        let mut baseline_offset = 0.0_f64;
+                        for piece in &pieces {
+                            advance = advance.max(piece.style.line_h());
+                            baseline_offset = baseline_offset
+                                .max(piece.style.half_leading() + piece.style.ascent());
+                        }
+                        let (line_avail, x_offset) = line_avail_for(first_line);
+                        out.push(PosLine {
+                            pieces: std::mem::take(&mut pieces),
+                            width: line_width,
+                            advance: advance.max(MIN),
+                            baseline_offset,
+                            x_offset,
+                            line_avail,
+                        });
+                        first_line = false;
+                        line_width = 0.0;
+                        x = 0.0;
+                    }
+                    pieces.push(PosPiece {
+                        bytes: token.bytes,
+                        style: token.style,
+                        x,
+                        width: token.width,
+                    });
+                    line_width += token.width;
+                    x += token.width;
+                }
+            }
+        }
+        if !pieces.is_empty() {
+            let mut advance = 0.0_f64;
+            let mut baseline_offset = 0.0_f64;
+            for piece in &pieces {
+                advance = advance.max(piece.style.line_h());
+                baseline_offset =
+                    baseline_offset.max(piece.style.half_leading() + piece.style.ascent());
+            }
+            let (line_avail, x_offset) = line_avail_for(first_line);
+            out.push(PosLine {
+                pieces,
+                width: line_width,
+                advance: advance.max(MIN),
+                baseline_offset,
+                x_offset,
+                line_avail,
+            });
+        }
+    }
+    out
 }
 
 /// The measured content height of a positioned text/field leaf in millimetres
@@ -2816,8 +3107,8 @@ pub(crate) fn measure_leaf_height_mm(
     let style = parse_style(style, &Style::default());
     let (paragraphs, _) = leaf_paragraphs(text, runs, &style);
     let width_pt = (width_mm * PT_PER_MM).max(MIN);
-    let lines = layout_paragraph_lines(paragraphs, width_pt);
-    let total: f64 = lines.iter().map(|(_, advance, _, _, _)| *advance).sum();
+    let lines = layout_positioned_lines(paragraphs, width_pt);
+    let total: f64 = lines.iter().map(|line| line.advance).sum();
     total / PT_PER_MM
 }
 
@@ -3246,9 +3537,9 @@ fn draw_positioned_item(
     } else {
         (box_.w, box_.h)
     };
-    let lines = layout_paragraph_lines(paragraphs, content_w);
+    let lines = layout_positioned_lines(paragraphs, content_w);
     // `vAlign` positions the text block inside the frame (top by default).
-    let total: f64 = lines.iter().map(|(_, advance, _, _, _)| *advance).sum();
+    let total: f64 = lines.iter().map(|line| line.advance).sum();
     let start_y = match style.v_align {
         VAlign::Top => 0.0,
         VAlign::Middle => ((content_h - total) / 2.0).max(0.0),
@@ -3256,31 +3547,20 @@ fn draw_positioned_item(
     };
     let mut y = start_y;
     let mut clipped = false;
-    for (line, advance, baseline_offset, x_offset, line_avail) in lines.iter() {
-        if y + advance > content_h && y > start_y {
+    for line in lines.iter() {
+        if y + line.advance > content_h && y > start_y {
             clipped = true;
             break;
         }
-        let line_width: f64 = line
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                let space = if i > 0 { space_width(&w.style) } else { 0.0 };
-                space + w.width
-            })
-            .sum();
-        let mut x = x_offset
-            + match style.align {
-                Align::Left => 0.0,
-                Align::Center => ((line_avail - line_width) / 2.0).max(0.0),
-                Align::Right => (line_avail - line_width).max(0.0),
-            };
-        let baseline = y + baseline_offset;
-        for (i, word) in line.iter().enumerate() {
-            if i > 0 {
-                x += space_width(&word.style);
-            }
-            let s = &word.style;
+        let align_offset = match style.align {
+            Align::Left => 0.0,
+            Align::Center => (line.line_avail - line.width) / 2.0,
+            Align::Right => line.line_avail - line.width,
+        };
+        let baseline = y + line.baseline_offset;
+        for piece in line.pieces.iter() {
+            let x = line.x_offset + align_offset + piece.x;
+            let s = &piece.style;
             let (px, py) = rotated_point(rotation, box_.x, box_.y, box_.w, box_.h, x, baseline);
             if rotation == 0 {
                 page.foreground.push(Op::Text {
@@ -3288,7 +3568,7 @@ fn draw_positioned_item(
                     size: s.size,
                     x: px,
                     y: py,
-                    bytes: word.bytes.clone(),
+                    bytes: piece.bytes.clone(),
                     color: s.color,
                     letter_spacing: s.letter_spacing,
                 });
@@ -3298,7 +3578,7 @@ fn draw_positioned_item(
                     size: s.size,
                     x: px,
                     y: py,
-                    bytes: word.bytes.clone(),
+                    bytes: piece.bytes.clone(),
                     color: s.color,
                     letter_spacing: s.letter_spacing,
                     rotation,
@@ -3323,7 +3603,7 @@ fn draw_positioned_item(
                     box_.y,
                     box_.w,
                     box_.h,
-                    x + word.width,
+                    x + piece.width,
                     baseline + offset,
                 );
                 page.foreground.push(Op::Line {
@@ -3336,9 +3616,8 @@ fn draw_positioned_item(
                     dash: None,
                 });
             }
-            x += word.width;
         }
-        y += advance;
+        y += line.advance;
     }
     if clipped {
         diagnostics.push(

@@ -615,7 +615,7 @@ impl<'a> TotalEngine<'a> {
         let Some(source) = &self.row_sources[index] else {
             return Vec::new();
         };
-        let Some(Value::Array(rows)) = self.data.get(&source.collection_path) else {
+        let Some(rows) = crate::eval::collection_rows(self.data, &source.collection_path) else {
             return Vec::new();
         };
         let Some(filter) = source.filter.clone() else {
@@ -750,18 +750,7 @@ pub(crate) fn primary_repeat(node: &Node) -> Option<&Node> {
 }
 
 pub(crate) fn walk_value<'a>(value: &'a Value, parts: &[&str]) -> Option<&'a Value> {
-    let mut current = value;
-    for part in parts {
-        current = match current {
-            Value::Object(map) => map.get(*part)?,
-            Value::Array(list) => {
-                let index: usize = part.parse().ok()?;
-                list.get(index)?
-            }
-            _ => return None,
-        };
-    }
-    Some(current)
+    crate::eval::walk_segments(value, parts)
 }
 /// The repeat's group level a total's `resetOn` names: the group whose
 /// row-relative key path equals the row-relative `resetOn` (alias/collection

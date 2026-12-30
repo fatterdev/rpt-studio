@@ -23,6 +23,10 @@ export interface RptImportWasm {
   import_mrt(bytes: Uint8Array, sourceName: string): string;
   probe_repx(bytes: Uint8Array): string;
   import_repx(bytes: Uint8Array, sourceName: string): string;
+  /** AI-assisted import: decoded source facts (formula bodies, object
+   * geometry, subreport inventory) for Crystal reports. Optional so older
+   * vendored wasm builds keep loading in tests. */
+  source_context?(bytes: Uint8Array): string;
   /** D019 / DM2: neutral data-model import (json-schema|json-sample|xsd|xml|csv|tsv|dataset). */
   import_data_model(format: string, bytes: Uint8Array): string;
   /** D019 / DM2: the deterministic sample of the models a v2 document declares. */

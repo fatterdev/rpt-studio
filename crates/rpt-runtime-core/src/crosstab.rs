@@ -169,7 +169,7 @@ pub fn crosstab_matrix(
         );
         return empty;
     };
-    let Some(Value::Array(rows)) = data.get(&source.collection_path) else {
+    let Some(rows) = crate::eval::collection_rows(data, &source.collection_path) else {
         diagnostics.push(
             Diagnostic::error(
                 codes::CROSSTAB_FAILED,

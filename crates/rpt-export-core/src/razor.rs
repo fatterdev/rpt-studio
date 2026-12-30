@@ -2,7 +2,7 @@
 
 use crate::css::{escape_html, js_num, page_setup_css, style_attr};
 use crate::document::ExportDocument;
-use crate::model::{build_model_cs, pascal_path};
+use crate::model::{build_model_cs, pascal_case, pascal_path};
 use crate::positioned;
 use crate::resolve::{
     ResolvedNode, known_condition, node_filter, node_format, node_id, node_style_hints,
@@ -178,14 +178,27 @@ fn razor_escape_at(text: &str) -> String {
     out
 }
 
+// D022: preserve explicit first-row indexing (`Collection[0].Column`) while
+// pascal-casing every path segment.
+fn csharp_path(path: &str) -> String {
+    path.split('.')
+        .filter(|part| !part.is_empty())
+        .map(|segment| match segment.find('[') {
+            Some(index) => format!("{}{}", pascal_case(&segment[..index]), &segment[index..]),
+            None => pascal_case(segment),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 // C# expression without the `@` sigil — conditions compose it into `@if (…)`.
 fn csharp_expression(path: &str, alias_scope: Option<&str>) -> String {
     if let Some(scope) = alias_scope
         && let Some(rest) = path.strip_prefix(&format!("{scope}."))
     {
-        return format!("{scope}.{}", pascal_path(rest));
+        return format!("{scope}.{}", csharp_path(rest));
     }
-    format!("Model.{}", pascal_path(path))
+    format!("Model.{}", csharp_path(path))
 }
 
 fn field_expression(path: &str, alias_scope: Option<&str>) -> String {

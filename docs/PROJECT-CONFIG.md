@@ -60,6 +60,56 @@ Every section and key is optional. Unknown keys are **warnings**, not errors
 (forward compatibility: a file written by a newer extension still loads).
 A missing `version` warns and assumes `1`; any other version is an error.
 
+## Project data files (`[data]`, D021)
+
+The `[data]` keys turn the config folder into an **rpt-studio project** with
+shared data files (implementation status: W5.1/W5.2 core landed; host wiring
+landing — see [D021](DECISIONS.md)):
+
+- `model_dir` (default `models`) — project-relative folder holding neutral D019
+  model files `<id>.model.json` (id `^[A-Za-z0-9_-]+$`). A report's
+  `dataSources[]` entry references one with `modelRef: "<id>"` (mutually
+  exclusive with an inline `model`); `modelRef` resolves to
+  `<model_dir>/<id>.model.json`. The workspace `.rpts` keeps the reference;
+  designer, validation, export and runtime receive the model materialized
+  inline in memory, `.rptz` and the runtime bundle embed the resolved model so
+  they stay self-contained, and saving restores `modelRef`.
+- `sample_data` (default `sample-data.json`) — project-relative shared sample
+  file. Precedence: report override (container/sealed `sample-data.json`) >
+  project sample > deterministic model-generated sample > none.
+- Both values are validated as relative POSIX paths (no leading `/`, `..`,
+  drive letters or backslashes); an invalid value is a located `config.value`
+  error and disables that shared lookup (loud, never silently replaced).
+- `<model_dir>/<id>.mapping.json` — optional W4 mapping persisted by
+  **rpt-studio: Map Report to Data Model…** when the report belongs to a
+  project (`version: 1`, `targetSourceId`, `targetModelId?`, `tableMap`,
+  `fieldMap`).
+
+Example project layout:
+
+```text
+project/
+  rpt-studio.toml              # [data] model_dir = "models", sample_data = "sample-data.json"
+  models/
+    dataset-deck-report.model.json
+    dataset-deck-report.mapping.json
+  sample-data.json
+  report.rpts                  # dataSources[].modelRef = "dataset-deck-report"
+```
+
+## Related settings and environment
+
+- `rpt-studio.batchDir` (workspace setting, default `imports`) — batch output
+  root for import/convert/export runs (`<batchDir>/runs/<runId>/`).
+- `rpt-studio.batchTimeoutMs` (workspace setting, default `30000`, minimum
+  `1000`) — per-file timeout for batch import/convert worker jobs.
+  `RPT_STUDIO_BATCH_TIMEOUT_MS` overrides it (positive integer; invalid values
+  fall back to the setting/default).
+- `RPT_STUDIO_SCAN_LIMIT` — overrides the workspace reportset discovery cap
+  (default `10000` results per pattern `.rpts`, `.rptz`, `.rptstudio.json`).
+- `RPT_STUDIO_BATCH_WORKER` — set `0`/`false`/`off`/`disabled` to force the
+  in-process batch importer fallback.
+
 ## Diagnostics
 
 Problems are typed and carry a best-effort line/column:
@@ -96,9 +146,13 @@ on a `.rpts`/`.rptz` file.
 | `bundleRuntime` output folder, Paged.js source, sample file | `[bundle]` |
 | `buildAll` root and skipped folders | `[build]` |
 | UI language | `[ui]` |
-| Sample data and model folder | `[data]` |
+| Project shared models (`models/<id>.model.json`), shared sample file and W4 mapping | `[data] model_dir` / `sample_data` |
 
 The starter wizard reads `[defaults]` and `[ui]`; `exportAs` reads
 `[export]`; `bundleRuntime` and `Open bundle folder` read `[bundle]`; the
 `[ui] locale` overrides the workbench language for the host surface. `buildAll`
-reads `[build] root`/`skip`.
+reads `[build] root`/`skip`. The project core (`findProject`,
+`loadProjectModels`, `resolveReportModelRefs`, `restoreModelRefs`,
+`projectSampleData`, `samplePrecedence`, `scaffoldProject`) reads `[data]`;
+host wiring of modelRef materialization/save restore/sample fallback is
+landing (D021).

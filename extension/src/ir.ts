@@ -91,6 +91,8 @@ export interface IrDataSource {
   kind: string;
   description?: string;
   query?: string;
+  /** Project-shared model reference (D021): mutually exclusive with inline `model`. */
+  modelRef?: string;
   /** The neutral data model (D019, §9.1); absent = no model. */
   model?: IrDataModel;
 }
