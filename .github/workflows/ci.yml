@@ -79,7 +79,7 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack@0.15.0
       - name: Cache wasm-pack downloads
@@ -188,7 +188,7 @@ jobs:
             extension/package-lock.json
             extension/runtime/package-lock.json
       - name: Install wasm-pack 0.15.0
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack@0.15.0
       - name: Cache wasm-pack downloads
@@ -237,7 +237,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo-deny 0.22.0
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-deny@0.22.0
       - name: cargo deny (licenses, advisories, bans, sources)
