@@ -533,8 +533,280 @@ try {
   fs.rmSync(workspace, { recursive: true, force: true });
 }
 
-if (failures > 0) {
-  console.error(`\n${failures} check(s) failed.`);
-  process.exit(1);
+// ── workspace scan scalability: limits, truncation notice, lazy IR ───────────
+async function testWorkspaceScan() {
+  console.log("workspace scan scalability:");
+  const scanTmp = fs.mkdtempSync(path.join(os.tmpdir(), "rpt-workspace-scan-"));
+  try {
+    const scanEntry = path.join(scanTmp, "scan-entry.ts");
+    fs.writeFileSync(
+      scanEntry,
+      `export { scanReportsetCandidates, scanReportsetCandidatesDetailed, scanReportsets, scanLimitFromEnv, scanTruncationNotice, DEFAULT_SCAN_LIMIT, SCAN_LIMIT_ENV } from ${JSON.stringify(
+        path.join(extRoot, "src", "sidebar", "workspaceScan.ts")
+      )};\n`,
+      "utf8"
+    );
+    const scanBundle = path.join(scanTmp, "workspaceScan.cjs");
+    await esbuild.build({
+      entryPoints: [scanEntry],
+      bundle: true,
+      format: "cjs",
+      platform: "node",
+      outfile: scanBundle,
+      logLevel: "silent",
+      plugins: [
+        {
+          name: "scan-stubs",
+          setup(build) {
+            const stub = (filter, pathName) =>
+              build.onResolve({ filter }, () => ({ path: pathName, namespace: "scan" }));
+            stub(/^vscode$/, "vscode");
+            stub(/^\.\.\/irStore$/, "irStore");
+            stub(/^\.\.\/coreWasm$/, "coreWasm");
+            stub(/^\.\.\/reportset$/, "reportset");
+            stub(/^\.\.\/redaction$/, "redaction");
+            build.onLoad({ filter: /.*/, namespace: "scan" }, (args) => {
+              const sources = {
+                vscode: `
+function makeUri(fsPath) {
+  return {
+    fsPath,
+    path: String(fsPath).split(String.fromCharCode(92)).join("/"),
+    toString() { return "file:///" + String(fsPath).split(String.fromCharCode(92)).join("/"); },
+  };
 }
-console.log("\nAll reportset checks passed.");
+const Uri = {
+  file: makeUri,
+  joinPath(uri, ...parts) { return makeUri(require("node:path").join(uri.fsPath, ...parts)); },
+};
+const workspace = {
+  get workspaceFolders() {
+    return globalThis.__scanRoot ? [{ uri: globalThis.__scanRoot }] : undefined;
+  },
+  async findFiles(include, exclude, maxResults) {
+    (globalThis.__scanFindCalls ??= []).push({ include, exclude, maxResults });
+    const table = globalThis.__scanFindResults ?? {};
+    return table[include] ?? [];
+  },
+};
+const window = {
+  async showWarningMessage(message) {
+    (globalThis.__scanWarnings ??= []).push(message);
+    return undefined;
+  },
+};
+module.exports = { Uri, workspace, window };
+`,
+                irStore: `module.exports = { workspaceRoot: () => globalThis.__scanRoot };`,
+                coreWasm: `
+module.exports = {
+  migrateReport(text) {
+    globalThis.__scanMigrateCalls = (globalThis.__scanMigrateCalls ?? 0) + 1;
+    return {
+      ir: { schemaVersion: "2", meta: { name: "loaded" }, document: { kind: "section", children: [] } },
+      warnings: [],
+      migrated: false,
+      assets: {},
+    };
+  },
+  unpackContainer(bytes) {
+    globalThis.__scanUnpackCalls = (globalThis.__scanUnpackCalls ?? 0) + 1;
+    return [{ name: "report.rpts", dataBase64: Buffer.from("{}", "utf8").toString("base64") }];
+  },
+};
+`,
+                reportset: `
+function makeUri(fsPath) {
+  return {
+    fsPath,
+    path: String(fsPath).split(String.fromCharCode(92)).join("/"),
+    toString() { return "file:///" + String(fsPath).split(String.fromCharCode(92)).join("/"); },
+  };
+}
+function classifyReportsetUris(uris) {
+  const out = [];
+  for (const uri of uris) {
+    const normalized = uri.fsPath.split(String.fromCharCode(92)).join("/");
+    const name = normalized.split("/").pop();
+    const dir = uri.fsPath.slice(0, uri.fsPath.length - name.length - 1);
+    if (name.includes("bad")) {
+      out.push({ id: name, form: "file", root: makeUri(dir), manifest: uri, error: "synthetic form error" });
+    } else if (name.endsWith(".rptz")) {
+      out.push({ id: name.slice(0, -5), form: "sealed", root: makeUri(dir), sealed: uri });
+    } else if (name.endsWith(".rptstudio.json")) {
+      out.push({ id: "legacy", form: "legacy", root: makeUri(dir), manifest: uri, legacy: true });
+    } else {
+      out.push({ id: name.replace(/\\.rpts$/, ""), form: "file", root: makeUri(dir), manifest: uri });
+    }
+  }
+  return out;
+}
+function isWorkspaceRootReportset(ref, root) {
+  return ref.root.fsPath === root.fsPath;
+}
+module.exports = { classifyReportsetUris, isWorkspaceRootReportset };
+`,
+                redaction: `module.exports = { redactForLog: (value) => value };`,
+              };
+              return { contents: sources[args.path] ?? "module.exports = {};", loader: "js" };
+            });
+          },
+        },
+      ],
+    });
+    const scan = require(scanBundle);
+    const scanUri = (fsPath) => ({
+      fsPath,
+      path: fsPath.split("\\").join("/"),
+      toString: () => `file:///${fsPath.split("\\").join("/")}`,
+    });
+    const scanWs = path.join(scanTmp, "ws");
+    fs.mkdirSync(scanWs, { recursive: true });
+    const ordersPath = path.join(scanWs, "orders.rpts");
+    const badPath = path.join(scanWs, "bad.rpts");
+    const sealedPath = path.join(scanWs, "sealed.rptz");
+    fs.writeFileSync(ordersPath, "{}", "utf8");
+    fs.writeFileSync(badPath, "{}", "utf8");
+    fs.writeFileSync(sealedPath, Buffer.from([1, 2, 3]));
+
+    check(
+      "scan default limit is raised to 10000 and env override parses",
+      scan.DEFAULT_SCAN_LIMIT === 10000 &&
+        scan.scanLimitFromEnv({}) === 10000 &&
+        scan.scanLimitFromEnv({ RPT_STUDIO_SCAN_LIMIT: "25000" }) === 25000 &&
+        scan.scanLimitFromEnv({ RPT_STUDIO_SCAN_LIMIT: "bad" }) === 10000 &&
+        scan.scanLimitFromEnv({ RPT_STUDIO_SCAN_LIMIT: "0" }) === 10000
+    );
+    check(
+      "truncation notice names the limit and override env",
+      scan.scanTruncationNotice([]) === undefined &&
+        /rpts 3/.test(scan.scanTruncationNotice([{ kind: "rpts", limit: 3 }])) &&
+        scan.scanTruncationNotice([{ kind: "rpts", limit: 3 }]).includes(scan.SCAN_LIMIT_ENV)
+    );
+
+    const prevLimit = process.env.RPT_STUDIO_SCAN_LIMIT;
+    try {
+      process.env.RPT_STUDIO_SCAN_LIMIT = "3";
+      globalThis.__scanRoot = scanUri(scanWs);
+      globalThis.__scanFindResults = {
+        "**/*.rpts": [
+          scanUri(path.join(scanWs, "a.rpts")),
+          scanUri(path.join(scanWs, "b.rpts")),
+          scanUri(path.join(scanWs, "c.rpts")),
+        ],
+        "**/*.rptz": [],
+        "**/*.rptstudio.json": [],
+      };
+      globalThis.__scanFindCalls = [];
+      globalThis.__scanWarnings = [];
+      const truncatedScan = await scan.scanReportsetCandidatesDetailed();
+      check(
+        "findFiles uses the raised/env limit instead of the old 400 cap",
+        globalThis.__scanFindCalls.length === 3 &&
+          globalThis.__scanFindCalls.every((call) => call.maxResults === 3),
+        JSON.stringify(globalThis.__scanFindCalls.map((call) => call.maxResults))
+      );
+      check(
+        "reaching the limit is reported as truncated with an explicit warning",
+        truncatedScan.candidates.length === 3 &&
+          truncatedScan.truncated.some((entry) => entry.kind === "rpts" && entry.limit === 3) &&
+          /result limit/.test(truncatedScan.notice ?? "") &&
+          globalThis.__scanWarnings.length === 1 &&
+          /rpts 3/.test(globalThis.__scanWarnings[0]),
+        JSON.stringify({ truncated: truncatedScan.truncated, warnings: globalThis.__scanWarnings })
+      );
+
+      process.env.RPT_STUDIO_SCAN_LIMIT = "10";
+      globalThis.__scanFindCalls = [];
+      globalThis.__scanWarnings = [];
+      const completeScan = await scan.scanReportsetCandidatesDetailed();
+      check(
+        "below the limit no truncation notice is raised",
+        completeScan.candidates.length === 3 &&
+          completeScan.truncated.length === 0 &&
+          completeScan.notice === undefined &&
+          globalThis.__scanWarnings.length === 0
+      );
+
+      delete process.env.RPT_STUDIO_SCAN_LIMIT;
+      globalThis.__scanFindCalls = [];
+      globalThis.__scanFindResults = {
+        "**/*.rpts": [scanUri(ordersPath), scanUri(badPath)],
+        "**/*.rptz": [],
+        "**/*.rptstudio.json": [],
+      };
+      globalThis.__scanMigrateCalls = 0;
+      const entries = await scan.scanReportsets();
+      const orders = entries.find((entry) => entry.id === "orders");
+      const bad = entries.find((entry) => entry.error);
+      check(
+        "scanReportsets does not load IR for every reportset eagerly",
+        entries.length === 2 &&
+          !!orders &&
+          !!bad &&
+          globalThis.__scanMigrateCalls === 0 &&
+          globalThis.__scanFindCalls.every((call) => call.maxResults === 10000),
+        JSON.stringify({ entries: entries.map((entry) => entry.id), calls: globalThis.__scanFindCalls })
+      );
+      const firstIr = orders.ir;
+      check(
+        "lazy IR loads on first access and caches",
+        firstIr?.meta?.name === "loaded" &&
+          globalThis.__scanMigrateCalls === 1 &&
+          orders.ir === firstIr &&
+          globalThis.__scanMigrateCalls === 1
+      );
+      check(
+        "error candidates expose no IR and never trigger a load",
+        bad.ir === undefined && globalThis.__scanMigrateCalls === 1
+      );
+
+      globalThis.__scanFindResults = {
+        "**/*.rpts": [],
+        "**/*.rptz": [scanUri(sealedPath)],
+        "**/*.rptstudio.json": [],
+      };
+      globalThis.__scanUnpackCalls = 0;
+      const sealedEntries = await scan.scanReportsets();
+      check(
+        "sealed reportset IR is unpacked lazily on access",
+        sealedEntries.length === 1 &&
+          globalThis.__scanUnpackCalls === 0 &&
+          sealedEntries[0].ir?.meta?.name === "loaded" &&
+          globalThis.__scanUnpackCalls === 1
+      );
+    } finally {
+      if (prevLimit === undefined) {
+        delete process.env.RPT_STUDIO_SCAN_LIMIT;
+      } else {
+        process.env.RPT_STUDIO_SCAN_LIMIT = prevLimit;
+      }
+      for (const key of [
+        "__scanRoot",
+        "__scanFindResults",
+        "__scanFindCalls",
+        "__scanWarnings",
+        "__scanMigrateCalls",
+        "__scanUnpackCalls",
+      ]) {
+        delete globalThis[key];
+      }
+    }
+  } finally {
+    fs.rmSync(scanTmp, { recursive: true, force: true });
+  }
+}
+
+testWorkspaceScan().then(
+  () => {
+    if (failures > 0) {
+      console.error(`\n${failures} check(s) failed.`);
+      process.exit(1);
+    }
+    console.log("\nAll reportset checks passed.");
+  },
+  (err) => {
+    console.error(err);
+    process.exit(1);
+  }
+);

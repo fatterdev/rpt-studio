@@ -58,7 +58,7 @@ const DOTNET_DIALECT: crate::expr::parser::Dialect = crate::expr::parser::Dialec
     token_dotnet: true,
 };
 
-use crate::source::{self, Sources};
+use crate::source::{self, ColumnMatch, Sources};
 use crate::totals::TotalRegistry;
 use crate::util::{
     IdAlloc, band_height_um, band_role_section, band_section, content_box_mm, decode_text,
@@ -190,9 +190,23 @@ impl FieldCatalog {
     }
 
     /// Registers a fully built field (source/model projection); the path key
-    /// decides duplicates.
+    /// decides duplicates. A canonical projected entry replaces an earlier
+    /// unresolved/root entry that landed on the same path, so `fields[]`
+    /// carries `sourceId`/`modelPath` without duplicating the path.
     fn push_field(&mut self, field: Field) -> bool {
-        if field.path.trim().is_empty() || self.by_path.contains_key(&field.path) {
+        if field.path.trim().is_empty() {
+            return false;
+        }
+        if let Some(index) = self
+            .fields
+            .iter()
+            .position(|existing| existing.path == field.path)
+        {
+            if self.fields[index].source_id.is_none() && field.source_id.is_some() {
+                self.by_path
+                    .insert(field.path.clone(), v2build::legacy_field_type(&field.kind));
+                self.fields[index] = field;
+            }
             return false;
         }
         self.by_path
@@ -200,6 +214,67 @@ impl FieldCatalog {
         self.fields.push(field);
         true
     }
+
+    /// Exact-first/unique case-insensitive lookup of a declared parameter path
+    /// (`?Name`). FastReport resolves data items case-insensitively
+    /// (`Report.cachedDataItems` uses an invariant-culture ignore-case table);
+    /// a case-only ambiguity is never guessed.
+    fn resolve_param(&self, name: &str) -> Option<String> {
+        let param = format!("?{name}");
+        if self.by_path.contains_key(&param) {
+            return Some(param);
+        }
+        let mut matches = self.by_path.keys().filter(|key| {
+            key.strip_prefix('?')
+                .is_some_and(|declared| declared.eq_ignore_ascii_case(name))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.clone())
+    }
+
+    /// Exact-first/unique case-insensitive catalog lookup for bare identifiers
+    /// in lowered formulas; an ambiguous case-only path resolves to nothing.
+    fn resolve_key(&self, path: &str) -> Option<String> {
+        if self.by_path.contains_key(path) {
+            return Some(path.to_string());
+        }
+        let mut matches = self
+            .by_path
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(path));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.clone())
+    }
+}
+
+/// Resolution of one root-scope reference (no enclosing data band).
+enum RootRef {
+    /// Qualified reference to a declared source column.
+    Declared {
+        path: String,
+        source: usize,
+        column: String,
+        kind: V2FieldType,
+    },
+    /// Qualified reference whose column the source did not declare.
+    Missing {
+        path: String,
+        source: usize,
+        column: String,
+    },
+    /// Bare column reference resolved across all declared sources.
+    Bare {
+        path: String,
+        kind: Option<V2FieldType>,
+    },
+    /// Unknown or case-only ambiguous reference: authored spelling kept.
+    Unresolved { path: String, ambiguous: bool },
 }
 
 #[derive(Default, Clone)]
@@ -567,14 +642,93 @@ impl Ctx {
         }
     }
 
+    /// Resolve a binding or total path to its catalog field key
+    /// (`fields[].path`): exact catalog path, exact `modelPath`, the declared
+    /// source/column mapping used by bindings (loop alias + declared column
+    /// case), a unique declared-column match for bare total paths, and finally
+    /// a unique case-insensitive match over catalog paths and model paths.
+    /// Mirrors Crystal's `FieldCatalog::resolve_key`.
+    fn catalog_key(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if self.catalog.by_path.contains_key(path) {
+            return Some(path.to_string());
+        }
+        if let Some(field) = self
+            .catalog
+            .fields
+            .iter()
+            .find(|field| field.model_path.as_deref() == Some(path))
+        {
+            return Some(field.path.clone());
+        }
+        if let Some((head, rest)) = path.split_once('.') {
+            if let Some(index) = self.sources.resolve_head(head)
+                && let ColumnMatch::Declared(name) = self.sources.column_match(index, rest)
+            {
+                let key = format!("{}.{}", self.sources.alias(index), name);
+                if self.catalog.by_path.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+        } else if let Some(column) = self.canonical_root_column(path) {
+            let mut matches = self.catalog.fields.iter().filter(|field| {
+                field
+                    .path
+                    .split_once('.')
+                    .is_some_and(|(_, declared)| declared == column)
+            });
+            let first = matches.next()?;
+            if matches.next().is_none() {
+                return Some(first.path.clone());
+            }
+        }
+        let mut matches = self.catalog.fields.iter().filter(|field| {
+            field.path.eq_ignore_ascii_case(path)
+                || field
+                    .model_path
+                    .as_deref()
+                    .is_some_and(|model_path| model_path.eq_ignore_ascii_case(path))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.path.clone())
+    }
+
     /// WP6 Formato: the display format attaches to the catalog field the node
     /// binds (first mapping wins; a conflicting second format stays `Open`).
     fn attach_format(&mut self, path: &str, format: Option<rpt_core::FieldFormat>) {
         let Some(format) = format else {
             return;
         };
+        let key = match self.catalog_key(path) {
+            Some(key) => key,
+            None => match self.resolve_root_ref(path) {
+                RootRef::Declared {
+                    source,
+                    column,
+                    kind,
+                    ..
+                } => {
+                    // A total may name a declared column no placed object has
+                    // bound yet (`finish_sources` projects the declared fields
+                    // after the walk): register the canonical projected entry
+                    // now so the format attaches to the same catalog field.
+                    let alias = self.sources.alias(source).to_string();
+                    let source_id = self.sources.id(source).to_string();
+                    let projected = format!("{alias}.{column}");
+                    if !self.catalog.contains(&projected) {
+                        self.catalog
+                            .push_field(source::projected_field(&alias, &source_id, &column, kind));
+                    }
+                    projected
+                }
+                _ => return,
+            },
+        };
         let format = v2build::field_format(format);
-        let conflict = match self.catalog.fields.iter_mut().find(|f| f.path == path) {
+        let conflict = match self.catalog.fields.iter_mut().find(|f| f.path == key) {
             Some(field) if field.format.is_none() => {
                 field.format = Some(format.clone());
                 false
@@ -585,49 +739,281 @@ impl Ctx {
         if conflict {
             self.ledger.open(
                 "loss.format.patterns",
-                path.to_string(),
+                key,
                 "conflicting display formats map onto the same field; the first mapping wins",
             );
         }
     }
 
-    // Bind a data source column: inside a repeat the path carries the loop
-    // alias (`{alias}.{column}`), matching the evaluation/sample-data contract.
-    // A declared column keeps its kind and model path (CE2); a column the
-    // source uses without declaring joins the source model (string).
-    fn bind_field(&mut self, column: &str) -> String {
-        let column = column.trim().to_string();
-        let path = match &self.field_prefix {
-            Some(alias) => format!("{alias}.{column}"),
-            None => column.clone(),
+    /// Typed decode diagnostic for a reference that matches declared fields
+    /// only by case (FRX names are case-insensitive, but the importer refuses
+    /// to guess between case-only declarations): the reference stays unbound.
+    fn note_ambiguous_field(&mut self, reference: &str, source: Option<&str>) {
+        let message = match source {
+            Some(source) => format!(
+                "reference '{reference}' in source '{source}' matches declared columns only by case; it stays unresolved"
+            ),
+            None => format!(
+                "reference '{reference}' matches declared columns only by case; it stays unresolved"
+            ),
         };
-        if !self.catalog.contains(&path) {
-            match self.field_source.clone() {
-                Some(source_id) => {
-                    let kind = match self.sources.kind_of_source(&source_id, &column) {
-                        Some(kind) => kind,
-                        None => {
-                            if let Some(index) = self.sources.index_of(&source_id) {
-                                self.sources.add_column(index, &column, V2FieldType::String);
-                            }
-                            V2FieldType::String
-                        }
-                    };
-                    let alias = self.field_prefix.clone().unwrap_or_default();
-                    self.catalog
-                        .push_field(source::projected_field(&alias, &source_id, &column, kind));
-                }
-                None => {
-                    let kind = self
-                        .sources
-                        .unique_kind(&column)
-                        .map(|kind| v2build::legacy_field_type(&kind))
-                        .unwrap_or(FieldType::String);
-                    self.catalog.add(path.clone(), kind, None);
+        self.ledger
+            .diagnostic("decode.field-ambiguous", reference.to_string(), message);
+    }
+
+    /// The unique declared column spelling across all sources (exact spelling
+    /// first, then a unique ASCII case-insensitive match). FastReport resolves
+    /// names case-insensitively; distinct case-only spellings stay ambiguous
+    /// and return `None` (never guessed).
+    fn canonical_root_column(&self, column: &str) -> Option<String> {
+        let mut insensitive: Option<String> = None;
+        let mut ambiguous = false;
+        for field in self.sources.fields() {
+            let Some((_, declared)) = field.path.split_once('.') else {
+                continue;
+            };
+            if declared == column {
+                return Some(declared.to_string());
+            }
+            if declared.eq_ignore_ascii_case(column) {
+                match &insensitive {
+                    None => insensitive = Some(declared.to_string()),
+                    Some(previous) if previous != declared => ambiguous = true,
+                    Some(_) => {}
                 }
             }
         }
-        path
+        if ambiguous { None } else { insensitive }
+    }
+
+    /// Whether a bare column reference matches more than one declared spelling
+    /// by case (the ambiguity `canonical_root_column` refuses to resolve).
+    fn root_column_ambiguous(&self, column: &str) -> bool {
+        let mut spelling: Option<String> = None;
+        for field in self.sources.fields() {
+            let Some((_, declared)) = field.path.split_once('.') else {
+                continue;
+            };
+            if !declared.eq_ignore_ascii_case(column) {
+                continue;
+            }
+            match &spelling {
+                None => spelling = Some(declared.to_string()),
+                Some(previous) if previous != declared => return true,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    /// Resolve a root-scope reference (outside any data band). A qualified
+    /// `Source.Column` head resolves case-insensitively to the declared source
+    /// id; the column resolves exact-first/unique case-insensitively to its
+    /// declared case. Bare columns resolve across the declared sources.
+    fn resolve_root_ref(&self, reference: &str) -> RootRef {
+        let reference = reference.trim();
+        if let Some((head, rest)) = reference.split_once('.') {
+            let Some(index) = self.sources.resolve_head(head) else {
+                return RootRef::Unresolved {
+                    path: reference.to_string(),
+                    ambiguous: false,
+                };
+            };
+            return match self.sources.column_match(index, rest) {
+                ColumnMatch::Declared(name) => {
+                    let column = name.to_string();
+                    let kind = self
+                        .sources
+                        .kind(index, &column)
+                        .unwrap_or(V2FieldType::String);
+                    let path = format!("{}.{}", self.sources.id(index), column);
+                    RootRef::Declared {
+                        path,
+                        source: index,
+                        column,
+                        kind,
+                    }
+                }
+                ColumnMatch::Missing => {
+                    let path = format!("{}.{}", self.sources.id(index), rest);
+                    RootRef::Missing {
+                        path,
+                        source: index,
+                        column: rest.to_string(),
+                    }
+                }
+                ColumnMatch::Ambiguous => RootRef::Unresolved {
+                    path: reference.to_string(),
+                    ambiguous: true,
+                },
+            };
+        }
+        match self.canonical_root_column(reference) {
+            Some(column) => {
+                let kind = self.sources.unique_kind_ci(&column);
+                RootRef::Bare { path: column, kind }
+            }
+            None => RootRef::Unresolved {
+                path: reference.to_string(),
+                ambiguous: self.root_column_ambiguous(reference),
+            },
+        }
+    }
+
+    /// The canonical root-scope path of a report reference (group keys,
+    /// total expressions): declared source id + declared column case when
+    /// resolved; the authored spelling when unknown or case-only ambiguous.
+    /// A case-only ambiguity emits a typed diagnostic and stays unresolved.
+    fn canonical_root_path(&mut self, reference: &str) -> String {
+        match self.resolve_root_ref(reference) {
+            RootRef::Declared { path, .. }
+            | RootRef::Missing { path, .. }
+            | RootRef::Bare { path, .. } => path,
+            RootRef::Unresolved { path, ambiguous } => {
+                if ambiguous {
+                    self.note_ambiguous_field(&path, None);
+                }
+                path
+            }
+        }
+    }
+
+    // Bind a data source column: inside a repeat the path carries the loop
+    // alias (`{alias}.{column}`), matching the evaluation/sample-data contract.
+    // FastReport resolves source aliases and column names case-insensitively
+    // (`Dictionary.FindByAlias` / `ColumnCollection.FindByAlias` compare
+    // ignoring case), so references canonicalize to the declared source id and
+    // column case at import; a declared column keeps its kind and model path
+    // (CE2), a column the source uses without declaring joins the source model
+    // (string), and a case-only ambiguous reference stays unresolved.
+    fn bind_field(&mut self, column: &str) -> String {
+        let column = column.trim();
+        let prefix = self.field_prefix.clone();
+        let path_for = |column: &str| match &prefix {
+            Some(alias) => format!("{alias}.{column}"),
+            None => column.to_string(),
+        };
+        match self.field_source.clone() {
+            Some(source_id) => {
+                enum Resolution {
+                    Declared(String),
+                    Missing,
+                    Ambiguous,
+                }
+                let index = self.sources.index_of(&source_id);
+                let resolution = match index {
+                    Some(index) => match self.sources.column_match(index, column) {
+                        ColumnMatch::Declared(name) => Resolution::Declared(name.to_string()),
+                        ColumnMatch::Missing => Resolution::Missing,
+                        ColumnMatch::Ambiguous => Resolution::Ambiguous,
+                    },
+                    None => Resolution::Ambiguous,
+                };
+                let (canonical, kind, ambiguous) = match resolution {
+                    Resolution::Declared(name) => {
+                        let kind = index
+                            .and_then(|index| self.sources.kind(index, &name))
+                            .unwrap_or(V2FieldType::String);
+                        (name, kind, false)
+                    }
+                    Resolution::Missing => {
+                        if let Some(index) = index {
+                            self.sources.add_column(index, column, V2FieldType::String);
+                        }
+                        (column.to_string(), V2FieldType::String, false)
+                    }
+                    Resolution::Ambiguous => (column.to_string(), V2FieldType::String, true),
+                };
+                let path = path_for(&canonical);
+                if ambiguous {
+                    self.note_ambiguous_field(&path, Some(&source_id));
+                }
+                if !self.catalog.contains(&path) {
+                    if ambiguous {
+                        self.catalog.add(path.clone(), FieldType::String, None);
+                    } else {
+                        let alias = self.field_prefix.clone().unwrap_or_default();
+                        self.catalog.push_field(source::projected_field(
+                            &alias, &source_id, &canonical, kind,
+                        ));
+                    }
+                }
+                path
+            }
+            None => match self.resolve_root_ref(column) {
+                RootRef::Declared {
+                    path,
+                    source,
+                    column,
+                    kind,
+                } => {
+                    let alias = self.sources.alias(source).to_string();
+                    let source_id = self.sources.id(source).to_string();
+                    let projected = format!("{alias}.{column}");
+                    if !self.catalog.contains(&projected) {
+                        self.catalog
+                            .push_field(source::projected_field(&alias, &source_id, &column, kind));
+                    }
+                    path
+                }
+                RootRef::Missing {
+                    path,
+                    source,
+                    column,
+                } => {
+                    self.sources
+                        .add_column(source, &column, V2FieldType::String);
+                    let alias = self.sources.alias(source).to_string();
+                    let source_id = self.sources.id(source).to_string();
+                    let projected = format!("{alias}.{column}");
+                    if !self.catalog.contains(&projected) {
+                        self.catalog.push_field(source::projected_field(
+                            &alias,
+                            &source_id,
+                            &column,
+                            V2FieldType::String,
+                        ));
+                    }
+                    path
+                }
+                RootRef::Bare { path, kind } => {
+                    if !self.catalog.contains(&path) {
+                        let kind = kind
+                            .map(|kind| v2build::legacy_field_type(&kind))
+                            .unwrap_or(FieldType::String);
+                        self.catalog.add(path.clone(), kind, None);
+                    }
+                    path
+                }
+                RootRef::Unresolved { path, ambiguous } => {
+                    if ambiguous {
+                        self.note_ambiguous_field(&path, None);
+                    }
+                    if !self.catalog.contains(&path) {
+                        self.catalog.add(path.clone(), FieldType::String, None);
+                    }
+                    path
+                }
+            },
+        }
+    }
+
+    /// Exact-first/unique case-insensitive lookup of a Dictionary `Total`
+    /// definition by name (FastReport resolves total names case-insensitively;
+    /// a case-only ambiguity is never guessed).
+    fn lookup_total_def(&self, token: &str) -> Option<(String, FrxTotalDef)> {
+        if let Some(def) = self.total_defs.get(token) {
+            return Some((token.to_string(), def.clone()));
+        }
+        let mut matches = self
+            .total_defs
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(token));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((first.0.clone(), first.1.clone()))
     }
 
     // `[PageN]` / `[Page]` / `[PageNofM]` / `[TotalPages]` style tokens.
@@ -643,37 +1029,46 @@ impl Ctx {
         if Self::page_number_token(token) {
             return Expr::PageToken(page_token_template(token));
         }
-        if !token.contains('.') && !token.contains('(') {
-            let param = format!("?{token}");
-            if self.catalog.contains(&param) {
-                return Expr::Field(param);
-            }
+        if !token.contains('.')
+            && !token.contains('(')
+            && let Some(param) = self.catalog.resolve_param(token)
+        {
+            return Expr::Field(param);
         }
-        if let Some(def) = self.total_defs.get(token).cloned() {
+        if let Some((total_name, def)) = self.lookup_total_def(token) {
             // Whole-formula aggregate (D014 / WP4): the Dictionary Total
             // lowers into `totals[]` and the usage node is a display node
             // with no binding. The fieldPath keeps the source-qualified
-            // head (`OrderLines.Qty`) — the runtime row-source rule strips
+            // head (`OrderLines.Qty`) - the runtime row-source rule strips
             // it against the repeat's collection.
             let kind = frx_total_kind(&def.total_type);
             let kind_is_listed = kind.is_some();
-            let field = def.expression.as_deref().and_then(single_field_ref);
+            let field = def
+                .expression
+                .as_deref()
+                .and_then(single_field_ref)
+                .map(|field| self.canonical_root_path(&field));
             if let (Some(kind), Some(field)) = (kind, field) {
-                self.total_defs_mapped.push(token.to_string());
+                self.total_defs_mapped.push(total_name.clone());
                 let shape = format!("{}|{field}|report|", kind.as_str());
-                let id =
-                    self.totals
-                        .ensure(&shape, Some(token), kind, &field, TotalScope::Report, None);
+                let id = self.totals.ensure(
+                    &shape,
+                    Some(&total_name),
+                    kind,
+                    &field,
+                    TotalScope::Report,
+                    None,
+                );
                 return Expr::Total(id);
             }
-            self.total_defs_mapped.push(token.to_string());
+            self.total_defs_mapped.push(total_name.clone());
             if kind_is_listed {
                 self.ledger
                     .open(
                         "loss.total.fieldless",
-                        token,
+                        total_name.clone(),
                         format!(
-                            "total '{token}' dropped by object '{owner}' (no field in its expression)"
+                            "total '{total_name}' dropped by object '{owner}' (no field in its expression)"
                         ),
                     )
                     .with_payload(def.expression.unwrap_or_default());
@@ -681,9 +1076,9 @@ impl Ctx {
                 self.ledger
                     .open(
                         "loss.total.summary",
-                        token,
+                        total_name.clone(),
                         format!(
-                            "total '{token}' (TotalType {}) aggregates outside the total kind list; evaluate it in the data pipeline",
+                            "total '{total_name}' (TotalType {}) aggregates outside the total kind list; evaluate it in the data pipeline",
                             def.total_type
                         ),
                     )
@@ -842,34 +1237,53 @@ impl Ctx {
     // leading `Source.` head is the loop's own source and is stripped (the
     // alias re-prefixes it), every other segment stays — the model nests the
     // relation object.
-    fn relation_path(&mut self, reference: &str) -> String {
+    fn relation_path(&self, reference: &str) -> String {
         let reference = reference.trim();
-        if let (Some(source), Some((head, tail))) =
-            (self.field_source.as_deref(), reference.split_once('.'))
-            && (head == source || Some(head) == self.field_prefix.as_deref())
-        {
-            return tail.to_string();
+        if let Some((head, tail)) = reference.split_once('.') {
+            let matches_prefix = self
+                .field_prefix
+                .as_deref()
+                .is_some_and(|prefix| head.eq_ignore_ascii_case(prefix));
+            let matches_source = self.field_source.as_deref().is_some_and(|source| {
+                head.eq_ignore_ascii_case(source)
+                    || match (
+                        self.sources.resolve_head(head),
+                        self.sources.index_of(source),
+                    ) {
+                        (Some(found), Some(own)) => found == own,
+                        _ => false,
+                    }
+            });
+            if matches_prefix || matches_source {
+                return tail.to_string();
+            }
         }
         reference.to_string()
     }
 
     /// The (source id, alias) pair a data band binds (CE2): its `DataSource`,
     /// else the first declared source, else a source declared from the band's
-    /// own columns.
+    /// own columns. FastReport resolves data source aliases/names
+    /// case-insensitively (`Dictionary.FindByAlias` / `Report.GetDataSource`),
+    /// so the scope canonicalizes to the declared id/alias; an ambiguous or
+    /// undeclared name keeps the usage-declared source path.
     fn band_scope(&mut self, band: X<'_, '_>, label: &str) -> (String, String) {
         let index = match attr_non_empty(band, "DataSource") {
-            Some(ds) => match self.sources.index_of(ds) {
-                Some(index) => index,
-                None => self.sources.declare(
-                    &mut self.data_sources,
-                    ds,
-                    "dataset",
-                    Some(format!(
-                        "FastReport data source '{ds}' referenced by '{label}'"
-                    )),
-                    None,
-                ),
-            },
+            Some(ds) => {
+                let ds = ds.trim();
+                match self.sources.resolve_head(ds) {
+                    Some(index) => index,
+                    None => self.sources.declare(
+                        &mut self.data_sources,
+                        ds,
+                        "dataset",
+                        Some(format!(
+                            "FastReport data source '{ds}' referenced by '{label}'"
+                        )),
+                        None,
+                    ),
+                }
+            }
             None => match self.sources.first_index() {
                 Some(index) => index,
                 None => {
@@ -897,7 +1311,7 @@ impl Ctx {
         for field in self.sources.fields() {
             self.catalog.push_field(field);
         }
-        self.sources.stamp_model_paths(&mut self.catalog.fields);
+        self.sources.stamp_model_paths_ci(&mut self.catalog.fields);
     }
 
     /// A script binding: a `field` node whose data source is the lowered
@@ -975,6 +1389,7 @@ impl Ctx {
                 .with_payload(token.to_string());
             return Some(Expr::Dropped);
         };
+        let field = self.canonical_root_path(&field);
         let shape = format!("{}|{field}|report|", kind.as_str());
         let id = self
             .totals
@@ -1823,7 +2238,7 @@ impl Ctx {
                 // pairs to its header level by name and inherits the key.
                 let key = if is_header {
                     match condition.as_ref().and_then(|c| frx_group_key(c)) {
-                        Some(key) => Some(key),
+                        Some(key) => Some(self.canonical_root_path(&key)),
                         None => {
                             match condition {
                                 Some(condition) => {
@@ -1861,7 +2276,7 @@ impl Ctx {
                 // detail band's.
                 let (prefix, source) = match group_band_member(band, is_header) {
                     Some(member) => {
-                        let index = match self.sources.index_of(&member) {
+                        let index = match self.sources.resolve_head(&member) {
                             Some(index) => index,
                             None => self.sources.declare(
                                 &mut self.data_sources,
@@ -2170,12 +2585,12 @@ impl FrxExprHost<'_> {
             self.refs.push(path.clone());
             return Some(Ok(mapped(format!("field(\"{path}\")"), path, end)));
         }
-        let param = format!("?{candidate}");
-        if self.ctx.catalog.contains(&param) {
-            return Some(Ok(mapped(format!("param(\"{candidate}\")"), param, end)));
+        if let Some(param) = self.ctx.catalog.resolve_param(candidate) {
+            let name = param.strip_prefix('?').unwrap_or(candidate);
+            return Some(Ok(mapped(format!("param(\"{name}\")"), param, end)));
         }
-        if self.ctx.catalog.contains(candidate) {
-            let path = self.ctx.bind_field(candidate);
+        if let Some(key) = self.ctx.catalog.resolve_key(candidate) {
+            let path = self.ctx.bind_field(&key);
             self.refs.push(path.clone());
             return Some(Ok(mapped(format!("field(\"{path}\")"), path, end)));
         }

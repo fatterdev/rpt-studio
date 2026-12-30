@@ -51,6 +51,7 @@ import {
 } from "./workspace";
 import { isPlainObject } from "./protocol";
 import { redactSecrets } from "../redaction";
+import { assistedImportTool } from "./aiTools";
 
 export interface ToolDefinition {
   name: string;
@@ -1418,6 +1419,47 @@ export const TOOLS: ToolDefinition[] = [
     },
   },
   {
+    name: "assisted_import_report",
+    description:
+      "AI-assisted legacy import: imports a legacy report inside the workspace " +
+      "(.rpt/.rdl/.jrxml/.rptdesign/.frx/.mrt/.repx), runs the deterministic " +
+      "offline solver (or an OpenAI-compatible provider) over the v2 document " +
+      "to resolve open losses autonomously, validates/renders each candidate, " +
+      "and writes the canonical reportset plus ai-import-report.json, " +
+      "loss-ledger.md and import-report.json. Out-of-scope losses are never " +
+      "touched; every resolution is recorded as a decisions[] entry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sourcePath: {
+          type: "string",
+          description: "Legacy report path relative to the workspace",
+        },
+        id: {
+          type: "string",
+          description: "Report id (default: source stem, sanitized)",
+        },
+        format: {
+          type: "string",
+          enum: ["file", "sealed"],
+          default: "file",
+          description: "Canonical form to write (default: file)",
+        },
+        provider: {
+          type: "string",
+          enum: ["heuristic", "openai", "heuristic+openai"],
+          default: "heuristic",
+        },
+        baseUrl: { type: "string" },
+        model: { type: "string" },
+        maxRounds: { type: "integer", minimum: 1, maximum: 20, default: 4 },
+        overwrite: { type: "boolean", default: false },
+      },
+      required: ["sourcePath"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "package_report",
     description:
       "Pack the reportset into a sealed .rptz artifact at " +
@@ -1457,6 +1499,8 @@ export async function callTool(
         return await validateReportTool(ctx, args);
       case "render_preview":
         return await renderPreview(ctx, args);
+      case "assisted_import_report":
+        return await assistedImportTool(ctx, args);
       case "package_report":
         return await packageReport(ctx, args);
       default:

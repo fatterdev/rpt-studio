@@ -2036,6 +2036,13 @@ impl Frame {
 pub enum SectionRole {
     PageHeader,
     PageFooter,
+    /// Inert provenance role (v2 `reportHeader`): the positioned paginator
+    /// places it at the top of the first page, before the page header stamp.
+    ReportHeader,
+    ReportFooter,
+    GroupHeader,
+    GroupFooter,
+    Detail,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6828,5 +6835,38 @@ mod tests {
             ir.validate(),
             Err(IrError::ChartPieMultipleSeries(_))
         ));
+    }
+
+    #[test]
+    fn field_format_for_requires_exact_case_and_supports_first_segment_fallback() {
+        let mut field = Field::new("Customer.Total", FieldType::Number);
+        field.format = Some(FieldFormat::new(FormatKind::Number, "#,##0.00"));
+        let fields = vec![field.clone()];
+        assert_eq!(
+            field_format_for(&fields, "Customer.Total").map(|f| f.pattern.as_str()),
+            Some("#,##0.00")
+        );
+        assert_eq!(
+            field_format_for(&fields, "item.Customer.Total").map(|f| f.pattern.as_str()),
+            Some("#,##0.00"),
+            "the first-segment fallback matches the catalog path exactly"
+        );
+        assert!(
+            field_format_for(&fields, "customer.total").is_none(),
+            "a case-mismatched binding path resolves no format"
+        );
+        assert!(
+            field_format_for(&fields, "item.customer.total").is_none(),
+            "the first-segment fallback is exact too"
+        );
+
+        let mut exact = Field::new("customer.total", FieldType::Number);
+        exact.format = Some(FieldFormat::new(FormatKind::Number, "0"));
+        let fields = vec![field, exact];
+        assert_eq!(
+            field_format_for(&fields, "customer.total").map(|f| f.pattern.as_str()),
+            Some("0"),
+            "an exact path match wins"
+        );
     }
 }

@@ -1993,8 +1993,23 @@ await hostPost({
   precision: { unit: "mm", gridSize: 5, showGrid: false, showRulers: true, showSmartGuides: true },
 });
 await waitForSheets(1);
+await page.waitForFunction(
+  () => !!document.querySelector('.rs-sheets [data-rs-id="modelTitle"]'),
+  { timeout: 10000 }
+);
+// The panel never auto-opens when a model arrives: it starts closed and opens
+// only on the user toggle.
+check(
+  "fields: a model document keeps the panel closed until toggled",
+  await page.evaluate(
+    () =>
+      !document.querySelector(".rs-fields") &&
+      document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "false"
+  )
+);
+await page.click(".rs-fields-toggle");
 await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 10000 });
-check("fields: the panel opens for a model document", true);
+check("fields: the toggle opens the panel for a model document", true);
 check(
   "fields: the toggle reports the open state",
   await page.evaluate(() =>
@@ -2355,6 +2370,9 @@ const positionedModelIr = {
     ],
   },
 };
+// Collapse the panel first so the positioned load proves it never auto-opens.
+await page.click(".rs-fields-toggle");
+await page.waitForFunction(() => !document.querySelector(".rs-fields"), { timeout: 5000 });
 await hostPost({
   type: "load",
   locale: "en",
@@ -2364,6 +2382,15 @@ await hostPost({
   precision: { unit: "mm", gridSize: 5, showGrid: false, showRulers: true, showSmartGuides: true },
 });
 await page.waitForFunction(() => document.querySelectorAll(".rs-page").length >= 1, { timeout: 10000 });
+check(
+  "fields: a positioned model keeps the panel closed until toggled",
+  await page.evaluate(
+    () =>
+      !document.querySelector(".rs-fields") &&
+      document.querySelector(".rs-fields-toggle")?.getAttribute("aria-expanded") === "false"
+  )
+);
+await page.click(".rs-fields-toggle");
 await page.waitForFunction(() => !!document.querySelector(".rs-fields"), { timeout: 10000 });
 const positionedModelPage = await page.evaluate(() => {
   const rect = document.querySelector(".rs-page")?.getBoundingClientRect();

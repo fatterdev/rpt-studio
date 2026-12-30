@@ -128,7 +128,7 @@ impl Cursor {
 }
 
 /// Resolve a dotted path to a script value against the innermost loop alias
-/// first, then the data root (`docs/FORMAT.md` evaluation semantics — same
+/// first, then the data root (`docs/FORMAT.md` evaluation semantics - same
 /// contract as the runtime).
 pub(crate) fn resolve_dynamic(path: &str, scopes: &[Scope], root: &JsonValue) -> Dynamic {
     let segments: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
@@ -157,8 +157,17 @@ fn walk<'v>(value: &'v JsonValue, segments: &[&str]) -> Option<&'v JsonValue> {
         current = match current {
             JsonValue::Object(map) => map.get(*segment)?,
             JsonValue::Array(list) => {
-                let index: usize = segment.parse().ok()?;
-                list.get(index)?
+                if let Ok(index) = segment.parse::<usize>() {
+                    list.get(index)?
+                } else {
+                    // D022: a non-numeric segment on an array selects element 0
+                    // and applies the segment as an object key (Crystal-style
+                    // page-header fields read the first row of a collection).
+                    match list.first()? {
+                        JsonValue::Object(map) => map.get(*segment)?,
+                        _ => return None,
+                    }
+                }
             }
             _ => return None,
         };
@@ -376,4 +385,118 @@ fn with_print<R>(ctx: &NativeCallContext, pick: impl FnOnce(&PrintState) -> R) -
 
 fn core_of(ctx: &NativeCallContext) -> Option<Rc<RefCell<Core>>> {
     ctx.tag()?.clone().try_cast::<Rc<RefCell<Core>>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExprEngine;
+    use serde_json::json;
+
+    #[test]
+    fn field_path_reads_first_row_for_root_array_and_numeric_segments() {
+        let data = json!({
+            "root": [{ "col": "AB123" }, { "col": "CD456" }],
+            "items": [{ "sku": "A" }, { "sku": "B" }],
+            "empty": []
+        });
+        let mut engine = ExprEngine::new();
+        let cursor = Cursor::new(&data);
+        assert_eq!(
+            engine.eval_source("field(\"root.col\")", &cursor).unwrap(),
+            json!("AB123")
+        );
+        assert_eq!(
+            engine.eval_source("field(\"ROOT.COL\")", &cursor).unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            engine
+                .eval_source("field(\"items.1.sku\")", &cursor)
+                .unwrap(),
+            json!("B")
+        );
+        assert_eq!(
+            engine.eval_source("field(\"empty.col\")", &cursor).unwrap(),
+            json!(null)
+        );
+    }
+
+    #[test]
+    fn scope_aliases_match_exactly_and_case_mismatches_resolve_nothing() {
+        let data = json!({ "line": { "sku": "root" } });
+        let mut engine = ExprEngine::new();
+
+        let row = Rc::new(json!({ "sku": "ROW" }));
+        let cursor = Cursor::new(&data);
+        cursor.with_scopes(vec![("LineItem".to_string(), row)]);
+        assert_eq!(
+            engine
+                .eval_source("field(\"LineItem.sku\")", &cursor)
+                .unwrap(),
+            json!("ROW")
+        );
+        // Case-mismatched alias head falls through to the root (which has no
+        // such key here): no value.
+        assert_eq!(
+            engine
+                .eval_source("field(\"lineitem.sku\")", &cursor)
+                .unwrap(),
+            json!(null)
+        );
+        // Alias matched but remainder missing: no root fallthrough.
+        assert_eq!(
+            engine
+                .eval_source("field(\"LineItem.missing\")", &cursor)
+                .unwrap(),
+            json!(null)
+        );
+
+        // Exact heads pick their own scope; a case-mismatched head resolves
+        // nothing (no case-insensitive alias fallback).
+        let row_a = Rc::new(json!({ "sku": "A" }));
+        let row_b = Rc::new(json!({ "sku": "B" }));
+        let scoped = Cursor::new(&data);
+        scoped.with_scopes(vec![
+            ("line".to_string(), row_a),
+            ("LINE".to_string(), row_b),
+        ]);
+        assert_eq!(
+            engine.eval_source("field(\"Line.sku\")", &scoped).unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            engine.eval_source("field(\"line.sku\")", &scoped).unwrap(),
+            json!("A")
+        );
+        assert_eq!(
+            engine.eval_source("field(\"LINE.sku\")", &scoped).unwrap(),
+            json!("B")
+        );
+
+        // previous()/next() row paths follow the same exact scope-head rule.
+        let print = PrintState {
+            previous_row: Some(Rc::new(json!({ "sku": "PREV" }))),
+            ..PrintState::default()
+        };
+        let prev_cursor = Cursor::new(&data);
+        prev_cursor
+            .with_scopes(vec![(
+                "LineItem".to_string(),
+                Rc::new(json!({ "sku": "ROW" })),
+            )])
+            .with_print(print);
+        assert_eq!(
+            engine
+                .eval_source("previous(\"LineItem.sku\")", &prev_cursor)
+                .unwrap(),
+            json!("PREV")
+        );
+        assert_eq!(
+            engine
+                .eval_source("previous(\"lineitem.sku\")", &prev_cursor)
+                .unwrap(),
+            json!(null)
+        );
+    }
 }

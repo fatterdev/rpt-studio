@@ -496,6 +496,7 @@ export function lossFormValues(patch: LossPatch): Record<string, LossFormValue> 
         sortDir: patch.sortDir ?? "asc",
       };
     case "style":
+    case "edit":
       return {};
   }
 }
@@ -660,6 +661,7 @@ export function buildLossPatch(
       };
     }
     case "style":
+    case "edit":
       return fail("This fix has no guided form yet. Use the JSON editor.");
   }
 }
@@ -668,6 +670,9 @@ export function buildLossPatch(
 export function lossPatchTarget(ir: ProjectIR, patch: LossPatch): string {
   if ("fieldPath" in patch) {
     return patch.fieldPath;
+  }
+  if (patch.kind === "edit") {
+    return patch.summary;
   }
   const node = findNodeAnywhere(ir, patch.nodeId);
   const label = node?.label ? `${node.label} (${node.id})` : patch.nodeId;

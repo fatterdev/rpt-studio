@@ -1550,6 +1550,143 @@ fn a_filter_expression_that_does_not_lower_keeps_its_open_row() {
     );
 }
 
+// --- Case sensitivity (JasperReports/JRXML field names are case-sensitive) --
+
+#[test]
+fn case_sensitive_references_preserve_declared_case_and_dedupe_exact_fields() {
+    // JasperReports resolves `$F{...}` against an exact name-keyed field map;
+    // exact references keep the declared spelling and project one entry.
+    let xml = wrap(
+        r#"<queryString><![CDATA[SELECT Name, Qty, Category FROM OrderLines]]></queryString>
+        <field name="Name" class="java.lang.String"/>
+        <field name="Qty" class="java.lang.Integer"/>
+        <field name="Category" class="java.lang.String"/>
+        <group name="ByCategory">
+            <groupExpression><![CDATA[$F{Category}]]></groupExpression>
+        </group>
+        <detail><band height="20">
+            <textField><reportElement key="VName"/><textFieldExpression><![CDATA[$F{Name}]]></textFieldExpression></textField>
+            <textField><reportElement key="VQty"/><textFieldExpression><![CDATA[$F{Qty}]]></textFieldExpression></textField>
+            <textField><reportElement key="VQty2"/><textFieldExpression><![CDATA[$F{Qty}]]></textFieldExpression></textField>
+        </band></detail>
+        <summary><band height="20">
+            <textField><reportElement key="RootQty"/><textFieldExpression><![CDATA[$F{Qty}]]></textFieldExpression></textField>
+        </band></summary>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("detail repeat");
+    assert_eq!(repeat.collection_path, "OrderLines");
+    assert_eq!(repeat.alias, "orderlines");
+    assert_eq!(
+        common::node_data_path(&out.ir, "VName"),
+        Some("orderlines.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "VQty"),
+        Some("orderlines.Qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "VQty2"),
+        Some("orderlines.Qty")
+    );
+    assert_eq!(common::node_data_path(&out.ir, "RootQty"), Some("Qty"));
+    assert_eq!(repeat.groups[0].key_path, "Category");
+    let root = out
+        .ir
+        .fields
+        .iter()
+        .find(|f| f.path == "Qty")
+        .expect("root field");
+    assert_eq!(root.kind, FieldType::Number);
+    let qty_fields: Vec<_> = out
+        .ir
+        .fields
+        .iter()
+        .filter(|f| f.path.eq_ignore_ascii_case("orderlines.Qty"))
+        .collect();
+    assert_eq!(qty_fields.len(), 1, "{:?}", out.ir.fields);
+    assert_eq!(qty_fields[0].path, "orderlines.Qty");
+    assert_eq!(qty_fields[0].kind, FieldType::Number);
+    assert_eq!(qty_fields[0].source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(qty_fields[0].model_path.as_deref(), Some("OrderLines.Qty"));
+}
+
+#[test]
+fn case_sensitive_field_references_are_not_canonicalized_onto_declared_columns() {
+    // `Qty` and `qty` are distinct declared fields; `QTY` matches neither and
+    // stays a usage-declared field under its authored spelling.
+    let xml = wrap(
+        r#"<queryString><![CDATA[SELECT Qty, qty FROM OrderLines]]></queryString>
+        <field name="Qty" class="java.lang.Integer"/>
+        <field name="qty" class="java.lang.String"/>
+        <detail><band height="20">
+            <textField><reportElement key="ExactUpper"/><textFieldExpression><![CDATA[$F{Qty}]]></textFieldExpression></textField>
+            <textField><reportElement key="ExactLower"/><textFieldExpression><![CDATA[$F{qty}]]></textFieldExpression></textField>
+            <textField><reportElement key="WrongCase"/><textFieldExpression><![CDATA[$F{QTY}]]></textFieldExpression></textField>
+        </band></detail>
+        <summary><band height="20">
+            <textField><reportElement key="RootExact"/><textFieldExpression><![CDATA[$F{Qty}]]></textFieldExpression></textField>
+            <textField><reportElement key="RootWrong"/><textFieldExpression><![CDATA[$F{QTY}]]></textFieldExpression></textField>
+        </band></summary>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactUpper"),
+        Some("orderlines.Qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactLower"),
+        Some("orderlines.qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "WrongCase"),
+        Some("orderlines.QTY")
+    );
+    assert_eq!(common::node_data_path(&out.ir, "RootExact"), Some("Qty"));
+    assert_eq!(common::node_data_path(&out.ir, "RootWrong"), Some("QTY"));
+
+    let field = |path: &str| out.ir.fields.iter().find(|f| f.path == path);
+    let upper = field("orderlines.Qty").expect("declared upper field");
+    assert_eq!(upper.kind, FieldType::Number);
+    assert_eq!(upper.source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(upper.model_path.as_deref(), Some("OrderLines.Qty"));
+    let lower = field("orderlines.qty").expect("declared lower field");
+    assert_eq!(lower.kind, FieldType::String);
+    assert_eq!(lower.source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(lower.model_path.as_deref(), Some("OrderLines.qty"));
+    // The wrong-case usage is its own field — never folded onto Qty/qty.
+    let wrong = field("orderlines.QTY").expect("usage-declared wrong-case field");
+    assert_eq!(wrong.kind, FieldType::String);
+    assert_eq!(wrong.source_id.as_deref(), Some("OrderLines"));
+    assert_eq!(wrong.model_path.as_deref(), Some("OrderLines.QTY"));
+    assert_eq!(field("Qty").expect("root exact").kind, FieldType::Number);
+    assert_eq!(
+        field("QTY").expect("root wrong-case").kind,
+        FieldType::String
+    );
+    assert_eq!(field("QTY").unwrap().source_id, None);
+
+    // The model keeps all three case-distinct columns.
+    let model = out.ir.data_sources[0]
+        .model
+        .as_ref()
+        .expect("dataset model");
+    let names: Vec<&str> = model
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns")
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(names, ["Qty", "qty", "QTY"]);
+}
+
 #[test]
 fn ce3_variables_and_group_options_lower() {
     let xml = wrap(

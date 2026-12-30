@@ -2,7 +2,7 @@
 
 use rpt_core::{
     Condition, ConditionOperator, Field, FieldFormat, Frame, Node, NodeKind, ProjectIr,
-    SectionRole, TableDef, Visibility, field_format_for,
+    SectionRole, TableDef, Visibility,
 };
 use std::collections::HashMap;
 
@@ -300,6 +300,20 @@ pub fn resolve_document(ir: &ProjectIr) -> ResolvedNode {
     resolve_subtree(ir, &ir.document)
 }
 
+/// Exact catalog format lookup: the full path first (an exact match stops even
+/// when it declares no format), then the path with its first segment stripped.
+/// Case-sensitive; never guesses.
+fn exact_field_format(fields: &[Field], path: &str) -> Option<FieldFormat> {
+    if let Some(field) = fields.iter().find(|field| field.path == path) {
+        return field.format.clone();
+    }
+    let (_, rest) = path.split_once('.')?;
+    fields
+        .iter()
+        .find(|field| field.path == rest)
+        .and_then(|field| field.format.clone())
+}
+
 /// Resolves **any** node of the project (document tree, or a group-band
 /// subtree of the repeats registry — WP8) against the registries. Band
 /// subtrees carry their own bindings/guards; the paginator resolves them the
@@ -506,10 +520,12 @@ fn walk(ctx: &WalkContext<'_>, node: &Node) -> ResolvedNode {
                 .cloned();
             let expr = ctx.exprs.get(node.id.as_str()).cloned();
             // WP6 (docs/FORMAT.md §Formatting): a path-bound node carries the
-            // declared display format (exact catalog match, then the
-            // alias-stripped path); expr bindings never do.
+            // declared display format from an exact catalog path match (or the
+            // first-segment-stripped path); exact matches stop even without a
+            // format, and the lookup is case-sensitive. Expr bindings never
+            // carry a format.
             let format = match (&path, &expr) {
-                (Some(path), None) => field_format_for(ctx.field_defs, path).cloned(),
+                (Some(path), None) => exact_field_format(ctx.field_defs, path),
                 _ => None,
             };
             ResolvedNode::Field {
@@ -852,5 +868,46 @@ pub fn known_condition(
     match &condition.operator {
         ConditionOperator::Other(_) => None,
         op => Some((condition.field_path.as_str(), op, condition.value.as_ref())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_field_format;
+    use rpt_core::{Field, FieldFormat, FieldType, FormatKind};
+
+    fn field(path: &str, pattern: Option<&str>) -> Field {
+        let mut field = Field::new(path, FieldType::Number);
+        field.format = pattern.map(|pattern| FieldFormat::new(FormatKind::Number, pattern));
+        field
+    }
+
+    #[test]
+    fn format_lookup_exact_then_first_segment_stripped() {
+        let fields = vec![field("qty", Some("0.00"))];
+        assert_eq!(
+            exact_field_format(&fields, "qty").map(|f| f.pattern),
+            Some("0.00".to_string())
+        );
+        assert_eq!(
+            exact_field_format(&fields, "orders.qty").map(|f| f.pattern),
+            Some("0.00".to_string()),
+            "first segment (loop alias/table qualifier) is stripped"
+        );
+        assert!(
+            exact_field_format(&fields, "QTY").is_none(),
+            "case-sensitive"
+        );
+    }
+
+    #[test]
+    fn format_lookup_exact_match_without_format_stops_fallthrough() {
+        let fields = vec![field("orders.qty", None), field("qty", Some("0.00"))];
+        assert!(
+            exact_field_format(&fields, "orders.qty").is_none(),
+            "an exact full-path match declaring no format must not fall through"
+        );
+        let fields = vec![field("qty", None)];
+        assert!(exact_field_format(&fields, "orders.qty").is_none());
     }
 }

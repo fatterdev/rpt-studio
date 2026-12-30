@@ -125,7 +125,7 @@ pub fn map_regions(
         );
         return Vec::new();
     };
-    let Some(Value::Array(rows)) = data.get(&source.collection_path) else {
+    let Some(rows) = crate::eval::collection_rows(data, &source.collection_path) else {
         diagnostics.push(
             Diagnostic::error(
                 codes::MAP_FAILED,

@@ -251,6 +251,33 @@ pub fn render_template_to_pdf(
     Ok(result)
 }
 
+/// Lays a loaded template out into the backend-neutral layout snapshot
+/// (`crate::snapshot`): page geometry, draw operations in page-absolute
+/// millimetres, and the same structured diagnostics as the HTML/PDF renders.
+/// The layout parity harness and the AI-assisted import flow consume this
+/// surface; it is a projection of the single layout pipeline, never a second
+/// renderer.
+pub fn render_template_to_layout(
+    template: &RuntimeTemplate,
+    data: &Value,
+    _options: &RenderOptions,
+) -> Result<crate::LayoutSnapshot, RenderError> {
+    let (pages, diagnostics, _name, _bookmarks) = crate::layout_to_pages(
+        &template.ir,
+        data,
+        template.variables(),
+        template.special_kinds(),
+        template.required(),
+        template.style_when(),
+    )?;
+    let mut all = load_diagnostics(template);
+    all.extend(diagnostics);
+    let (warnings, errors) = split_diagnostics(all);
+    Ok(crate::snapshot::snapshot_from_pages(
+        &pages, warnings, errors,
+    ))
+}
+
 /// Report-scope totals over the loaded template (same map the exporter engine
 /// calls resolve against). Load warnings ride first, like the render surfaces.
 pub fn compute_template_totals(template: &RuntimeTemplate, data: &Value) -> ComputeTotalsResult {
@@ -432,7 +459,7 @@ fn adapt(ir: &core_v2::ProjectIr, external: &BTreeMap<String, Vec<u8>>) -> Proje
             running_footer: ir.page_setup.running_footer.clone(),
             show_page_numbers: ir.page_setup.show_page_numbers,
         },
-        fields: ir.fields.iter().map(adapt_field).collect(),
+        fields: ir.fields.iter().flat_map(adapt_fields).collect(),
         document,
         layout: ir.layout,
         bindings: adapter.bindings,
@@ -490,13 +517,12 @@ impl Adapter<'_> {
             role: node.role.as_ref().and_then(|role| match role {
                 core_v2::Role::PageHeader => Some(SectionRole::PageHeader),
                 core_v2::Role::PageFooter => Some(SectionRole::PageFooter),
-                // Inert provenance roles have no evaluation semantics.
-                core_v2::Role::ReportHeader
-                | core_v2::Role::ReportFooter
-                | core_v2::Role::GroupHeader
-                | core_v2::Role::GroupFooter
-                | core_v2::Role::Detail
-                | core_v2::Role::Other(_) => None,
+                core_v2::Role::ReportHeader => Some(SectionRole::ReportHeader),
+                core_v2::Role::ReportFooter => Some(SectionRole::ReportFooter),
+                core_v2::Role::GroupHeader => Some(SectionRole::GroupHeader),
+                core_v2::Role::GroupFooter => Some(SectionRole::GroupFooter),
+                core_v2::Role::Detail => Some(SectionRole::Detail),
+                core_v2::Role::Other(_) => None,
             }),
         };
         if let Some(image) = &node.image {
@@ -670,9 +696,9 @@ fn supported_expr(expr: &rpt_core::Expr) -> Option<rpt_core::Expr> {
     (expr.lang == "rhai").then(|| expr.clone())
 }
 
-fn adapt_field(field: &core_v2::Field) -> Field {
+fn adapt_field(field: &core_v2::Field, path: String) -> Field {
     Field {
-        path: field.path.clone(),
+        path,
         kind: match &field.kind {
             core_v2::FieldType::String => FieldType::String,
             core_v2::FieldType::Number => FieldType::Number,
@@ -702,6 +728,20 @@ fn adapt_field(field: &core_v2::Field) -> Field {
         default: field.default.clone(),
         multi: field.multi,
     }
+}
+
+/// The legacy runtime field catalog carries the bindable path; when a v2 field
+/// also declares a model path, that exact canonical path is a valid binding
+/// form (e.g. Crystal report-scope bindings vs alias-scoped `fields[].path`).
+/// Both entries are exact strings: no case folding is introduced.
+fn adapt_fields(field: &core_v2::Field) -> Vec<Field> {
+    let mut out = vec![adapt_field(field, field.path.clone())];
+    if let Some(model_path) = &field.model_path
+        && model_path != &field.path
+    {
+        out.push(adapt_field(field, model_path.clone()));
+    }
+    out
 }
 
 fn adapt_chart(chart: &core_v2::ChartDef) -> Option<ChartDef> {

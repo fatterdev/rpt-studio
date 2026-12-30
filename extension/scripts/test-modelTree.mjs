@@ -174,6 +174,178 @@ check(
   mod.resolveModelPathAcrossSources(ir, "data.customer.name")?.source.id === "orders"
 );
 
+const mixedModel = {
+  version: 1,
+  root: {
+    name: "sp_NoloVeicolo_Dettaglio",
+    kind: "object",
+    children: [
+      { name: "Targa", kind: "string" },
+      {
+        name: "Righe",
+        kind: "array",
+        item: {
+          name: "Riga",
+          kind: "object",
+          children: [{ name: "Codice", kind: "string" }],
+        },
+      },
+    ],
+  },
+};
+check(
+  "exact mixed-case root and child resolve",
+  mod.resolveModelPath(mixedModel, "sp_NoloVeicolo_Dettaglio.Targa")?.name === "Targa"
+);
+check(
+  "nested mixed-case array member resolves exactly",
+  mod.resolveModelPath(mixedModel, "sp_NoloVeicolo_Dettaglio.Righe.Codice")?.name ===
+    "Codice"
+);
+check(
+  "case-mismatched root and child do not resolve",
+  mod.resolveModelPath(mixedModel, "sp_noloveicolo_dettaglio.targa") === undefined &&
+    mod.resolveModelPath(mixedModel, "SP_NOLOVEICOLO_DETTAGLIO.righe.codice") === undefined
+);
+
+const caseChildren = {
+  version: 1,
+  root: {
+    name: "data",
+    kind: "object",
+    children: [
+      { name: "Value", kind: "string" },
+      { name: "value", kind: "number" },
+    ],
+  },
+};
+check(
+  "exact-case children resolve to their declared kinds",
+  mod.resolveModelPath(caseChildren, "data.Value")?.kind === "string" &&
+    mod.resolveModelPath(caseChildren, "data.value")?.kind === "number"
+);
+check(
+  "case-mismatched child does not resolve",
+  mod.resolveModelPath(caseChildren, "data.VALUE") === undefined
+);
+
+const caseRoots = {
+  dataSources: [
+    {
+      id: "upper",
+      kind: "json",
+      model: {
+        version: 1,
+        root: {
+          name: "Data",
+          kind: "object",
+          children: [{ name: "value", kind: "string" }],
+        },
+      },
+    },
+    {
+      id: "lower",
+      kind: "json",
+      model: {
+        version: 1,
+        root: {
+          name: "data",
+          kind: "object",
+          children: [{ name: "value", kind: "string" }],
+        },
+      },
+    },
+  ],
+};
+check(
+  "exact-case roots resolve to their own sources",
+  mod.resolveScopedPath(caseRoots, "Data.value", [])?.sourceId === "upper" &&
+    mod.resolveScopedPath(caseRoots, "data.value", [])?.sourceId === "lower"
+);
+check(
+  "case-mismatched root does not resolve",
+  mod.resolveScopedPath(caseRoots, "DATA.value", []) === undefined
+);
+
+const aliasScopes = [
+  {
+    repeatId: "outer",
+    alias: "line",
+    collectionPath: "data.lines",
+    modelPath: "data.lines",
+    sourceId: "orders",
+  },
+  {
+    repeatId: "inner",
+    alias: "LINE",
+    collectionPath: "data.lines.options",
+    modelPath: "data.lines.options",
+    sourceId: "orders",
+  },
+];
+check(
+  "exact-case alias resolves over a case-mismatched inner scope",
+  mod.resolveScopedPath(ir, "line.qty", aliasScopes)?.modelPath === "data.lines.qty"
+);
+check(
+  "case-mismatched alias does not resolve",
+  mod.resolveScopedPath(ir, "LiNe.qty", aliasScopes) === undefined
+);
+check(
+  "case-mismatched unique alias does not resolve",
+  mod.resolveScopedPath(ir, "line.qty", [{ ...aliasScopes[0], alias: "Line" }]) ===
+    undefined
+);
+check(
+  "exact unique alias resolves",
+  mod.resolveScopedPath(ir, "Line.qty", [{ ...aliasScopes[0], alias: "Line" }])
+    ?.modelPath === "data.lines.qty"
+);
+
+const rootArrayModel = {
+  version: 1,
+  root: {
+    name: "data",
+    kind: "array",
+    item: {
+      name: "row",
+      kind: "object",
+      children: [
+        { name: "col", kind: "string" },
+        { name: "qty", kind: "number" },
+      ],
+    },
+  },
+};
+check(
+  "numeric array index resolves the item child",
+  mod.resolveModelPath(rootArrayModel, "data.0.col")?.name === "col"
+);
+check(
+  "numeric array index keeps the segment in the canonical model path",
+  mod.resolveScopedPath(
+    { dataSources: [{ id: "orders", kind: "json", model: rootArrayModel }] },
+    "data.0.col",
+    []
+  )?.modelPath === "data.0.col"
+);
+check(
+  "D022 non-numeric array segment still resolves the item child",
+  mod.resolveModelPath(rootArrayModel, "data.col")?.name === "col"
+);
+check(
+  "numeric array index rejects an unknown item child",
+  mod.resolveModelPath(rootArrayModel, "data.0.nope") === undefined
+);
+check(
+  "numeric array index keeps exact case",
+  mod.resolveModelPath(rootArrayModel, "data.0.Col") === undefined
+);
+check(
+  "non-numeric array segment rejects an unknown item child",
+  mod.resolveModelPath(rootArrayModel, "data.0x1.col") === undefined
+);
+
 // ── aliases ─────────────────────────────────────────────────────────────────
 console.log("aliases:");
 check("lines → line", mod.defaultAlias("data.lines") === "line");
@@ -276,6 +448,210 @@ check(
 console.log("binding diagnostics:");
 check("a valid document has no diagnostics", eq(mod.bindingDiagnostics(ir), []));
 
+const mixedCase = blank();
+const mixedCaseModel = mixedCase.dataSources[0].model;
+mixedCaseModel.root.name = "sp_NoloVeicolo_Dettaglio";
+mixedCaseModel.root.children = [
+  { name: "Targa", kind: "string" },
+  {
+    name: "Righe",
+    kind: "array",
+    item: {
+      name: "Riga",
+      kind: "object",
+      children: [{ name: "Codice", kind: "string" }],
+    },
+  },
+];
+mixedCase.document.children = [
+  {
+    id: "targaField",
+    kind: "field",
+    data: { fieldPath: "sp_NoloVeicolo_Dettaglio.Targa" },
+  },
+  {
+    id: "mismatchField",
+    kind: "field",
+    data: { fieldPath: "sp_noloveicolo_dettaglio.Targa" },
+  },
+  {
+    id: "righeRepeat",
+    kind: "repeat",
+    repeat: {
+      collectionPath: "sp_NoloVeicolo_Dettaglio.Righe",
+      alias: "riga",
+    },
+    children: [
+      { id: "codiceField", kind: "field", data: { fieldPath: "riga.Codice" } },
+    ],
+  },
+];
+const mixedDiagnostics = mod.bindingDiagnostics(mixedCase);
+check(
+  "exact bindings pass and a case-mismatched binding is binding.pathUnknown",
+  mixedDiagnostics.length === 1 &&
+    mixedDiagnostics[0].code === "binding.pathUnknown" &&
+    mixedDiagnostics[0].nodeId === "mismatchField",
+  JSON.stringify(mixedDiagnostics)
+);
+const mixedScoped = mod.resolveScopedPath(
+  mixedCase,
+  "sp_NoloVeicolo_Dettaglio.Targa",
+  []
+);
+check(
+  "exact scoped root resolves to its canonical model path",
+  mixedScoped?.sourceId === "orders" &&
+    mixedScoped.modelPath === "sp_NoloVeicolo_Dettaglio.Targa" &&
+    mod.resolveModelPath(mixedCaseModel, mixedScoped.modelPath)?.name === "Targa",
+  mixedScoped?.modelPath
+);
+check(
+  "case-mismatched scoped root does not resolve",
+  mod.resolveScopedPath(mixedCase, "sp_noloveicolo_dettaglio.targa", []) === undefined
+);
+const mixedScope = [
+  {
+    repeatId: "righeRepeat",
+    alias: "riga",
+    collectionPath: "sp_NoloVeicolo_Dettaglio.Righe",
+    modelPath: "sp_NoloVeicolo_Dettaglio.Righe",
+    sourceId: "orders",
+  },
+];
+const mixedAliased = mod.resolveScopedPath(mixedCase, "riga.Codice", mixedScope);
+check(
+  "exact alias-relative path resolves to its canonical model path",
+  mixedAliased?.sourceId === "orders" &&
+    mixedAliased.modelPath === "sp_NoloVeicolo_Dettaglio.Righe.Codice",
+  mixedAliased?.modelPath
+);
+const mixedAliasedLower = mod.resolveScopedPath(mixedCase, "riga.codice", mixedScope);
+check(
+  "case-mismatched alias-relative path is not canonicalized",
+  mixedAliasedLower?.modelPath === "sp_NoloVeicolo_Dettaglio.Righe.codice" &&
+    mod.resolveModelPath(mixedCaseModel, mixedAliasedLower.modelPath) === undefined,
+  mixedAliasedLower?.modelPath
+);
+check(
+  "repeatModels resolves an exact collection path",
+  mod.repeatModel(mixedCase, "righeRepeat")?.modelPath ===
+    "sp_NoloVeicolo_Dettaglio.Righe",
+  mod.repeatModel(mixedCase, "righeRepeat")?.modelPath
+);
+const mixedLower = structuredClone(mixedCase);
+mixedLower.document.children.find((child) => child.id === "righeRepeat").repeat.collectionPath =
+  "sp_noloveicolo_dettaglio.righe";
+check(
+  "case-mismatched collection path does not resolve a repeat model",
+  mod.repeatModel(mixedLower, "righeRepeat")?.modelPath === undefined,
+  mod.repeatModel(mixedLower, "righeRepeat")?.modelPath
+);
+check(
+  "relativePathInRepeat works for an exact repeat collectionPath",
+  mod.relativePathInRepeat(
+    mixedCase,
+    "righeRepeat",
+    "sp_NoloVeicolo_Dettaglio.Righe.Codice"
+  ) === "riga.Codice"
+);
+check(
+  "relativePathInRepeat rejects a case-mismatched model path",
+  mod.relativePathInRepeat(
+    mixedCase,
+    "righeRepeat",
+    "sp_noloveicolo_dettaglio.righe.codice"
+  ) === undefined
+);
+check(
+  "relativePathInRepeat rejects a case-mismatched repeat collectionPath",
+  mod.relativePathInRepeat(
+    mixedLower,
+    "righeRepeat",
+    "sp_NoloVeicolo_Dettaglio.Righe.Codice"
+  ) === undefined
+);
+
+// Exact precedence across repeat aliases and source roots.
+const exactRootIr = {
+  dataSources: [
+    {
+      id: "orders",
+      kind: "json",
+      model: {
+        version: 1,
+        root: {
+          name: "Data",
+          kind: "object",
+          children: [
+            {
+              name: "lines",
+              kind: "array",
+              item: {
+                name: "row",
+                kind: "object",
+                children: [{ name: "sku", kind: "string" }],
+              },
+            },
+          ],
+        },
+      },
+    },
+  ],
+};
+const aliasDataScope = [
+  {
+    repeatId: "r",
+    alias: "Data",
+    collectionPath: "data.lines",
+    modelPath: "data.lines",
+    sourceId: "orders",
+  },
+];
+const exactRootWins = mod.resolveScopedPath(ir, "data.id", aliasDataScope);
+check(
+  "exact source root resolves when the alias differs in case",
+  exactRootWins?.sourceId === "orders" && exactRootWins.modelPath === "data.id",
+  exactRootWins?.modelPath
+);
+const exactAliasData = mod.resolveScopedPath(ir, "Data.id", aliasDataScope);
+check(
+  "exact scope alias resolves when the root differs in case",
+  exactAliasData?.sourceId === "orders" &&
+    exactAliasData.modelPath === "data.lines.id",
+  exactAliasData?.modelPath
+);
+const exactAliasScope = [
+  {
+    repeatId: "r",
+    alias: "data",
+    collectionPath: "Data.lines",
+    modelPath: "Data.lines",
+    sourceId: "orders",
+  },
+];
+const exactAliasWins = mod.resolveScopedPath(exactRootIr, "data.sku", exactAliasScope);
+check(
+  "exact scope alias resolves to a canonical model path",
+  exactAliasWins?.sourceId === "orders" &&
+    exactAliasWins.modelPath === "Data.lines.sku",
+  exactAliasWins?.modelPath
+);
+const exactRootExact = mod.resolveScopedPath(exactRootIr, "Data.sku", exactAliasScope);
+check(
+  "exact source root resolves when the alias differs in case",
+  exactRootExact?.sourceId === "orders" && exactRootExact.modelPath === "Data.sku",
+  exactRootExact?.modelPath
+);
+check(
+  "case-mismatched head across alias and root does not resolve",
+  mod.resolveScopedPath(
+    exactRootIr,
+    "DATA.sku",
+    [{ ...exactAliasScope[0], alias: "data" }]
+  ) === undefined
+);
+
 const unknown = structuredClone(ir);
 unknown.document.children[1].children[0].data.fieldPath = "sku";
 const unknownDiagnostics = mod.bindingDiagnostics(unknown);
@@ -334,6 +710,266 @@ delete modelLessInvalid.dataSources[0].model;
 check(
   "model-less documents are untouched by binding diagnostics",
   eq(mod.bindingDiagnostics(modelLessInvalid), [])
+);
+
+// Extended path-bearing constructs: dynamic runs, images, visual defs, group
+// keys and totals (including resetOn) resolve exactly in their scoped context;
+// non-model paths (parameters/formulas/expressions) are never flagged.
+const rich = structuredClone(ir);
+const richLines = rich.document.children.find((child) => child.id === "linesRepeat");
+rich.document.children.push({
+  id: "runsText",
+  kind: "text",
+  runs: [
+    { fieldPath: "data.customer.name" },
+    { fieldPath: "data.customer.nope" },
+    { fieldPath: "?Title" },
+    { fieldPath: "@Fx" },
+    { expr: { lang: "rhai", source: "1 + 1" } },
+  ],
+});
+richLines.children.push({
+  id: "runsInside",
+  kind: "text",
+  runs: [
+    { fieldPath: "line.sku" },
+    { fieldPath: "line.nope" },
+    { fieldPath: "?Title" },
+    { fieldPath: "@Fx" },
+    { expr: { lang: "rhai", source: 'field("line.qty")' } },
+  ],
+});
+richLines.children.push({
+  id: "blob",
+  kind: "image",
+  image: { path: "line.sku" },
+});
+richLines.children.push({
+  id: "gaugeValid",
+  kind: "gauge",
+  gauge: { kind: "arc", valuePath: "line.qty", min: 0, max: 100 },
+});
+richLines.children.push({
+  id: "gaugeBad",
+  kind: "gauge",
+  gauge: { kind: "arc", valuePath: "line.nope", min: 0, max: 100 },
+});
+richLines.repeat.groups = [
+  { id: "g-valid", keyPath: "line.sku", sortDir: "asc" },
+  { id: "g-bare", keyPath: "sku", sortDir: "asc" },
+  { id: "g-bad", keyPath: "line.nope", sortDir: "asc" },
+];
+rich.document.children.push({
+  id: "pivot",
+  kind: "crosstab",
+  crosstab: {
+    rowKeyPath: "line.sku",
+    colKeyPath: "line.qty",
+    measurePath: "line.qty",
+    agg: "sum",
+    rowKeys: ["line.sku", "line.nope"],
+    colKeys: ["line.qty"],
+  },
+});
+rich.document.children.push({
+  id: "chart",
+  kind: "chart",
+  chart: {
+    kind: "bar",
+    categoryPath: "sku",
+    series: [
+      { path: "line.qty", agg: "sum" },
+      { path: "line.nope", agg: "sum" },
+    ],
+  },
+});
+rich.document.children.push({
+  id: "spark",
+  kind: "sparkline",
+  sparkline: {
+    kind: "line",
+    categoryPath: "line.sku",
+    valuePath: "line.nope",
+    agg: "sum",
+  },
+});
+rich.document.children.push({
+  id: "mapGood",
+  kind: "map",
+  map: {
+    regionsPath: "data.lines",
+    namePath: "line.sku",
+    valuePath: "line.qty",
+    geometryPath: "line.sku",
+  },
+});
+rich.document.children.push({
+  id: "mapBad",
+  kind: "map",
+  map: {
+    regionsPath: "data.nope",
+    namePath: "line.sku",
+    valuePath: "line.qty",
+    geometryPath: "line.nope",
+  },
+});
+rich.totals = [
+  { id: "tValid", kind: "sum", fieldPath: "line.qty", scope: "report" },
+  { id: "tBare", kind: "sum", fieldPath: "qty", scope: "report" },
+  { id: "tBad", kind: "sum", fieldPath: "line.nope", scope: "report" },
+  {
+    id: "tResetValid",
+    kind: "sum",
+    fieldPath: "line.qty",
+    scope: "group",
+    resetOn: "line.sku",
+  },
+  {
+    id: "tResetBad",
+    kind: "sum",
+    fieldPath: "line.qty",
+    scope: "group",
+    resetOn: "line.nope",
+  },
+  { id: "tParam", kind: "sum", fieldPath: "?Param", scope: "report" },
+];
+const richChildIndex = (id) =>
+  rich.document.children.findIndex((child) => child.id === id);
+const richLinesIndex = richChildIndex("linesRepeat");
+const richLinesChildIndex = (id) =>
+  richLines.children.findIndex((child) => child.id === id);
+const expectedRichDiagnostics = [
+  {
+    nodeId: "runsText",
+    path: `/document/children/${richChildIndex("runsText")}/runs/1/fieldPath`,
+    fieldPath: "data.customer.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "runsInside",
+    path: `/document/children/${richLinesIndex}/children/${richLinesChildIndex("runsInside")}/runs/1/fieldPath`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "gaugeBad",
+    path: `/document/children/${richLinesIndex}/children/${richLinesChildIndex("gaugeBad")}/gauge/valuePath`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "linesRepeat",
+    path: `/document/children/${richLinesIndex}/repeat/groups/2/keyPath`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "pivot",
+    path: `/document/children/${richChildIndex("pivot")}/crosstab/rowKeys/1`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "chart",
+    path: `/document/children/${richChildIndex("chart")}/chart/series/1/path`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "spark",
+    path: `/document/children/${richChildIndex("spark")}/sparkline/valuePath`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: "mapBad",
+    path: `/document/children/${richChildIndex("mapBad")}/map/regionsPath`,
+    fieldPath: "data.nope",
+    code: "binding.collectionUnknown",
+  },
+  {
+    nodeId: "mapBad",
+    path: `/document/children/${richChildIndex("mapBad")}/map/geometryPath`,
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: undefined,
+    path: "/totals/2/fieldPath",
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+  {
+    nodeId: undefined,
+    path: "/totals/4/resetOn",
+    fieldPath: "line.nope",
+    code: "binding.pathUnknown",
+  },
+];
+const richDiagnostics = mod.bindingDiagnostics(rich);
+check(
+  "extended path diagnostics report exactly the invalid bindings",
+  richDiagnostics.length === expectedRichDiagnostics.length &&
+    expectedRichDiagnostics.every((expected) =>
+      richDiagnostics.some(
+        (entry) =>
+          entry.nodeId === expected.nodeId &&
+          entry.path === expected.path &&
+          entry.fieldPath === expected.fieldPath &&
+          entry.code === expected.code
+      )
+    ),
+  JSON.stringify(richDiagnostics)
+);
+
+const indexIr = {
+  schemaVersion: "2",
+  layout: "flow",
+  meta: { name: "numeric index" },
+  pageSetup: {
+    size: "A4",
+    margins: { top: 20, right: 20, bottom: 20, left: 20 },
+  },
+  dataSources: [{ id: "orders", kind: "json", model: rootArrayModel }],
+  fields: [],
+  document: {
+    id: "root",
+    kind: "section",
+    children: [
+      { id: "idxField", kind: "field", data: { fieldPath: "data.0.col" } },
+      { id: "idxD022", kind: "field", data: { fieldPath: "data.col" } },
+      { id: "idxBad", kind: "field", data: { fieldPath: "data.0.nope" } },
+      { id: "idxCase", kind: "field", data: { fieldPath: "DATA.0.col" } },
+    ],
+  },
+  totals: [],
+  losses: [],
+  decisions: [],
+};
+check(
+  "scoped root array numeric path resolves to the canonical model path",
+  mod.resolveScopedPath(indexIr, "data.0.col", [])?.sourceId === "orders" &&
+    mod.resolveScopedPath(indexIr, "data.0.col", [])?.modelPath === "data.0.col"
+);
+const indexDiagnostics = mod.bindingDiagnostics(indexIr);
+check(
+  "numeric index bindings validate exactly and reject bad paths/case",
+  indexDiagnostics.length === 2 &&
+    indexDiagnostics.some(
+      (entry) =>
+        entry.nodeId === "idxBad" &&
+        entry.path === "/document/children/2/data/fieldPath" &&
+        entry.fieldPath === "data.0.nope" &&
+        entry.code === "binding.pathUnknown"
+    ) &&
+    indexDiagnostics.some(
+      (entry) =>
+        entry.nodeId === "idxCase" &&
+        entry.path === "/document/children/3/data/fieldPath" &&
+        entry.fieldPath === "DATA.0.col" &&
+        entry.code === "binding.pathUnknown"
+    ),
+  JSON.stringify(indexDiagnostics)
 );
 
 // ── insertion plans ─────────────────────────────────────────────────────────

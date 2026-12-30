@@ -3,7 +3,7 @@
 //! The data is derived from the declared fields and the loop sources — the
 //! neutral [`ExportDocument`] carries both shapes for v1 and v2 documents.
 
-use crate::document::ExportDocument;
+use crate::document::{ExportDocument, path_after_prefix, split_first_row_path};
 use rpt_core::{FieldType, ProjectIr};
 use serde_json::{Map, Value};
 
@@ -60,33 +60,78 @@ pub fn sample_data_for(document: &ExportDocument) -> Map<String, Value> {
         .map(|repeat| repeat.alias.as_str())
         .filter(|alias| !alias.is_empty())
         .collect();
+    let resolved_paths = document.resolved_binding_paths();
+    let mut first_row_prefixes: Vec<&str> = Vec::new();
+    for path in &resolved_paths {
+        if let Some((prefix, _)) = split_first_row_path(path)
+            && !first_row_prefixes.contains(&prefix)
+        {
+            first_row_prefixes.push(prefix);
+        }
+    }
 
     for field in &document.fields {
-        let first = field.path.split('.').next().unwrap_or("");
-        if first.is_empty() || repeat_aliases.contains(&first) {
+        if field.is_formula() {
             continue;
         }
-        set_path(
-            &mut data,
-            &field.path,
-            value_for(field.kind, field.label.as_deref(), 1),
-        );
+        let first = field
+            .path
+            .split_once('.')
+            .map_or(field.path.as_str(), |(head, _)| head);
+        let repeat_scoped = document.repeats.iter().any(|repeat| {
+            path_after_prefix(&field.path, &repeat.alias).is_some()
+                || path_after_prefix(&field.path, &repeat.collection_path).is_some()
+        });
+        if first.is_empty() || repeat_aliases.contains(&first) || repeat_scoped {
+            continue;
+        }
+        // Root keys mirror the exact paths the templates emit (case-sensitive,
+        // no canonicalization): fresh Crystal bindings use the declared model
+        // root, legacy bindings keep the authored path, RDL keeps `Name`.
+        let mut keys: Vec<&str> = Vec::new();
+        for path in &resolved_paths {
+            if split_first_row_path(path).is_some() {
+                continue;
+            }
+            let head = path.split_once('.').map_or(path.as_str(), |(head, _)| head);
+            if repeat_aliases.contains(&head) {
+                continue;
+            }
+            if (field.path == *path || field.model_path.as_deref() == Some(path.as_str()))
+                && !keys.contains(&path.as_str())
+            {
+                keys.push(path.as_str());
+            }
+        }
+        if keys.is_empty() {
+            // Unbound catalog field: keep the declared model path when present
+            // (never case-folding the authored path).
+            keys.push(field.model_path.as_deref().unwrap_or(field.path.as_str()));
+        }
+        let value = value_for(field.kind, field.label.as_deref(), 1);
+        for key in keys {
+            set_path(&mut data, key, value.clone());
+        }
     }
 
     for repeat in &document.repeats {
         if repeat.collection_path.is_empty() || repeat.alias.is_empty() {
             continue;
         }
-        let prefix = format!("{}.", repeat.alias);
         let rows: Vec<Value> = [1, 2]
             .iter()
             .map(|iteration| {
                 let mut row = Map::new();
                 for field in &document.fields {
-                    if field.path.starts_with(&prefix) {
+                    if field.is_formula() {
+                        continue;
+                    }
+                    let rest = path_after_prefix(&field.path, &repeat.alias)
+                        .or_else(|| path_after_prefix(&field.path, &repeat.collection_path));
+                    if let Some(rest) = rest {
                         set_path(
                             &mut row,
-                            &field.path[prefix.len()..],
+                            rest,
                             value_for(field.kind, field.label.as_deref(), *iteration),
                         );
                     }
@@ -94,7 +139,13 @@ pub fn sample_data_for(document: &ExportDocument) -> Map<String, Value> {
                 Value::Object(row)
             })
             .collect();
-        set_path(&mut data, &repeat.collection_path, Value::Array(rows));
+        let rows = Value::Array(rows);
+        set_path(&mut data, &repeat.collection_path, rows.clone());
+        if repeat.alias != repeat.collection_path
+            && first_row_prefixes.contains(&repeat.alias.as_str())
+        {
+            set_path(&mut data, &repeat.alias, rows);
+        }
     }
 
     data

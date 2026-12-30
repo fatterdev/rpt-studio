@@ -578,3 +578,75 @@ fn v2_nested_relation_paths_and_parameters_execute() {
     assert!(html.contains("Milan"), "{html}");
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
+
+#[test]
+fn canonical_root_binding_uses_exact_model_path_for_formatting() {
+    // D023: the engine is case-sensitive; a Crystal-style canonical root
+    // binding equals fields[].modelPath while fields[].path stays alias-scoped.
+    // Formatting must still find the format by exact modelPath equality.
+    let ir = json!({
+        "schemaVersion": "2",
+        "layout": "flow",
+        "meta": { "name": "Format root" },
+        "pageSetup": { "size": "A4", "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 } },
+        "dataSources": [{
+            "id": "sp_Source",
+            "kind": "sql",
+            "model": {
+                "version": 1,
+                "root": { "name": "sp_Source", "kind": "array", "item": {
+                    "name": "row", "kind": "object",
+                    "children": [{ "name": "Amount", "kind": "number" }]
+                } }
+            }
+        }],
+        "fields": [{
+            "path": "sp_source.Amount",
+            "type": "number",
+            "sourceId": "sp_Source",
+            "modelPath": "sp_Source.Amount",
+            "format": { "kind": "number", "pattern": "#,##0.00" }
+        }],
+        "document": {
+            "id": "root", "kind": "section",
+            "children": [{
+                "id": "amount", "kind": "field",
+                "data": { "fieldPath": "sp_Source.Amount" }
+            }]
+        },
+        "totals": [], "losses": [], "decisions": []
+    });
+    let template = RuntimeTemplate::from_json_value(ir, &BTreeMap::new()).expect("valid v2");
+    let out = render_template_to_html(
+        &template,
+        &json!({ "sp_Source": [{ "Amount": 1234.5 }] }),
+        &Default::default(),
+    )
+    .expect("renders");
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(out.html.contains("1,234.50"), "{}", out.html);
+    // A case mismatch is not folded by the exact engine.
+    let mismatch = RuntimeTemplate::from_json_value(
+        json!({
+            "schemaVersion": "2", "layout": "flow", "meta": { "name": "m" },
+            "pageSetup": { "size": "A4", "margins": { "top": 10, "right": 10, "bottom": 10, "left": 10 } },
+            "dataSources": [], "fields": [],
+            "document": { "id": "root", "kind": "section", "children": [
+                { "id": "f", "kind": "field", "data": { "fieldPath": "sp_Source.Amount" } }
+            ] }, "totals": [], "losses": [], "decisions": []
+        }),
+        &BTreeMap::new(),
+    );
+    let template = mismatch.expect("valid v2");
+    let out = render_template_to_html(
+        &template,
+        &json!({ "sp_source": [{ "amount": 1234.5 }] }),
+        &Default::default(),
+    )
+    .expect("renders");
+    assert!(
+        !out.html.contains("1234.5") && !out.html.contains("1,234.50"),
+        "{}",
+        out.html
+    );
+}

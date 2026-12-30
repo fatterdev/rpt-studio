@@ -98,6 +98,7 @@ impl DataSources {
             kind: kind.to_string(),
             description,
             query,
+            model_ref: None,
             model: None,
         });
         id

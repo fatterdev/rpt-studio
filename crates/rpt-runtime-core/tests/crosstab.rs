@@ -140,6 +140,150 @@ fn html(ir: &ProjectIr, data: Value) -> RenderResult {
 }
 
 #[test]
+fn crosstab_requires_exact_collection_and_row_keys() {
+    let ir = base_ir(Layout::Flow);
+    let mismatched = html(
+        &ir,
+        json!({
+            "SALES": [
+                { "Region": "West", "Quarter": "Q1", "Amount": 10 },
+                { "Region": "East", "Quarter": "Q1", "Amount": 20 }
+            ]
+        }),
+    );
+    assert!(
+        mismatched
+            .errors
+            .iter()
+            .any(|e| e.code == rpt_runtime_core::codes::CROSSTAB_FAILED),
+        "{:?}",
+        mismatched.errors
+    );
+    assert!(
+        !mismatched.html.contains("<td>West</td>"),
+        "{}",
+        mismatched.html
+    );
+
+    let exact = html(
+        &ir,
+        json!({
+            "Sales": [
+                { "region": "West", "quarter": "Q1", "amount": 10 },
+                { "region": "East", "quarter": "Q1", "amount": 20 }
+            ]
+        }),
+    );
+    assert!(exact.ok, "{:?}", exact.errors);
+    assert!(exact.html.contains("<td>West</td>"), "{}", exact.html);
+    assert!(exact.html.contains("<td>East</td>"), "{}", exact.html);
+    assert!(exact.html.contains("<td>30</td>"), "{}", exact.html);
+
+    // A case variant alongside the exact collection key is ignored.
+    let variant = html(
+        &ir,
+        json!({
+            "Sales": [{ "region": "West", "quarter": "Q1", "amount": 10 }],
+            "sales": [{ "region": "East", "quarter": "Q1", "amount": 20 }]
+        }),
+    );
+    assert!(variant.ok, "{:?}", variant.errors);
+    assert!(variant.html.contains("<td>West</td>"), "{}", variant.html);
+    assert!(!variant.html.contains("<td>East</td>"), "{}", variant.html);
+}
+
+#[test]
+fn crosstab_dotted_collection_path_resolves_nested_rows() {
+    let mut ir = base_ir(Layout::Flow);
+    ir.repeats[0].collection_path = "invoice.lines".to_string();
+    let result = html(
+        &ir,
+        json!({
+            "invoice": {
+                "lines": [
+                    { "region": "West", "quarter": "Q1", "amount": 10 },
+                    { "region": "East", "quarter": "Q1", "amount": 20 },
+                    { "region": "West", "quarter": "Q1", "amount": 5 }
+                ]
+            }
+        }),
+    );
+    assert!(result.ok, "{:?}", result.errors);
+    assert!(result.html.contains("<td>West</td>"), "{}", result.html);
+    assert!(result.html.contains("<td>East</td>"), "{}", result.html);
+    assert!(result.html.contains("<td>15</td>"), "{}", result.html);
+    assert!(result.html.contains("<td>35</td>"), "{}", result.html);
+}
+
+#[test]
+fn crosstab_repeat_alias_head_requires_exact_case() {
+    let mut ir = base_ir(Layout::Flow);
+    ir.repeats[0].alias = "line".to_string();
+    ir.document
+        .children
+        .as_mut()
+        .unwrap()
+        .push(Node::repeat("otherLines", Vec::new()).unwrap());
+    ir.repeats.push(Repeat {
+        node_id: NodeId::new("otherLines").unwrap(),
+        collection_path: "Other".to_string(),
+        alias: "LINE".to_string(),
+        groups: Vec::new(),
+        filter: None,
+    });
+    let pivot = ir
+        .document
+        .children
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n.id.as_str() == "pivot")
+        .unwrap();
+    let def = pivot.crosstab.as_mut().unwrap();
+    def.row_key_path = "Line.region".to_string();
+    def.col_key_path = "Line.quarter".to_string();
+    def.measure_path = "Line.amount".to_string();
+    ir.validate().expect("crosstab fixture validates");
+    let data = json!({
+        "Sales": [{ "region": "West", "quarter": "Q1", "amount": 10 }],
+        "Other": [{ "region": "East", "quarter": "Q1", "amount": 20 }]
+    });
+    // `Line` matches neither `line` nor `LINE` exactly: no row key resolves.
+    let mismatched = html(&ir, data.clone());
+    assert!(mismatched.ok, "{:?}", mismatched.errors);
+    assert!(
+        !mismatched.html.contains("<td>West</td>"),
+        "{}",
+        mismatched.html
+    );
+    assert!(
+        !mismatched.html.contains("<td>East</td>"),
+        "{}",
+        mismatched.html
+    );
+
+    // The exact alias resolves the repeat it names.
+    let pivot = ir
+        .document
+        .children
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n.id.as_str() == "pivot")
+        .unwrap();
+    let def = pivot.crosstab.as_mut().unwrap();
+    def.row_key_path = "line.region".to_string();
+    def.col_key_path = "line.quarter".to_string();
+    def.measure_path = "line.amount".to_string();
+    ir.validate().expect("crosstab fixture validates");
+    let exact = html(&ir, data);
+    assert!(exact.ok, "{:?}", exact.errors);
+    assert!(exact.html.contains("<td>West</td>"), "{}", exact.html);
+    assert!(exact.html.contains("<td>10</td>"), "{}", exact.html);
+    assert!(!exact.html.contains("<td>East</td>"), "{}", exact.html);
+}
+
+#[test]
 fn flow_html_renders_the_dense_matrix_with_totals() {
     let ir = base_ir(Layout::Flow);
     let result = html(&ir, data());

@@ -638,6 +638,33 @@ export function lossStatusHelp(
       );
 }
 
+const OUT_OF_SCOPE_REASON_PREFIXES = [
+  "hostdata",
+  "fontlicense",
+  "foreignruntime",
+  "nativelibrary",
+];
+
+/**
+ * Picks the field that carries the closed OutOfScope reason prefix. New
+ * importers put `<reason>: <detail>` in `message`; legacy entries may carry the
+ * bare reason in `payload`. A blank or unrelated payload must not hide a
+ * valid message.
+ */
+export function lossOutOfScopeReasonSource(entry: {
+  payload?: string;
+  message?: string;
+}): string | undefined {
+  for (const candidate of [entry.message, entry.payload]) {
+    const text = (candidate ?? "").trim();
+    const lower = text.toLowerCase();
+    if (text && OUT_OF_SCOPE_REASON_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+      return text;
+    }
+  }
+  return entry.payload ?? entry.message;
+}
+
 /** The closed OutOfScope reasons (D014) in plain language. */
 export function lossOutOfScopeReason(
   payload: string | undefined,
@@ -647,8 +674,8 @@ export function lossOutOfScopeReason(
   if (text.startsWith("hostdata")) {
     return pick(
       locale,
-      "The data comes from your host application or database. rpt-studio renders the data it is given; it never connects to a database.",
-      "I dati provengono dall'applicazione host o dal database. rpt-studio disegna i dati che riceve; non si collega mai a un database."
+      "The data, query and connection stay with your host application. rpt-studio maps the declared shape to the neutral data model and renders the data supplied at runtime; it never connects to a database.",
+      "I dati, la query e la connessione restano nell'applicazione host. rpt-studio mappa la struttura dichiarata sul modello dati neutro e disegna i dati forniti a runtime; non si collega mai a un database."
     );
   }
   if (text.startsWith("fontlicense")) {

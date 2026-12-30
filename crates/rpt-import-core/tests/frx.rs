@@ -830,3 +830,363 @@ fn group_band_content_binds_the_loop_alias() {
         "the footer binds the paired data band's loop alias"
     );
 }
+
+#[test]
+fn mixed_case_source_and_field_refs_canonicalize_to_declared_case() {
+    // FastReport resolves data source aliases, columns, parameters and totals
+    // case-insensitively (`Dictionary.FindByAlias` / `ColumnCollection.FindByAlias`
+    // compare ignoring case; `Report.cachedDataItems` uses an ignore-case table).
+    // The importer canonicalizes every reference to the declared case at import
+    // so the case-sensitive IR engine resolves it exactly.
+    let xml = wrap(
+        r#"<Dictionary>
+          <TableDataSource Name="Customers" Enabled="true">
+            <Column Name="CompanyName" DataType="System.String"/>
+            <Column Name="Units" DataType="System.Int32"/>
+            <Column Name="Paid" DataType="System.Boolean"/>
+          </TableDataSource>
+          <Parameter Name="Title" DataType="System.String"/>
+          <Total Name="TotalUnits" TotalType="Sum" Expression="[customers.units]" Evaluator="Data1"/>
+        </Dictionary>
+        <ReportPage Name="Page1">
+          <ReportTitleBand Name="TitleBand" Height="10">
+            <TextObject Name="RootRef" Text="[customers.companyname]"/>
+          </ReportTitleBand>
+          <GroupHeaderBand Name="GroupHeader1" Height="10" Condition="[CUSTOMERS.companyname]">
+            <TextObject Name="GroupText" Text="[customers.companyname]"/>
+          </GroupHeaderBand>
+          <DataBand Name="Data1" Height="10" DataSource="customers">
+            <TextObject Name="TextName" Text="[CUSTOMERS.companyname]"/>
+            <TextObject Name="TextUnits" Text="[Customers.UNITS]"/>
+            <TextObject Name="TextParam" Text="[title]"/>
+            <TextObject Name="TextTotal" Text="[totalunits]"/>
+            <CheckBoxObject Name="CB" Text="[customers.paid]"/>
+            <TextObject Name="TextGhost" Text="[customers.ghost]"/>
+          </DataBand>
+          <GroupFooterBand Name="GroupFooter1" Height="10"/>
+        </ReportPage>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("data band repeat");
+    assert_eq!(repeat.collection_path, "Customers");
+    assert_eq!(repeat.alias, "customers");
+    assert_eq!(repeat.groups.len(), 1);
+    assert_eq!(repeat.groups[0].key_path, "Customers.CompanyName");
+    // Root-scope reference uses the declared model root; repeat-scoped
+    // references use the loop alias, both with declared column case.
+    assert_eq!(
+        common::node_data_path(&out.ir, "RootRef"),
+        Some("Customers.CompanyName")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "TextName"),
+        Some("customers.CompanyName")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "TextUnits"),
+        Some("customers.Units")
+    );
+    assert_eq!(common::node_data_path(&out.ir, "TextParam"), Some("?Title"));
+    assert_eq!(
+        common::node_data_path(&out.ir, "CB"),
+        Some("customers.Paid")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "TextGhost"),
+        Some("customers.ghost")
+    );
+    let group = repeat.groups[0].header.as_ref().expect("group header");
+    assert_eq!(
+        common::node_data_paths(group),
+        vec!["customers.CompanyName"]
+    );
+    // Totals canonicalize the lowercase definition expression and the lowercase
+    // usage token hits the declared TotalUnits.
+    assert_eq!(out.ir.totals.len(), 1, "{:?}", out.ir.totals);
+    assert_eq!(out.ir.totals[0].kind, rpt_core::TotalKind::Sum);
+    assert_eq!(out.ir.totals[0].field_path, "Customers.Units");
+    let display = common::total_displays(&out.ir, &out.ir.totals[0].id);
+    assert_eq!(display.len(), 1, "{:?}", out.ir.totals);
+    assert!(losses_of(&out, "loss.total.definitions").is_empty());
+    assert!(losses_of(&out, "loss.total.summary").is_empty());
+    // One catalog entry per declared column with declared case, sourceId and
+    // modelPath; the root reference shares the projected alias entry.
+    for (path, source_id, model_path, kind) in [
+        (
+            "customers.CompanyName",
+            "Customers",
+            "Customers.CompanyName",
+            FieldType::String,
+        ),
+        (
+            "customers.Units",
+            "Customers",
+            "Customers.Units",
+            FieldType::Number,
+        ),
+        (
+            "customers.Paid",
+            "Customers",
+            "Customers.Paid",
+            FieldType::Boolean,
+        ),
+        (
+            "customers.ghost",
+            "Customers",
+            "Customers.ghost",
+            FieldType::String,
+        ),
+    ] {
+        let entries: Vec<_> = out
+            .ir
+            .fields
+            .iter()
+            .filter(|field| field.path.eq_ignore_ascii_case(path))
+            .collect();
+        assert_eq!(entries.len(), 1, "{path}: {:?}", out.ir.fields);
+        let field = entries[0];
+        assert_eq!(field.path, path);
+        assert_eq!(field.kind, kind, "{path}");
+        assert_eq!(field.source_id.as_deref(), Some(source_id), "{path}");
+        assert_eq!(field.model_path.as_deref(), Some(model_path), "{path}");
+    }
+    let param = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "?Title")
+        .expect("parameter field");
+    assert_eq!(param.kind, FieldType::String);
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Customers")
+        .expect("declared source");
+    assert_eq!(source.model.as_ref().expect("model").root.name, "Customers");
+}
+
+#[test]
+fn case_only_ambiguous_columns_are_never_guessed() {
+    let xml = wrap(
+        r#"<Dictionary>
+          <TableDataSource Name="Items" Enabled="true">
+            <Column Name="Qty" DataType="System.Int32"/>
+            <Column Name="QTY" DataType="System.String"/>
+          </TableDataSource>
+        </Dictionary>
+        <ReportPage Name="Page1">
+          <DataBand Name="Data1" Height="10" DataSource="items">
+            <TextObject Name="ExactQty" Text="[Items.Qty]"/>
+            <TextObject Name="ExactUpper" Text="[ITEMS.QTY]"/>
+            <TextObject Name="Ambiguous" Text="[items.qty]"/>
+          </DataBand>
+        </ReportPage>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("data band repeat");
+    assert_eq!(repeat.collection_path, "Items");
+    assert_eq!(repeat.alias, "items");
+    // Exact spellings win (case-sensitive first); the case-only ambiguous
+    // reference keeps its raw spelling and stays unbound to a source column.
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactQty"),
+        Some("items.Qty")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "ExactUpper"),
+        Some("items.QTY")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "Ambiguous"),
+        Some("items.qty")
+    );
+    let declared_qty = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "items.Qty")
+        .expect("Qty declared field");
+    assert_eq!(declared_qty.kind, FieldType::Number);
+    assert_eq!(declared_qty.source_id.as_deref(), Some("Items"));
+    assert_eq!(declared_qty.model_path.as_deref(), Some("Items.Qty"));
+    let declared_upper = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "items.QTY")
+        .expect("QTY declared field");
+    assert_eq!(declared_upper.kind, FieldType::String);
+    assert_eq!(declared_upper.source_id.as_deref(), Some("Items"));
+    assert_eq!(declared_upper.model_path.as_deref(), Some("Items.QTY"));
+    let ambiguous = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "items.qty")
+        .expect("ambiguous usage entry");
+    assert_eq!(ambiguous.kind, FieldType::String);
+    assert_eq!(ambiguous.source_id, None);
+    assert_eq!(ambiguous.model_path, None);
+    // The unresolved ambiguous reference emits a typed decode diagnostic.
+    let diagnostics: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "decode.field-ambiguous")
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{:?}", out.diagnostics);
+    assert_eq!(diagnostics[0].source_ref, "items.qty");
+    assert!(
+        diagnostics[0].message.contains("only by case"),
+        "{:?}",
+        diagnostics[0]
+    );
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "Items")
+        .expect("declared source");
+    let columns: Vec<&str> = source
+        .model
+        .as_ref()
+        .expect("model")
+        .root
+        .item
+        .as_ref()
+        .expect("row item")
+        .children
+        .as_ref()
+        .expect("columns")
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect();
+    assert_eq!(columns, vec!["Qty", "QTY"]);
+}
+
+#[test]
+fn case_only_ambiguous_data_sources_are_never_guessed() {
+    let xml = wrap(
+        r#"<Dictionary>
+          <TableDataSource Name="Data" Enabled="true">
+            <Column Name="Name" DataType="System.String"/>
+          </TableDataSource>
+          <TableDataSource Name="data" Enabled="true">
+            <Column Name="Name" DataType="System.String"/>
+          </TableDataSource>
+        </Dictionary>
+        <ReportPage Name="Page1">
+          <DataBand Name="Data1" Height="10" DataSource="DATA">
+            <TextObject Name="T" Text="[DATA.Name]"/>
+          </DataBand>
+        </ReportPage>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    let repeat = common::first_repeat(&out.ir).expect("data band repeat");
+    // DATA matches neither source exactly and is case-only ambiguous between
+    // Data/data: it never binds either; the usage-declared source wins.
+    assert_eq!(repeat.collection_path, "DATA");
+    assert_ne!(repeat.collection_path, "Data");
+    assert_ne!(repeat.collection_path, "data");
+    assert_eq!(out.ir.data_sources.len(), 3);
+    assert!(out.ir.data_sources.iter().any(|source| source.id == "DATA"));
+}
+
+#[test]
+fn root_field_and_total_formats_attach_through_catalog_keys() {
+    // Root-scope node bindings use the declared model root (`Customers.Amount`)
+    // while the catalog field key is the loop-alias form (`customers.Amount`);
+    // a total fieldPath is `Customers.Units` and may have no prior binding.
+    // attach_format resolves both to the catalog field so the display format
+    // is not silently dropped.
+    let xml = wrap(
+        r##"<Dictionary>
+          <TableDataSource Name="Customers" Enabled="true">
+            <Column Name="Amount" DataType="System.Decimal"/>
+            <Column Name="Units" DataType="System.Int32"/>
+          </TableDataSource>
+        </Dictionary>
+        <ReportPage Name="Page1">
+          <ReportTitleBand Name="TitleBand" Height="10">
+            <TextObject Name="RootFmt" Text="[customers.amount]" Format="#,##0.00"/>
+            <TextObject Name="TotalFmt" Text="[Sum([customers.units])]" Format="0.00"/>
+          </ReportTitleBand>
+        </ReportPage>"##,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(
+        common::node_data_path(&out.ir, "RootFmt"),
+        Some("Customers.Amount")
+    );
+    let amount = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "customers.Amount")
+        .expect("Amount catalog field");
+    let amount_format = amount.format.as_ref().expect("root field format attached");
+    assert_eq!(amount_format.kind, rpt_core::v2::FormatKind::Number);
+    assert_eq!(amount_format.pattern, "#,##0.00");
+    let units = out
+        .ir
+        .fields
+        .iter()
+        .find(|field| field.path == "customers.Units")
+        .expect("Units catalog field");
+    let units_format = units.format.as_ref().expect("total format attached");
+    assert_eq!(units_format.kind, rpt_core::v2::FormatKind::Number);
+    assert_eq!(units_format.pattern, "0.00");
+    assert_eq!(out.ir.totals.len(), 1, "{:?}", out.ir.totals);
+    assert_eq!(out.ir.totals[0].field_path, "Customers.Units");
+    let display = common::total_displays(&out.ir, &out.ir.totals[0].id);
+    assert_eq!(display.len(), 1, "{:?}", out.ir.totals);
+    assert!(losses_of(&out, "loss.format.patterns").is_empty());
+}
+
+#[test]
+fn on_demand_source_upgrades_earlier_unresolved_field() {
+    // A root reference before the source is declared creates an unresolved
+    // catalog entry (`ghost.Name`, no sourceId/modelPath). When a later data
+    // band declares the `ghost` source on demand, the canonical projected
+    // entry replaces it in place instead of leaving the unresolved entry.
+    let xml = wrap(
+        r#"<ReportPage Name="Page1">
+          <ReportTitleBand Name="TitleBand" Height="10">
+            <TextObject Name="RootRef" Text="[ghost.Name]"/>
+          </ReportTitleBand>
+          <DataBand Name="Data1" Height="10" DataSource="ghost">
+            <TextObject Name="DetailRef" Text="[ghost.Name]"/>
+          </DataBand>
+        </ReportPage>"#,
+    );
+    let out = import(&xml);
+    common::validate(&out.ir);
+    assert_eq!(
+        common::node_data_path(&out.ir, "RootRef"),
+        Some("ghost.Name")
+    );
+    assert_eq!(
+        common::node_data_path(&out.ir, "DetailRef"),
+        Some("ghost.Name")
+    );
+    let entries: Vec<_> = out
+        .ir
+        .fields
+        .iter()
+        .filter(|field| field.path == "ghost.Name")
+        .collect();
+    assert_eq!(entries.len(), 1, "{:?}", out.ir.fields);
+    assert_eq!(entries[0].source_id.as_deref(), Some("ghost"));
+    assert_eq!(entries[0].model_path.as_deref(), Some("ghost.Name"));
+    let source = out
+        .ir
+        .data_sources
+        .iter()
+        .find(|source| source.id == "ghost")
+        .expect("on-demand source");
+    assert_eq!(source.model.as_ref().expect("model").root.name, "ghost");
+}

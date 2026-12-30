@@ -18,7 +18,7 @@ export type ProblemNode = ProblemGroup | ({ kind: "problem" } & ProblemItem);
 // Native Problems tree (D017 / WP30): the live document is validated through
 // the v2 core on every IR change; errors and warnings are grouped, a click
 // selects the hinted block in the canvas (the same `selectBlock` route the
-// Outline and the Data & bindings view use).
+// Outline and the Bindings view use).
 export class ProblemsTreeProvider implements vscode.TreeDataProvider<ProblemNode> {
   private readonly emitter = new vscode.EventEmitter<ProblemNode | undefined | void>();
   readonly onDidChangeTreeData = this.emitter.event;

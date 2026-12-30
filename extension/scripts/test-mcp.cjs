@@ -1,5 +1,5 @@
 // WP22 MCP stdio test: spawns the bundled server and speaks newline-delimited
-// JSON-RPC 2.0. Covers the seven tools, the resources, the semantic view, the
+// JSON-RPC 2.0. Covers the eight tools, the resources, the semantic view, the
 // grid precedence, the three reportset forms, ambiguity errors and the
 // one-canonical-form / ledger-never-packed rules.
 //
@@ -194,9 +194,10 @@ async function main() {
     const tools = await client.request("tools/list");
     const toolNames = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
     check(
-      "tools/list has the seven tools",
+      "tools/list has the eight tools",
       JSON.stringify(toolNames) ===
         JSON.stringify([
+          "assisted_import_report",
           "create_report",
           "declare_data_source",
           "import_data_model",
@@ -941,6 +942,48 @@ async function main() {
     );
 
     // ── one canonical form ─────────────────────────────────────────────────
+    console.log("assisted_import_report:");
+    const legacySourceDir = path.join(workspace, "legacy-sources");
+    fs.mkdirSync(legacySourceDir, { recursive: true });
+    fs.copyFileSync(
+      path.join(extRoot, "..", "samples", "rdl", "order-summary.rdl"),
+      path.join(legacySourceDir, "order-summary.rdl")
+    );
+    const assisted = await client.tool("assisted_import_report", {
+      sourcePath: "legacy-sources/order-summary.rdl",
+      id: "assisted-rdl",
+      provider: "heuristic",
+    });
+    check("assisted_import_report succeeds", !assisted.isError, assisted.text);
+    check(
+      "assisted import writes the file form and audit files",
+      fs.existsSync(path.join(workspace, "assisted-rdl", "assisted-rdl.rpts")) &&
+        fs.existsSync(path.join(workspace, "assisted-rdl", "loss-ledger.md")) &&
+        fs.existsSync(path.join(workspace, "assisted-rdl", "ai-import-report.json")) &&
+        !fs.existsSync(path.join(workspace, "assisted-rdl", "assisted-rdl.rptz"))
+    );
+    const assistedValid = await client.tool("validate_report", { id: "assisted-rdl" });
+    check("the assisted reportset validates", assistedValid.value?.ok === true, assistedValid.text);
+    const assistedAgain = await client.tool("assisted_import_report", {
+      sourcePath: "legacy-sources/order-summary.rdl",
+      id: "assisted-rdl",
+      provider: "heuristic",
+    });
+    check(
+      "assisted import refuses to overwrite by default",
+      assistedAgain.isError && /already exists/.test(assistedAgain.text),
+      assistedAgain.text
+    );
+    const assistedEscape = await client.tool("assisted_import_report", {
+      sourcePath: "../outside.rpt",
+      id: "outside",
+    });
+    check(
+      "assisted import rejects paths outside the workspace",
+      assistedEscape.isError && /inside the workspace/.test(assistedEscape.text),
+      assistedEscape.text
+    );
+
     console.log("one canonical form:");
     check(
       "file form: no .rptz beside the file form",

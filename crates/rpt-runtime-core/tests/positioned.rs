@@ -147,6 +147,62 @@ impl NodeEdit for Node {
 const DATA: Value = Value::Null;
 
 #[test]
+fn positioned_page_header_array_path_reads_first_row() {
+    let mut ir = overlapping_ir();
+    ir.fields.push(Field {
+        path: "sp_NoloVeicolo_Dettaglio.targa".to_string(),
+        kind: FieldType::String,
+        label: None,
+        format: None,
+        prompt: None,
+        default: None,
+        multi: None,
+    });
+    ir.bindings.push(Binding {
+        node_id: NodeId::new("headerTarga").unwrap(),
+        field_path: "sp_NoloVeicolo_Dettaglio.targa".to_string(),
+        expr: None,
+    });
+    let page_head = ir
+        .document
+        .children
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n.id.as_str() == "pageHead")
+        .unwrap();
+    page_head.children = Some(vec![framed(
+        node("headerTarga", NodeKind::Field),
+        frame(0.0, 0.0, 40.0, 5.0),
+    )]);
+    ir.validate().expect("positioned fixture validates");
+
+    let data = json!({
+        "name": "Ada",
+        "sp_NoloVeicolo_Dettaglio": [
+            { "targa": "AB123" },
+            { "targa": "CD456" }
+        ]
+    });
+    let out = render_to_html(&ir, &data, &RenderOptions::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(out.html.contains(">AB123</span>"), "{}", out.html);
+    assert!(!out.html.contains("CD456"), "{}", out.html);
+
+    let empty = json!({ "name": "Ada", "sp_NoloVeicolo_Dettaglio": [] });
+    let out = render_to_html(&ir, &empty, &RenderOptions::default()).unwrap();
+    assert!(out.ok, "{:?}", out.errors);
+    assert!(
+        out.warnings.iter().any(|w| {
+            w.code == rpt_runtime_core::codes::VALUE_MISSING && w.node_id == "headerTarga"
+        }),
+        "{:?}",
+        out.warnings
+    );
+}
+
+#[test]
 fn positioned_html_pages_and_frames() {
     let ir = overlapping_ir();
     let data = json!({ "name": "Ada" });

@@ -308,6 +308,11 @@ fn migrate_role(role: SectionRole) -> crate::v2::Role {
     match role {
         SectionRole::PageHeader => crate::v2::Role::PageHeader,
         SectionRole::PageFooter => crate::v2::Role::PageFooter,
+        SectionRole::ReportHeader => crate::v2::Role::ReportHeader,
+        SectionRole::ReportFooter => crate::v2::Role::ReportFooter,
+        SectionRole::GroupHeader => crate::v2::Role::GroupHeader,
+        SectionRole::GroupFooter => crate::v2::Role::GroupFooter,
+        SectionRole::Detail => crate::v2::Role::Detail,
     }
 }
 

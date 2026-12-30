@@ -41,13 +41,68 @@ check("no empty sidebar translations", Object.values(sidebar.SIDEBAR_COPY).every
 
 sidebar.setSidebarCopyLocale("en");
 check("English sidebar is the default", sidebar.tSidebar("emptyOutline") === "Open a reportset to see its structure.");
+check(
+  "English Bindings copy clarifies scope",
+  sidebar.tSidebar("refsScope").includes("fields") &&
+    sidebar.tSidebar("emptyRefs").includes("data sources")
+);
 sidebar.setSidebarCopyLocale("it-IT");
 check("Italian sidebar copy", sidebar.tSidebar("emptyOutline") === "Apri un reportset per vederne la struttura.");
+check(
+  "Italian Bindings copy clarifies scope",
+  sidebar.tSidebar("refsScope").includes("campi") &&
+    sidebar.tSidebar("emptyRefs").includes("origini dati")
+);
 check("Italian block name", sidebar.tBlockLabel("Field", "it") === "Campo");
 sidebar.setSidebarCopyLocale("en");
 check("explicit locale switch", sidebar.tSidebar("emptyOutline") === "Open a reportset to see its structure.");
 sidebar.setSidebarCopyLocale("it-IT");
 check("English block name", sidebar.tBlockLabel("Field", "en") === "Field");
+
+// ── Formulas tree copy ──────────────────────────────────────────────────────
+sidebar.setSidebarCopyLocale("en");
+check(
+  "English formulas groups",
+  sidebar.tSidebar("groupNamedFormulas") === "Named formulas" &&
+    sidebar.tSidebar("groupExpressionBindings") === "Expression bindings" &&
+    sidebar.tSidebar("groupUnresolvedFormulas") === "Unresolved formulas"
+);
+check(
+  "English formulas empty states",
+  sidebar.tSidebar("emptyFormulas").includes("reportset") &&
+    sidebar.tSidebar("noFormulas").includes("No formulas")
+);
+check(
+  "English unresolved tooltip points to Losses and Problems",
+  sidebar.tSidebar("unresolvedFormulaTooltip", {
+    path: "@Total",
+    node: "n1",
+    kind: "field",
+    run: "",
+  }).includes("Losses and Problems")
+);
+sidebar.setSidebarCopyLocale("it-IT");
+check(
+  "Italian formulas groups",
+  sidebar.tSidebar("groupNamedFormulas") === "Formule con nome" &&
+    sidebar.tSidebar("groupExpressionBindings") === "Espressioni associate" &&
+    sidebar.tSidebar("groupUnresolvedFormulas") === "Formule non risolte"
+);
+check(
+  "Italian formulas empty states",
+  sidebar.tSidebar("emptyFormulas").includes("reportset") &&
+    sidebar.tSidebar("noFormulas").includes("Nessuna formula")
+);
+check(
+  "Italian unresolved tooltip points to Perdite e Problemi",
+  sidebar.tSidebar("unresolvedFormulaTooltip", {
+    path: "@Total",
+    node: "n1",
+    kind: "field",
+    run: "",
+  }).includes("Perdite e Problemi")
+);
+sidebar.setSidebarCopyLocale("en");
 
 const error = { id: "e", severity: "error", code: "x", message: "m", detail: "d" };
 const warning = { id: "w", severity: "warning", code: "y", message: "m", detail: "d" };

@@ -64,8 +64,19 @@ engine with `renderToHtml`, `renderToPdf` and `loadBytes`. See
 
 **rpt-studio: Batch Export Projects…** exports several reportsets to several
 targets. **Batch Convert Legacy Reports…** imports and exports in one pass. Each
-run writes a JSON report with one entry per unit of work, including skipped and
-failed entries. See [Import](import.md#batch-import-and-convert).
+run is recorded incrementally in `<batchDir>/runs/<runId>/run.json` +
+`entries.jsonl` (one entry per project × exporter with `sourcePath`, `losses`
+and `elapsedMs`), can be resumed when interrupted (completed exporter entries
+are skipped, failed/skipped ones retried), and summarizes per distinct file
+with a loss breakdown. Batch convert imports run in a worker thread with a
+per-file timeout (`rpt-studio.batchTimeoutMs`, default `30000` ms, minimum
+`1000`; `RPT_STUDIO_BATCH_TIMEOUT_MS` overrides) and fall back in-process when
+the worker is unavailable; a timed-out file fails its own entry while the run
+continues. The **Batch runs** sidebar view shows each run's summary,
+aggregated losses, failures and entries; a compatibility
+`batch-*-report.json` envelope is still written. See
+[Import](import.md#batch-import-and-convert) and
+[docs/IMPORTS.md](../IMPORTS.md).
 
 ## Consuming the output
 

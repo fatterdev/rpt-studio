@@ -101,8 +101,10 @@ const ir = {
       status: "outOfScope",
       sourceRef: "connection",
       occurrenceId: "0000000000000002",
+      // Importers carry the closed OutOfScope reason in `message`, with a
+      // blank/absent `payload`: the panel must fall back to the message.
       message: "hostData: connection",
-      payload: "hostData",
+      payload: "",
       nodeIds: ["missing"],
     },
     {
@@ -200,6 +202,12 @@ check("technical details keep the catalog id", chartCard?.querySelector(".rs-los
 
 const connectionCard = cardByTitle("Database connection");
 check("out-of-scope reason is plain", connectionCard?.textContent.includes("host application"));
+check(
+  "out-of-scope reason comes from the message when payload is absent",
+  connectionCard?.textContent.includes("neutral data model") &&
+    connectionCard?.textContent.includes("never connects to a database") &&
+    !connectionCard?.textContent.includes("cannot be represented")
+);
 check("out-of-scope card carries the not-portable status", connectionCard?.querySelector(".rs-loss-status")?.textContent === "Not portable");
 
 const jump = (card) => button(card, "Go to block");

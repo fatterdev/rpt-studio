@@ -608,6 +608,28 @@ pub fn render_to_html(
     serde_json::to_string(&result).map_err(|err| JsValue::from_str(&format!("{err}")))
 }
 
+/// Lays a document out into the backend-neutral layout snapshot
+/// (`rpt_runtime_core::LayoutSnapshot`): page geometry and draw operations in
+/// page-absolute millimetres plus structured diagnostics. This is the same
+/// layout pipeline the HTML and PDF renders consume; the layout-parity harness
+/// and the AI-assisted import flow call it through this facade.
+#[wasm_bindgen]
+pub fn render_layout(
+    ir_json: &str,
+    data_json: &str,
+    options_json: &str,
+) -> Result<String, JsValue> {
+    let options = parse_options(options_json)?;
+    let assets = parse_assets(&options)?;
+    let template = load_template(ir_json, &assets)?;
+    let data: serde_json::Value = serde_json::from_str(data_json)
+        .map_err(|err| JsValue::from_str(&format!("invalid data: {err}")))?;
+    let parsed = render_options(&options);
+    let snapshot = rpt_runtime_core::render_template_to_layout(&template, &data, &parsed)
+        .map_err(|err| JsValue::from_str(&err.to_string()))?;
+    serde_json::to_string(&snapshot).map_err(|err| JsValue::from_str(&format!("{err}")))
+}
+
 /// Byte-direct PDF result: `bytes` is the PDF file (Uint8Array in JS), `ok`
 /// says whether the render completed, and `warnings`/`errors` are the
 /// JSON-encoded diagnostic lists (D018 / CE5).

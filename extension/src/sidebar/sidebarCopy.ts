@@ -1,5 +1,5 @@
 // Sidebar/tree user-facing copy (D017 / WP31, U5). The native views
-// (Reportsets, Toolbox, Outline, Data & bindings, Problems, Actions) hardcode
+// (Reportsets, Toolbox, Outline, Bindings, Problems, Actions) hardcode
 // their labels in the providers, so they get their own catalog here. `en` is
 // the fallback and keeps the original wording; the only deliberate copy change
 // is replacing the old `node(s)`/`repeat(s)` shorthand with real plurals.
@@ -96,10 +96,14 @@ export const SIDEBAR_COPY = {
   rolePrefix: { en: "role: {role}", it: "ruolo: {role}" },
   notesPrefix: { en: "notes: {notes}", it: "note: {notes}" },
 
-  // ── Data & bindings ──────────────────────────────────────────────────────
+  // ── Bindings (fields, repeats, conditions, data sources) ─────────────────
+  refsScope: {
+    en: "fields · repeats · conditions · sources",
+    it: "campi · ripetizioni · condizioni · origini",
+  },
   emptyRefs: {
-    en: "Open a reportset to inspect data and bindings.",
-    it: "Apri un reportset per esaminare dati e associazioni.",
+    en: "Open a reportset to inspect field bindings, repeats, conditions and data sources.",
+    it: "Apri un reportset per esaminare associazioni di campo, ripetizioni, condizioni e origini dati.",
   },
   distinctBoundPaths: {
     en: "Distinct bound field paths",
@@ -338,6 +342,99 @@ export const SIDEBAR_COPY = {
     it: "Genera dati di esempio",
   },
   modelEditModel: { en: "Edit data model", it: "Modifica modello dati" },
+
+  // ── Batch runs tree (W3) ────────────────────────────────────────────────
+  emptyBatchRuns: { en: "No batch runs yet.", it: "Nessuna esecuzione batch." },
+  emptyBatchRunsNoWorkspace: {
+    en: "Open a folder to see batch runs.",
+    it: "Apri una cartella per vedere le esecuzioni batch.",
+  },
+  batchRunCorruptWarning: {
+    en: "run.json is unreadable; entries.jsonl was used instead.",
+    it: "run.json non è leggibile; è stato usato entries.jsonl.",
+  },
+  batchRunLossCount: {
+    en: "{count} loss(es)",
+    it: "{count} perdita/e",
+  },
+  batchRunLossTooltip: {
+    en: "{title}\n\n{explanation}\n\n{status} · {count}\n{catalogId}",
+    it: "{title}\n\n{explanation}\n\n{status} · {count}\n{catalogId}",
+  },
+  batchRunKindImport: { en: "Import", it: "Importazione" },
+  batchRunKindExport: { en: "Export", it: "Esportazione" },
+  batchRunKindConvert: { en: "Convert", it: "Conversione" },
+  batchRunStatusRunning: { en: "running", it: "in corso" },
+  batchRunStatusCompleted: { en: "completed", it: "completata" },
+  batchRunStatusCancelled: { en: "cancelled", it: "annullata" },
+  batchRunStatusFailed: { en: "failed", it: "non riuscita" },
+  batchRunSummary: { en: "Summary", it: "Riepilogo" },
+  batchRunCounts: {
+    en: "{files} file(s) · {succeeded} succeeded · {skipped} skipped · {failed} failed · {losses} loss(es)",
+    it: "{files} file · {succeeded} riusciti · {skipped} saltati · {failed} non riusciti · {losses} perdite",
+  },
+  batchRunCountsShort: {
+    en: "{succeeded} ok · {skipped} skipped · {failed} failed · {losses} losses",
+    it: "{succeeded} ok · {skipped} saltati · {failed} non riusciti · {losses} perdite",
+  },
+  batchRunLosses: { en: "Losses by catalog", it: "Perdite per catalogo" },
+  batchRunFailures: { en: "Failed entries", it: "Voci non riuscite" },
+  batchRunEntries: { en: "Entries", it: "Voci" },
+  batchRunLossItem: {
+    en: "{catalogId} — {status} ({count})",
+    it: "{catalogId} — {status} ({count})",
+  },
+  batchRunEntrySucceeded: { en: "succeeded", it: "riuscito" },
+  batchRunEntrySkipped: { en: "skipped", it: "saltato" },
+  batchRunEntryFailed: { en: "failed", it: "non riuscito" },
+  batchRunOpenRun: { en: "Open run JSON", it: "Apri JSON esecuzione" },
+  batchRunOpenEntry: { en: "Open target", it: "Apri destinazione" },
+  batchRunTooltipStarted: { en: "Started: {time}", it: "Avvio: {time}" },
+  batchRunTooltipFinished: { en: "Finished: {time}", it: "Fine: {time}" },
+  batchRunFailedBadge: {
+    en: "{count} failed file(s)",
+    it: "{count} file non riusciti",
+  },
+
+  // ── Formulas tree ────────────────────────────────────────────────────────
+  formulasScope: {
+    en: "formulas · expressions · unresolved",
+    it: "formule · espressioni · non risolte",
+  },
+  emptyFormulas: {
+    en: "Open a reportset to inspect formulas and expression bindings.",
+    it: "Apri un reportset per esaminare formule ed espressioni.",
+  },
+  noFormulas: {
+    en: "No formulas or expression bindings in this reportset.",
+    it: "Nessuna formula o espressione in questo reportset.",
+  },
+  formulasBadge: {
+    en: "Formulas and expression bindings",
+    it: "Formule ed espressioni",
+  },
+  groupNamedFormulas: { en: "Named formulas", it: "Formule con nome" },
+  groupExpressionBindings: {
+    en: "Expression bindings",
+    it: "Espressioni associate",
+  },
+  groupUnresolvedFormulas: {
+    en: "Unresolved formulas",
+    it: "Formule non risolte",
+  },
+  formulaRunSuffix: { en: " · run {index}", it: " · esecuzione {index}" },
+  formulaTooltip: {
+    en: "**Named formula** `{path}`\n\nType: {type}{label}\n\nDirect bindings: {count}",
+    it: "**Formula con nome** `{path}`\n\nTipo: {type}{label}\n\nAssociazioni dirette: {count}",
+  },
+  formulaExprTooltip: {
+    en: "**Expression binding** `{node}` ({kind}){run}\n\n```rhai\n{source}\n```\n\nClick to select the block; right-click to edit the Rhai source.",
+    it: "**Espressione associata** `{node}` ({kind}){run}\n\n```rhai\n{source}\n```\n\nFai clic per selezionare il blocco; fai clic con il pulsante destro per modificare il sorgente Rhai.",
+  },
+  unresolvedFormulaTooltip: {
+    en: "**Unresolved formula** `{path}` on `{node}` ({kind}){run}\n\nThe Crystal formula did not lower to Rhai, so the block still binds the formula path. There is no script body to edit — see Losses and Problems for the import record.",
+    it: "**Formula non risolta** `{path}` su `{node}` ({kind}){run}\n\nLa formula Crystal non è stata tradotta in Rhai, quindi il blocco associa ancora il percorso della formula. Non c'è uno script da modificare — vedi Perdite e Problemi per il record di importazione.",
+  },
 } satisfies Catalog;
 
 export type SidebarKey = keyof typeof SIDEBAR_COPY;

@@ -68,9 +68,9 @@ Invariants every consumer may rely on without re-checking:
 | 21 | `node.barcode` (WP10) appears on `barcode` nodes only, and every `barcode` node carries it; `symbology` is one of the closed set `code128 \| code39 \| ean13 \| qr` — an out-of-set source symbology is an `Open` ledger row at import, the set never widens silently |
 | 22 | A `barcode` node's value resolves through the `bindings` registry exactly like a field (invariant 4 applies: one data source, `fieldPath` or `expr` — a barcode is a valid binding target); the value is text (strings as-is, numbers through the fields' `String()` conversion), the symbol itself is never stored |
 | 23 | `node.crosstab` (WP10) appears on `crosstab` nodes only, and every `crosstab` node carries it; the def carries a non-empty `rowKeyPath` and `colKeyPath`, and an `agg` from the finalizable `TotalKind` values — a **value** aggregation requires a non-empty `measurePath` (the row-counting `count`/`countDistinct` may leave it empty); `runningValue`/`rowNumber`/unknown kinds never finalize a cell and fail validation |
-| 24 | A `crosstab` node's matrix aggregates at render time over the row source (the repeat its measure path names — alias head, then collection head — else the primary repeat); the matrix is never stored on the node, and a row×column combination never observed renders the empty cell (never a zero); `suppressEmptyRows`/`suppressEmptyColumns` (WP10) drop the rows/columns whose every cell finalized without a value, after finalize — a key with at least one valued cell always stays |
+| 24 | A `crosstab` node's matrix aggregates at render time over the row source (the repeat its measure path names — exact alias first, then exact collection head, case-sensitive per D023 — else the primary repeat); the matrix is never stored on the node, and a row×column combination never observed renders the empty cell (never a zero); `suppressEmptyRows`/`suppressEmptyColumns` (WP10) drop the rows/columns whose every cell finalized without a value, after finalize — a key with at least one valued cell always stays |
 | 25 | `node.chart` (WP10) appears on `chart` nodes only, and every `chart` node carries it; `kind` is one of the closed set `bar \| line \| pie`; with `empty: false` (the default) `categoryPath` is non-empty, `series` is non-empty, every series `path` is non-empty and every series `agg` is a finalizable `TotalKind` - `runningValue`/`rowNumber`/unknown kinds never finalize a point and fail validation; with `empty: true` (D018 / CE6) `categoryPath` and `series` are empty and the node is the explicit empty chart |
-| 26 | A `pie` chart carries exactly one series (a pie renders one ring — a multi-series pie is rejected instead of silently dropping series); `bar`/`line` carry one or more series. The points aggregate at render time over the row source (the repeat the category path names, else the primary repeat) and are never stored on the node; a category a series never observed renders the gap, never an invented zero |
+| 26 | A `pie` chart carries exactly one series (a pie renders one ring — a multi-series pie is rejected instead of silently dropping series); `bar`/`line` carry one or more series. The points aggregate at render time over the row source (the repeat the category path names — exact alias first, then exact collection head, case-sensitive per D023 — else the primary repeat) and are never stored on the node; a category a series never observed renders the gap, never an invented zero |
 | 27 | `repeats[].filter` (WP11) is a `rhai` script with non-empty source — the lowered record selection (truthy keeps the row). An unlowered source selection is never written here: the ledger keeps the `Open` row with the payload and the repeat renders the full collection |
 
 ### Positioned layout (`schemaVersion "1"`, EXECUTIVE-PLAN §3.1 / WP3)
@@ -650,12 +650,14 @@ the data is exact, the label is the documented compact form. A REPX
 `XRPivotGrid` with `RowArea`/`ColumnArea`/`DataArea` fields lowers this way;
 one measure is the closed shape, a multi-measure grid fails the import loudly.
 
-- **Row source** (invariant 24): the repeat the measure path names (alias
-  head, then collection head — the same rules a total's `fieldPath` uses),
-  else the primary repeat; a row-counting aggregation (no measure path)
-  binds the primary repeat directly. Keys resolve per source row like a
-  total's field path (alias head stripped, row-relative, root-data
-  fallback); a missing value buckets as `null` — the gap stays visible.
+- **Row source** (invariant 24): the repeat the measure path's head names —
+  exact alias first, then exact collection head (case-sensitive, D023; the same
+  rules a total's `fieldPath` uses); else the primary repeat. A row-counting
+  aggregation (no measure path) binds the primary repeat directly.
+  `rowKeyPath`/`colKeyPath`/`measurePath` resolve per source row like a total's
+  field path (exact alias/collection head stripped, the remainder looked up
+  exactly on the row, then the data-root fallback with the D022 root-array
+  rule); a missing value buckets as `null` — the gap stays visible.
 - **The matrix is dense and deterministic**: rows and columns keep
   first-seen arrival order; a row×column combination never observed renders
   the **empty cell** (never a zero - a bucket that observed nothing
@@ -727,11 +729,13 @@ the row source and never stored on the node (invariants 25-26):
   and validation rejects an `empty` def that carries a category path or
   series. It is not a coverage row and never a fabricated definition.
 
-- **Row source** (invariant 26): the repeat the category path names (alias
-  head, then collection head — the same rules a crosstab's measure path uses),
-  else the primary repeat; the category and series paths resolve per source
-  row like a total's field path (alias head stripped, row-relative, root-data
-  fallback). A missing value buckets as `null` — the gap stays visible.
+- **Row source** (invariant 26): the repeat the category path's head names —
+  exact alias first, then exact collection head (case-sensitive, D023; the same
+  rules a crosstab's measure path uses); else the primary repeat. The category
+  and series paths resolve per source row like a total's field path (exact
+  alias/collection head stripped, exact lookup per segment on the row, then
+  the data-root fallback with the D022 root-array rule). A missing value
+  buckets as `null` — the gap stays visible.
 - **Aggregation**: categories keep first-seen arrival order (the crosstab
   convention); each series carries one bucket per category and finalizes with
   its own `TotalKind` (`sum | count | countDistinct | avg | min | max | stDev
@@ -836,6 +840,11 @@ A `map` leaf is a choropleth over a **host-supplied** feature collection:
   it equirectangularly into the frame; the value scale fills the palette (a
   feature without a value uses the neutral fill). A feature without parsable
   geometry warns `mapFailed` and renders no shape — never a guessed one.
+- **Row source and paths.** `regionsPath`'s head names the repeat with the
+  chart rule (exact alias first, then exact collection head; case-sensitive,
+  D023; else the primary repeat); the per-feature paths resolve like a chart's
+  paths (exact head stripped, exact lookup per segment on the feature,
+  data-root fallback with the D022 root-array rule).
 - **Consumers.** HTML SVG + PDF polygons from one shape set; exporters emit
   `rs-map`; the designer preview calls `map_svg_by_node`.
 
@@ -1041,6 +1050,56 @@ These rules bind every consumer that *interprets* the template: exporters (when 
 
 Consumers must not invent data: fields absent from the data resolve to the unbound rule, never to guessed values.
 
+**Case sensitivity (D023, 2026-12-23).** The engine resolves paths and keys
+**exactly** (case-sensitive): runtime HTML/PDF, designer diagnostics and data
+view/preview, expressions, formatter, exporters and model validation all match
+keys and path segments exactly, with **no case-insensitive fallback**. A key
+or segment that differs only by case resolves to no value (never a guessed
+match). Only **import** handles case-insensitivity as an import correction:
+importers whose legacy source language is case-insensitive canonicalize
+table/field references to the declared model case at import, scope-aware:
+within a repeat the loop alias stays the scope head (`command.name`), outside
+a repeat the model root is used (`Command.name`). The implemented per-importer
+rule: **Crystal Reports** and **FastReport (`.frx`)** are case-insensitive and
+canonicalize; **Stimulsoft (`.mrt`)** canonicalizes only when `ScriptLanguage`
+is VB/Basic (`VB`, `VisualBasic`, `Basic`) and is exact for `CSharp`,
+`Platform`, `JavaScript`, `Blockly`, or missing/unknown; **SSRS/RDL**,
+**JasperReports/JRXML**, **BIRT** and **DevExpress/REPX** preserve exact
+matching (field identifiers are case-sensitive; REPX operators are
+case-insensitive but field identifiers are exact) and must not silently map
+case mismatches. Ambiguity handling belongs to the importer: a source
+reference matching several declared names that differ only by case stays
+unresolved / is an importer error-diagnostic, never a guess. The emitted IR is
+canonical exact-case; pre-fix converted files with non-canonical bindings must
+be re-imported. Exported `sample-data.json` and emitted templates use the
+canonical declared keys. `fields[].path` and `fields[].modelPath` are authored
+canonically, and `modelPath` is validated **exactly** (case-sensitive) by core
+validation (`rpt-core::validate`, `rpts-v2.md` §9.1 invariant 27).
+
+**Root-array first row (D022, 2026-12-23).** When a path is resolved from the
+data root (no Repeat loop alias matches the head segment), a segment that
+addresses a JSON array is interpreted as follows: a non-negative integer
+segment is an explicit **0-based element index** on the array (`root.0.column`
+reads the column of element 0, `root.1.column` of element 1; an out-of-range
+index resolves to no value); a non-numeric segment selects **element 0** of
+the array and continues the walk with the same segment against that element
+when element 0 is an object (`root.column` → `data[root][0][column]`; a
+non-object element resolves to no value). This is how report/page-scope fields
+resolve — e.g. a `pageHeader` field bound to a root-array table column
+(`sp_NoloVeicolo_Dettaglio.targa`), Crystal Reports semantics. A non-negative
+numeric segment is valid in binding paths (`table.0.column`, accepted by
+binding validation as array element access); `fields[].modelPath` stays the
+index-free model leaf (`table.column`). Key lookup is exact/case-sensitive
+(D023): a key that differs only by case resolves to no value; importers
+canonicalize case-insensitive legacy references (above). An empty array,
+missing key or non-container value resolves to no value — existing
+`value.missing` / `value.required` rules apply, nothing is invented. Inside a Repeat, loop aliases resolve the current row first and are
+unchanged; an unmatched head falls through to the same data-root rule. The
+rule binds every consumer of the shared data-path walk: `field` nodes, dynamic
+`runs`, `conditional` paths, guards evaluated on data paths, expressions
+(`field("root.column")`), and totals/crosstab/chart paths resolved through the
+shared root walk (row-relative resolution against the active row is unchanged).
+
 ### Totals (`totals[]`, D014 / WP4)
 
 `totals[]` is the additive sibling registry of `bindings`/`repeats`/`conditions`: each entry is one
@@ -1063,17 +1122,21 @@ may appear in at most one total. A `field` node with neither a binding nor a tot
 the unbound rule.
 
 **Row source.** The rows a total aggregates are the values of the row source's `collectionPath` in the
-data, where the row source is the `repeat` whose loop `alias` equals the head segment of `fieldPath`;
-when the alias does not match but the `collectionPath` head does (table-qualified sources such as
-`{Orders.Order Amount}`), that repeat is the row source. `fieldPath` may be alias-only (no column —
-valid for `count`). `count`/`rowNumber` with an **empty** `fieldPath`, and any `fieldPath` whose head
-matches no repeat, use the first body-level `repeat` in document order (the primary repeat).
+data, where the row source is the `repeat` whose loop `alias` or `collectionPath` head **exactly**
+names the head segment of `fieldPath` (case-sensitive, D023): exact alias first, then exact collection
+head (table-qualified sources such as `{Orders.Order Amount}`); a head that matches neither is not a
+row-source name. `fieldPath` may be alias-only (no column — valid for `count`). `count`/`rowNumber`
+with an **empty** `fieldPath`, and any `fieldPath` whose head matches no repeat, use the first
+body-level `repeat` in document order (the primary repeat).
 
 **Row-relative field resolution.** The aggregated value of a row is `fieldPath` resolved against that
-row: when the head equals the row source's `alias` (or its `collectionPath` head), the head is
+row: when the head exactly matches the row source's `alias` or `collectionPath` head, the head is
 stripped and the remainder is the row key (`orderlines.Qty` → `row["Qty"]`, `Orders.Order Amount` →
-`row["Order Amount"]`); otherwise the path is the row key as-is (`Qty` → `row["Qty"]`). A value
-missing from the row falls through to the data root (globals stay visible), then to no value.
+`row["Order Amount"]`); an alias-only path yields the row itself; otherwise the path is the row key
+as-is (`Qty` → `row["Qty"]`). Every key lookup is **exact** (case-sensitive, D023) — a key that
+differs only by case resolves to nothing; importers canonicalize case-insensitive legacy references
+to the declared case. A value missing from the row falls through to the data root (globals stay
+visible; the data-root walk follows the D022 root-array first-row rule), then to no value.
 
 **Kinds.** `sum | count | countDistinct | avg | min | max | stDev | stDevP | var | varP | runningValue
 | rowNumber` — the fixed list of WP4. An importer never writes any other kind (an aggregate outside
@@ -1339,10 +1402,15 @@ that are not pattern tokens:
 (the closed grammar has no page-level construct); `TrailingMinus` and a
 zero-value string without zero suppression keep their rows for the same reason.
 
-Resolution: a binding path matches its catalog field exactly; otherwise the
-first path segment (loop alias / table qualifier) is stripped and the remainder
-matches. Values that do not parse for the kind render raw. Every consumer
-executes the same formatter: the runtime (HTML + PDF), the expression engine
+Resolution: a binding path matches its catalog field **exactly**
+(case-sensitive, D023): an exact full-path match wins even when that field
+declares no format (no fallthrough); if no exact full-path match exists, the
+first path segment (loop alias / table qualifier) is stripped and the
+remainder matches **exactly**. There is no case-insensitive fallback — a path
+that differs only by case renders raw (importers canonicalize case-insensitive
+legacy references to the declared case). Values that do not parse for the kind
+render raw. Every consumer executes the same formatter: the runtime (HTML +
+PDF), the expression engine
 (`format_value`, the `ToText`/`CStr` lowering target) and the designer data view
 (`renderIr.ts`). The exporters emit a **call to the engine**
 (`{{rs-format "nodeId"}}` / `@Model.Formats["nodeId"]` /
